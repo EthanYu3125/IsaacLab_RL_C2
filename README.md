@@ -16,9 +16,19 @@
 uv run isaaclab train \
   --rl_library skrl \
   --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
-  --num_envs 64 \
-  --visualizer newton_gl \
+  --num_envs 512 \
+  --visualizer newton_gl --max_visible_envs 1 \
+  --max_iterations 72000 \
   env.race_level=LEVEL1
+  
+uv run isaaclab train \
+  --rl_library skrl \
+  --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
+  --num_envs 512 \
+  --visualizer newton_gl --max_visible_envs 1 \
+  --checkpoint /home/ngcn/g1_projects/logs/skrl/humanoid_gait_rl_g1/2026-12-08_16-03-30_ppo_torch/checkpoints/agent_72000.pt \
+  env.race_level=LEVEL1 env.quadruped=true \
+  --max_iterations 72000
   
 uv run isaaclab play \
   --rl_library skrl \
@@ -27,9 +37,27 @@ uv run isaaclab play \
   --visualizer newton_gl \
   --checkpoint logs/skrl/humanoid_gait_rl_g1/ \
   env.race_level=LEVEL1
+  
+uv run tensorboard --logdir logs/skrl/humanoid_gait_rl_g1
+
 ```
 
 可覆寫 `env.track_width`（共用淨寬）、`env.sprint_length`（直道長度）、`env.oval_length`（操場圈長）及 `env.forward_speed`（m/s，預設 0 表示依時限與路徑自動估算）。Level 2、3 使用前方 1.5 m 的中心線目標，轉向命令上限為 1 rad/s。截圖腳本會載入選定的訓練場景與 G1，在 `artifacts/scene_acceptance/` 輸出俯視、起點與細節三張 PNG。
+
+## Level 1 四足訓練
+
+開啟 `env.quadruped=true` 後，G1 從低姿態起跑，雙手與雙腳經由接觸墊支撐。獎勵鼓勵沿賽道向前移動及有效落地，扣除走偏、側滑、接觸打滑和姿態失穩的分數。正向越過終點且當步沒有碰欄或跌倒時一次給 **+60**，碰欄或跌倒一次給 **−20**。
+
+```bash
+uv run isaaclab train --rl_library skrl \
+  --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
+  --num_envs 512 --visualizer none \
+  env.race_level=LEVEL1 env.quadruped=true
+```
+
+回放此模式訓練出的 checkpoint 時也加上 `env.race_level=LEVEL1 env.quadruped=true`。可用 `env.sprint_length` 調整起終點距離。首次訓練可將直道縮短至 2 m，使策略更早接觸完賽獎勵。
+
+在 RTX 4090 上可用上述 512 個平行環境訓練。要同時看畫面，把 `--visualizer none` 改為 `--visualizer newton_gl --max_visible_envs 1`。訓練視窗預設顯示第 0 個環境，每兩個控制步更新一次畫面。`--num_envs` 決定參與訓練的總數，`env.sim.render_interval` 可調整每次更新之間的物理步數。
 
 ## 1. 開始修改前
 

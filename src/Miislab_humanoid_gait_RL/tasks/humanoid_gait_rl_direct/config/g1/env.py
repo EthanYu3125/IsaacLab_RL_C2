@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -14,13 +15,15 @@ import warp as wp
 
 from isaaclab.envs import DirectRLEnv
 from isaaclab.utils import index_fill_
-from isaaclab.utils.math import quat_apply, quat_apply_inverse, yaw_quat
-from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
+from isaaclab.utils.math import quat_apply_inverse, wrap_to_pi, yaw_quat
+from isaaclab.utils.warp import convert_to_warp_mesh
 
+from Miislab_humanoid_gait_RL.assets.g1_crawl import CRAWL_PITCH, SUPPORT_LINKS, SUPPORT_OFFSETS, UNSAFE_LINKS
 from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel, RaceTrack
 
 from .race import RaceProgress, finish_vertices
-from .rewards import compute_rewards
+from .race_kernels import check_finish_crossing, scan_track_height
+from .rewards import CRAWL_TERMINAL_TERMS, compute_rewards
 
 if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
@@ -40,6 +43,22 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self.scene[name] for name in ("robot", "contact_forces", "height_scanner", "terrain")
         ]
 
+        # A centered clone grid puts world 0 away from the world-space camera origin.
+        single_world_views = [
+            viz
+            for viz in self.sim.visualizers
+            if viz.cfg.max_visible_envs == 1
+            and viz.cfg.visible_env_indices is None
+            and viz.cfg.eye == (4.0, -4.0, 3.0)
+            and viz.cfg.lookat == (0.0, 0.0, 0.0)
+        ]
+        if single_world_views:
+            origin = self._terrain.env_origins[0].cpu().numpy()
+            target = origin + np.array([min(self.track.length / 2, 4.0), 0.0, 0.0])
+            eye = target + np.array([1.0, -6.0, 4.5])
+            for viz in single_world_views:
+                viz.set_camera_view(tuple(eye), tuple(target))
+
         # actions
         self._actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
         self._previous_actions = torch.zeros_like(self._actions)
@@ -49,9 +68,23 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self.race = RaceProgress(self.track, self.num_envs, self.device, cfg.forward_speed)
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._finished = self._failed.clone()
+        self._wp_device = wp.device_from_torch(self.device)
+        self._env_origins_wp = wp.from_torch(self._terrain.env_origins, dtype=wp.vec3)
         if self.track.level == RaceLevel.LEVEL1:
-            self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
-            self._previous_finish_xy = torch.zeros(self.num_envs, len(self._finish_bodies), 2, device=self.device)
+            offsets, vertices, radii = finish_vertices(self._robot, self.device)
+            self._finish_offsets = wp.from_torch(offsets)
+            self._finish_vertices = wp.from_torch(vertices, dtype=wp.vec3)
+            self._finish_radii = wp.from_torch(radii)
+            dim = (self.num_envs, len(radii))
+            self._finish_query_dim = dim
+            self._previous_finish_positions = wp.zeros(dim, dtype=wp.vec3, device=self._wp_device)
+            self._previous_finish_rotations = wp.zeros(dim, dtype=wp.quat, device=self._wp_device)
+            self._has_finish_pose = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+            self._has_finish_pose_wp = wp.from_torch(self._has_finish_pose, dtype=wp.bool)
+            self._finish_crossed = torch.zeros(self.num_envs, device=self.device, dtype=torch.int32)
+            self._finish_crossed_wp = wp.from_torch(self._finish_crossed)
+        self._track_height_scan = self._actions.new_empty(self.num_envs, self._height_scanner.num_rays)
+        self._track_height_scan_wp = wp.from_torch(self._track_height_scan)
         colliders = [p.vertices for p in self.track.pieces if p.collision]
         faces = np.asarray(FACES)[None, :, :] + 8 * np.arange(len(colliders))[:, None, None]
         self._track_mesh = convert_to_warp_mesh(np.concatenate(colliders), faces.reshape(-1, 3), self.device)
@@ -77,6 +110,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._torso_sensor_ids, _ = self._contact_sensor.find_sensors("torso_link")
         self._feet_body_ids, _ = self._robot.find_bodies(".*_ankle_roll_link")
 
+        if cfg.quadruped:
+            self._support_sensor_ids, _ = self._contact_sensor.find_sensors(list(SUPPORT_LINKS), preserve_order=True)
+            self._support_body_ids, _ = self._robot.find_bodies(list(SUPPORT_LINKS), preserve_order=True)
+            self._unsafe_sensor_ids, _ = self._contact_sensor.find_sensors(list(UNSAFE_LINKS))
+            self._support_offsets = self._actions.new_tensor(SUPPORT_OFFSETS)
+            self._crawl_gravity = self._actions.new_tensor([math.sin(CRAWL_PITCH), 0.0, -math.cos(CRAWL_PITCH)])
+
         # logging: per-episode sum of each reward term, created the first time a term is seen
         self._episode_sums: dict[str, torch.Tensor] = {}
         # per-episode velocity tracking error, summed over steps and averaged at reset
@@ -87,7 +127,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         return self._robot.data.root_pos_w.torch[:, :2] - self._terrain.env_origins[:, :2]
 
     def _update_commands(self):
-        self._commands[:] = self.race.commands(self._position(), self._robot.data.heading_w.torch)
+        pos = self._position()
+        heading = self._robot.data.heading_w.torch
+        self._commands[:] = self.race.commands(pos, heading)
+        if self.cfg.quadruped:
+            # Feed a centerline correction through the existing yaw-rate observation.
+            desired_heading = torch.atan2(-pos[:, 1], torch.full_like(heading, 1.5))
+            self._commands[:, 2] = (2.0 * wrap_to_pi(desired_heading - heading)).clamp(-1, 1)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._actions = actions.clone()
@@ -96,17 +142,32 @@ class HumanoidGaitRlEnv(DirectRLEnv):
     def _apply_action(self) -> None:
         self._robot.set_joint_position_target_index(target=self._processed_actions)
 
+    def _query_stream(self):
+        if self._wp_device.is_cuda:
+            return wp.stream_from_torch(torch.cuda.current_stream(self.device))
+        return None
+
     def _get_observations(self) -> dict:
         self._previous_actions = self._actions.clone()
         data = self._robot.data
         self._update_commands()
-        # Preserve the mounted scanner's yaw-aligned ray grid. Intersect the local lane
-        # in addition to the global ground, excluding G1 and other cloned worlds.
-        ground = self._height_scanner.data.ray_hits_w.torch[..., 2]
-        rays = self._height_scanner.ray_starts_w.torch - self._terrain.env_origins[:, None, :]
-        hits = raycast_mesh(rays, self._height_scanner.ray_directions_w.torch, self._track_mesh)[0][..., 2]
-        surface = torch.maximum(ground, torch.where(hits.isfinite(), hits + self._terrain.env_origins[:, 2:3], ground))
-        height_scan = (self._height_scanner.data.pos_w.torch[:, 2:3] - surface - 0.5).clip(-1.0, 1.0)
+        # Intersect the lane on Torch's stream without a device-wide synchronization.
+        scanner_data = self._height_scanner.data
+        wp.launch(
+            scan_track_height,
+            dim=self._track_height_scan.shape,
+            inputs=[
+                self._track_mesh.id,
+                self._height_scanner.ray_starts_w.warp,
+                self._height_scanner.ray_directions_w.warp,
+                scanner_data.ray_hits_w.warp,
+                scanner_data.pos_w.warp,
+                self._env_origins_wp,
+            ],
+            outputs=[self._track_height_scan_wp],
+            device=self._wp_device,
+            stream=self._query_stream(),
+        )
         obs = torch.cat(
             (
                 data.root_com_lin_vel_b.torch,  # 3
@@ -116,7 +177,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 data.joint_pos.torch - data.default_joint_pos.torch,  # 37
                 data.joint_vel.torch - data.default_joint_vel.torch,  # 37
                 self._actions,  # 37
-                height_scan,  # 187
+                self._track_height_scan,  # 187
             ),
             dim=-1,
         )
@@ -128,7 +189,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             weight = getattr(self.cfg.rewards, name, None)
             if weight is None:
                 raise KeyError(f"Reward term '{name}' has no weight: add `{name} = ...` to RewardsCfg in rewards.py")
-            value = value * weight * self.step_dt
+            scale = 1.0 if name in CRAWL_TERMINAL_TERMS else self.step_dt
+            value = value * weight * scale
             if name not in self._episode_sums:
                 self._episode_sums[name] = torch.zeros(self.num_envs, device=self.device)
             self._episode_sums[name] += value
@@ -145,30 +207,42 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         time_out = self.episode_length_buf >= self.max_episode_length
         if self.track.level == RaceLevel.LEVEL1:
             data = self._robot.data
-            points = (
-                quat_apply(
-                    data.body_quat_w.torch[:, self._finish_bodies], self._finish_vertices.expand(self.num_envs, -1, -1)
-                )
-                + data.body_pos_w.torch[:, self._finish_bodies]
+            self._finish_crossed.zero_()
+            wp.launch(
+                check_finish_crossing,
+                dim=self._finish_query_dim,
+                inputs=[
+                    data.body_pos_w.warp,
+                    data.body_quat_w.warp,
+                    self._finish_offsets,
+                    self._finish_vertices,
+                    self._finish_radii,
+                    self._env_origins_wp,
+                    self.track.length,
+                    self.track.width / 2,
+                    self._has_finish_pose_wp,
+                ],
+                outputs=[self._previous_finish_positions, self._previous_finish_rotations, self._finish_crossed_wp],
+                device=self._wp_device,
+                stream=self._query_stream(),
             )
-            points = points - self._terrain.env_origins[:, None, :]
-            previous = self._previous_finish_xy
-            dx = points[..., 0] - previous[..., 0]
-            alpha = ((self.track.length - previous[..., 0]) / dx.clamp_min(1e-8)).clamp(0.0, 1.0)
-            crossing_y = previous[..., 1] + alpha * (points[..., 1] - previous[..., 1])
-            crossed = (
-                (previous[..., 0] < self.track.length)
-                & (points[..., 0] >= self.track.length)
-                & (crossing_y.abs() <= self.track.width / 2)
-            ).any(1)
-            previous.copy_(points[..., :2])
+            self._has_finish_pose.fill_(True)
             torso = self._contact_sensor.data.net_normal_forces_w_history.torch[:, :, self._torso_sensor_ids]
             fence = self.scene["fence_contact"].data.normal_force_matrix_w_history.torch
             self._failed[:] = (torso.norm(dim=-1).flatten(1).amax(1) > self.cfg.torso_contact_threshold) | (
                 fence.norm(dim=-1).flatten(1).amax(1) > 0
             )
-            self._failed |= data.projected_gravity_b.torch[:, 2] > -0.5
-            self._finished[:] = crossed & ~self._failed
+            if self.cfg.quadruped:
+                body_contacts = self._contact_sensor.data.net_normal_forces_w_history.torch[
+                    :, :, self._unsafe_sensor_ids
+                ]
+                self._failed |= body_contacts.norm(dim=-1).flatten(1).amax(1) > self.cfg.torso_contact_threshold
+                alignment = (data.projected_gravity_b.torch * self._crawl_gravity).sum(1)
+                height = data.root_pos_w.torch[:, 2] - self._terrain.env_origins[:, 2]
+                self._failed |= (alignment < math.cos(0.65)) | (height < 0.24)
+            else:
+                self._failed |= data.projected_gravity_b.torch[:, 2] > -0.5
+            self._finished[:] = (self._finish_crossed != 0) & ~self._failed
         else:
             self._finished[:] = self.race.update(self._position())
         terminated = self._failed | self._finished
@@ -188,7 +262,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         root_pose = self._robot.data.default_root_pose.torch[env_ids].clone()
         root_pose[:, :3] += self._terrain.env_origins[env_ids]
         root_pose[:, 2] += 0.04
-        root_pose[:, 3:7] = self.race.spawn_quat
+        if not self.cfg.quadruped:
+            root_pose[:, 3:7] = self.race.spawn_quat
         root_vel = self._robot.data.default_root_vel.torch[env_ids].clone()
         # joints: default pose at rest
         joint_pos = self._robot.data.default_joint_pos.torch[env_ids].clone()
@@ -201,7 +276,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # Reset checkpoint progression only for the worlds that just ended.
         self.race.reset(env_ids)
         if self.track.level == RaceLevel.LEVEL1:
-            self._previous_finish_xy[env_ids] = 0.0
+            self._has_finish_pose[env_ids] = False
 
         # logging
         extras = dict()

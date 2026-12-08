@@ -6,7 +6,7 @@
 """Reward design for the G1 gait task: weights and computation of every reward term live in this file.
 
 Each step, :func:`compute_rewards` returns one raw value per term. The environment multiplies each value
-by the weight of the same name in :class:`RewardsCfg` and by ``step_dt``, then sums them into the reward.
+by the weight of the same name in :class:`RewardsCfg`. Continuous terms are integrated over ``step_dt``.
 
 Edit only the blocks framed by ``TODO: EDIT BELOW`` and ``TODO: END``.
 
@@ -20,10 +20,15 @@ from typing import TYPE_CHECKING
 import torch
 
 from isaaclab.utils import configclass
-from isaaclab.utils.math import quat_apply_inverse, yaw_quat
+from isaaclab.utils.math import quat_apply, quat_apply_inverse, yaw_quat
+
+from Miislab_humanoid_gait_RL.assets.g1_crawl import SUPPORT_RADIUS
 
 if TYPE_CHECKING:
     from .env import HumanoidGaitRlEnv
+
+
+CRAWL_TERMINAL_TERMS = frozenset(("crawl_finish", "crawl_failure"))
 
 
 @configclass
@@ -48,6 +53,25 @@ class RewardsCfg:
     feet_air_time = 0.25
     feet_slide = -0.1
 
+    # Level 1 crawl. Terminal weights are per outcome, the others are per second.
+    crawl_finish = 60.0
+    crawl_failure = -20.0
+    crawl_progress = 2.5
+    crawl_speed_tracking = 0.8
+    crawl_center_error = -3.0
+    crawl_heading_error = -1.6
+    crawl_yaw_tracking = 0.35
+    crawl_lateral_speed = -0.8
+    crawl_attitude_error = -2.0
+    crawl_height_error = -2.0
+    crawl_ang_velocity = -0.12
+    crawl_support_loss = -1.5
+    crawl_touchdown = 1.0
+    crawl_slip = -0.5
+    crawl_posture = -0.15
+    crawl_contact_threshold = 5.0  # N per pad
+    crawl_min_swing_time = 0.08  # s
+
     # term parameters
     tracking_std = 0.5  # velocity error at which the tracking rewards drop to exp(-1)
     feet_air_time_max = 0.4  # [s], single-stance time rewarded per step
@@ -62,6 +86,9 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
     Only read from ``env``: writing to it changes the task itself.
     """
     # ==================== TODO: EDIT BELOW (reward terms) ====================
+    if env.cfg.quadruped:
+        return compute_crawl_rewards(env, cfg)
+
     data = env._robot.data
     contact = env._contact_sensor.data
     commands = env._commands
@@ -128,4 +155,62 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         "feet_air_time": feet_air_time,
         "feet_slide": feet_slide,
     }
-    # ==================== TODO: END ====================
+
+
+def compute_crawl_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.Tensor]:
+    """Reward signed progress along the track with stable palm and sole contacts."""
+    data = env._robot.data
+    sensor = env._contact_sensor
+    contact = sensor.data
+    velocity = data.root_com_lin_vel_w.torch
+    angular_velocity = data.root_ang_vel_w.torch
+    command = env._commands
+    forward = velocity[:, 0]
+    moving = (forward / command[:, 0].clamp_min(0.1)).clamp(0.0, 1.0)
+    center_error = env._position()[:, 1] / (0.5 * env.track.width)
+    height = data.root_pos_w.torch[:, 2] - env._terrain.env_origins[:, 2] - 0.04
+    height_error = (height - env.cfg.scene.robot.init_state.pos[2]) / 0.15
+
+    ids = env._support_sensor_ids
+    load = contact.net_normal_forces_w.torch[:, ids, 2].clamp_min(0.0)
+    grounded = load > cfg.crawl_contact_threshold
+    # Treat front and rear support separately so hand-only or foot-only travel loses support credit.
+    support = (load.reshape(-1, 2, 2).sum(dim=2) / (2 * cfg.crawl_contact_threshold)).clamp(0, 1)
+    support_loss = (1.0 - support).sum(dim=1)
+    touchdown = (sensor.compute_first_contact(env.step_dt).torch[:, ids] > 0) & grounded
+    valid_swing = contact.last_air_time.torch[:, ids] > cfg.crawl_min_swing_time
+    stepping = (touchdown & valid_swing).float().sum(dim=1) * support.prod(dim=1)
+
+    bodies = env._support_body_ids
+    pad_centers = data.body_pos_w.torch[:, bodies] + quat_apply(data.body_quat_w.torch[:, bodies], env._support_offsets)
+    contact_offsets = pad_centers - data.body_com_pos_w.torch[:, bodies]
+    contact_offsets[..., 2] -= SUPPORT_RADIUS
+    pad_velocity = data.body_com_lin_vel_w.torch[:, bodies] + torch.cross(
+        data.body_com_ang_vel_w.torch[:, bodies], contact_offsets, dim=-1
+    )
+    slip = (pad_velocity[..., :2].norm(dim=-1) * grounded).sum(dim=1)
+    gravity_error = (data.projected_gravity_b.torch - env._crawl_gravity).square().sum(dim=1)
+    joint_error = (data.joint_pos.torch - data.default_joint_pos.torch).square().mean(dim=1)
+
+    return {
+        "crawl_finish": env._finished.float(),
+        "crawl_failure": env._failed.float(),
+        "crawl_progress": forward.clamp(-2.0, 2.0),
+        "crawl_speed_tracking": torch.exp(-((forward - command[:, 0]) / cfg.tracking_std).square()) * moving,
+        "crawl_center_error": center_error.square(),
+        "crawl_heading_error": 1.0 - data.heading_w.torch.cos(),
+        "crawl_yaw_tracking": torch.exp(-((angular_velocity[:, 2] - command[:, 2]) / cfg.tracking_std).square())
+        * moving,
+        "crawl_lateral_speed": velocity[:, 1].square(),
+        "crawl_attitude_error": gravity_error,
+        "crawl_height_error": height_error.square(),
+        "crawl_ang_velocity": angular_velocity[:, :2].square().sum(dim=1),
+        "crawl_support_loss": support_loss,
+        "crawl_touchdown": stepping * moving,
+        "crawl_slip": slip,
+        "crawl_posture": joint_error,
+        "action_rate_l2": (env._actions - env._previous_actions).square().sum(dim=1),
+    }
+
+
+# ==================== TODO: END ====================

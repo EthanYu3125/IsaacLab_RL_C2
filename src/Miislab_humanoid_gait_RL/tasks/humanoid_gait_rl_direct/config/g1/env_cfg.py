@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import math
+
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
 from isaaclab.envs import DirectRLEnvCfg
@@ -15,6 +17,7 @@ from isaaclab.sensors import ContactSensorCfg, RayCasterCfg, patterns
 from isaaclab.sim import SimulationCfg
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass, replace
+from isaaclab.visualizers import VisualizerCfg
 from isaaclab_newton.physics import (
     KaminoPADMMSolverCfg,
     MJWarpSolverCfg,
@@ -30,6 +33,7 @@ from isaaclab_tasks.utils import PresetCfg
 from isaaclab_assets import G1_MINIMAL_CFG
 
 from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
+from Miislab_humanoid_gait_RL.assets.g1_crawl import CRAWL_HEIGHT, CRAWL_JOINT_POS, CRAWL_PITCH, spawn_crawl_g1
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 
 from .rewards import RewardsCfg
@@ -107,7 +111,8 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     # simulation
     sim: SimulationCfg = SimulationCfg(
         dt=0.005,
-        render_interval=decimation,
+        render_interval=2 * decimation,
+        default_visualizer_cfg=VisualizerCfg(max_visible_envs=1, randomly_sample_visible_envs=False),
         physics=HumanoidGaitRlPhysicsCfg(),
         physics_material=sim_utils.RigidBodyMaterialCfg(
             friction_combine_mode="multiply",
@@ -129,11 +134,27 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     oval_length = 50.0
     # Zero selects a speed derived from the configured length and time budget.
     forward_speed = 0.0
+    quadruped = False  # Level 1 crawl training with a low starting pose and limb contact pads.
     torso_contact_threshold = 1.0
     rewards: RewardsCfg = RewardsCfg()
 
+    def play_mode(self):
+        """Refresh the viewer every control step during checkpoint playback."""
+        super().play_mode()
+        self.sim.render_interval = self.decimation
+
     def configure_race(self, track: RaceTrack):
         """Apply the final CLI overrides before the scene is constructed."""
+        if self.quadruped:
+            if track.level != RaceLevel.LEVEL1:
+                raise ValueError("Quadruped training is available on LEVEL1")
+            self.scene.robot.spawn = replace(self.scene.robot.spawn, func=spawn_crawl_g1)
+            self.scene.robot.init_state = replace(
+                self.scene.robot.init_state,
+                pos=(0.0, 0.0, CRAWL_HEIGHT),
+                rot=(0.0, math.sin(CRAWL_PITCH / 2), 0.0, math.cos(CRAWL_PITCH / 2)),
+                joint_pos=CRAWL_JOINT_POS,
+            )
         self.episode_length_s = track.timeout
         self.scene.env_spacing = track.spacing
         self.scene.terrain.env_spacing = track.spacing

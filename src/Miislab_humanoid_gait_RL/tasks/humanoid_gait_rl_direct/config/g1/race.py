@@ -103,12 +103,17 @@ def finish_vertices(robot, device):
                 cache.GetLocalToWorldTransform(prim) * cache.GetLocalToWorldTransform(owner).GetInverse()
             )
             link_points[owner.GetName()].append(vertices @ transform[:3, :3] + transform[3, :3])
-    bodies, points = [], []
-    for body, name in enumerate(names):
+    offsets, points, radii = [0], [], []
+    for name in names:
         clouds = link_points[name]
         verts = np.concatenate(clouds) if clouds else np.zeros((1, 3))
         if len(verts) > 4 and np.linalg.matrix_rank(verts - verts[0]) == 3:
             verts = verts[ConvexHull(verts).vertices]
-        bodies.extend([body] * len(verts))
+        radii.append(float(np.linalg.norm(verts, axis=1).max()) + 1.0e-5)
         points.extend(verts)
-    return torch.tensor(bodies, device=device), torch.as_tensor(np.asarray(points), device=device, dtype=torch.float32)
+        offsets.append(len(points))
+    return (
+        torch.tensor(offsets, device=device, dtype=torch.int32),
+        torch.as_tensor(np.asarray(points), device=device, dtype=torch.float32),
+        torch.tensor(radii, device=device, dtype=torch.float32),
+    )
