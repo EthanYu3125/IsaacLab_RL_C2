@@ -112,7 +112,7 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
     feet_slide = torch.sum(feet_vel.norm(dim=-1) * feet_contact, dim=1)
 
     return {
-        "termination": env.reset_terminated.float(),
+        "termination": env._failed.float(),
         "track_lin_vel_xy_exp": torch.exp(-lin_vel_error / cfg.tracking_std**2),
         "track_ang_vel_z_exp": torch.exp(-yaw_rate_error / cfg.tracking_std**2),
         "ang_vel_xy_l2": ang_vel_xy,

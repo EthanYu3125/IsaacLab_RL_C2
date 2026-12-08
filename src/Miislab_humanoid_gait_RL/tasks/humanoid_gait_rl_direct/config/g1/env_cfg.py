@@ -15,8 +15,6 @@ from isaaclab.sensors import ContactSensorCfg, RayCasterCfg, patterns
 from isaaclab.sim import SimulationCfg
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass, replace
-from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
-from isaaclab.visualizers import VisualizerCfg
 from isaaclab_newton.physics import (
     KaminoPADMMSolverCfg,
     MJWarpSolverCfg,
@@ -31,9 +29,10 @@ from isaaclab_tasks.utils import PresetCfg
 
 from isaaclab_assets import G1_MINIMAL_CFG
 
-from .rewards import RewardsCfg
+from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
+from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 
-from isaaclab.terrains.config.rough import ROUGH_TERRAINS_CFG  # isort: skip
+from .rewards import RewardsCfg
 
 
 @configclass
@@ -63,27 +62,17 @@ class HumanoidGaitRlPhysicsCfg(PresetCfg):
 
 @configclass
 class HumanoidGaitRlSceneCfg(InteractiveSceneCfg):
-    """Rough terrain with a Unitree G1, a height scanner and contact sensors."""
+    """Race circuit with a Unitree G1, a height scanner and contact sensors."""
 
     terrain = TerrainImporterCfg(
         prim_path="/World/ground",
-        terrain_type="generator",
-        terrain_generator=ROUGH_TERRAINS_CFG,
-        max_init_terrain_level=5,
+        terrain_type="usd",
+        usd_path=str(MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR / "race_ground.usda"),
         collision_group=-1,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
-            friction_combine_mode="multiply",
-            restitution_combine_mode="multiply",
-            static_friction=1.0,
-            dynamic_friction=1.0,
-        ),
-        visual_material=sim_utils.MdlFileCfg(
-            mdl_path=f"{ISAACLAB_NUCLEUS_DIR}/Materials/TilesMarbleSpiderWhiteBrickBondHoned/TilesMarbleSpiderWhiteBrickBondHoned.mdl",
-            project_uvw=True,
-            texture_scale=(0.25, 0.25),
-        ),
         debug_vis=False,
     )
+    race_track: AssetBaseCfg | None = None
+    fence_contact: ContactSensorCfg | None = None
     robot: ArticulationCfg = replace(G1_MINIMAL_CFG, prim_path="{ENV_REGEX_NS}/Robot")
     # 17 x 11 = 187 rays cast down from 20 m above the torso.
     # ``global_world_only`` keeps Newton rays from hitting the robot itself; other backends ignore it.
@@ -99,20 +88,17 @@ class HumanoidGaitRlSceneCfg(InteractiveSceneCfg):
     contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*", history_length=3, track_air_time=True)
     sky_light = AssetBaseCfg(
         prim_path="/World/skyLight",
-        spawn=sim_utils.DomeLightCfg(
-            intensity=750.0,
-            texture_file=f"{ISAAC_NUCLEUS_DIR}/Materials/Textures/Skies/PolyHaven/kloofendal_43d_clear_puresky_4k.hdr",
-        ),
+        spawn=sim_utils.DomeLightCfg(intensity=1000.0),
     )
 
 
 @configclass
 class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
-    """Velocity-tracking locomotion for the Unitree G1 on rough terrain."""
+    """Unitree G1 sprint and circuit training settings."""
 
     # env
     decimation = 4
-    episode_length_s = 20.0
+    episode_length_s = 10.0
     # - spaces definition (fixed contract: do not change)
     action_space = 37
     observation_space = 310
@@ -132,40 +118,42 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     )
 
     # scene
-    scene: HumanoidGaitRlSceneCfg = HumanoidGaitRlSceneCfg(num_envs=4096, env_spacing=2.5, replicate_physics=True)
+    scene: HumanoidGaitRlSceneCfg = HumanoidGaitRlSceneCfg(num_envs=64, env_spacing=2.5, replicate_physics=True)
 
     # action: joint position target = default + action_scale * action
     action_scale = 0.5
 
-    # commands
-    resampling_command_time = 10.0  # [s]
-    lin_vel_x_range = (0.0, 1.0)  # [m/s]
-    heading_control_stiffness = 0.5
-    play_lin_vel_x = 1.0  # [m/s], fixed forward command in play mode
-    is_play = False
-
-    # reset: random root pose offset around the env origin
-    reset_pose_range = {"x": (-0.5, 0.5), "y": (-0.5, 0.5), "yaw": (-3.14, 3.14)}
-
-    # termination: torso contact force above this is a fall [N]
+    race_level: RaceLevel = RaceLevel.LEVEL1
+    track_width = 2.5
+    sprint_length = 10.0
+    oval_length = 50.0
+    # Zero selects a speed derived from the configured length and time budget.
+    forward_speed = 0.0
     torso_contact_threshold = 1.0
-
-    # terrain curriculum: robots that cross their tile move to harder terrain, robots that stall move to easier
-    terrain_curriculum = True
-
-    # rewards: weights and parameters of every term, see rewards.py
     rewards: RewardsCfg = RewardsCfg()
 
-    def __post_init__(self) -> None:
-        """Configure the default visualizer camera."""
-        self.sim.default_visualizer_cfg = VisualizerCfg(eye=(8.0, 0.0, 5.0))
-
-    def play_mode(self):
-        """Fewer robots, a smaller terrain and a fixed forward command."""
-        super().play_mode()
-        self.is_play = True
-        self.terrain_curriculum = False
-        self.scene.terrain.max_init_terrain_level = None
-        self.scene.terrain.terrain_generator.num_rows = 5
-        self.scene.terrain.terrain_generator.num_cols = 5
-        self.scene.terrain.terrain_generator.curriculum = False
+    def configure_race(self, track: RaceTrack):
+        """Apply the final CLI overrides before the scene is constructed."""
+        self.episode_length_s = track.timeout
+        self.scene.env_spacing = track.spacing
+        self.scene.terrain.env_spacing = track.spacing
+        self.scene.race_track = AssetBaseCfg(
+            prim_path="{ENV_REGEX_NS}/RaceTrack", spawn=sim_utils.UsdFileCfg(usd_path=track.usd_path())
+        )
+        physics = self.sim.physics
+        if isinstance(physics, HumanoidGaitRlPhysicsCfg):
+            physics = physics.default
+        if not isinstance(physics, NewtonCfg) or not isinstance(physics.solver_cfg, MJWarpSolverCfg):
+            raise ValueError("The race tasks use Newton MJWarp")
+        self.sim.physics = replace(
+            physics,
+            class_type=None,
+            collision_cfg=None,
+            solver_cfg=replace(physics.solver_cfg, use_mujoco_contacts=True),
+        )
+        if track.level == RaceLevel.LEVEL1:
+            self.scene.fence_contact = ContactSensorCfg(
+                prim_path="{ENV_REGEX_NS}/Robot/.*",
+                filter_shape_prim_expr=["{ENV_REGEX_NS}/RaceTrack/Fence_.*"],
+                history_length=1,
+            )

@@ -2,6 +2,35 @@
 
 本專案延伸期中 Unitree G1 競速任務，使用 Isaac Lab 3.0.0 與 skrl PPO 訓練單台 G1。期末目標是在有彎道、障礙、低摩擦路面及其他機器人的賽道上完賽。以下「規則」與「固定介面」依課程簡報整理。「訓練流程」是建議實驗順序，供小組實作與驗證。
 
+## 三級競速訓練場景
+
+同一個 G1 任務透過 `HumanoidGaitRlEnvCfg.race_level` 選關。Python 使用 `RaceLevel.LEVEL1`、`LEVEL2`、`LEVEL3`，CLI 可傳入下列覆寫參數。訓練與回放使用相同的場景和回合規則。
+
+| 關卡 | 預設中心線長度 | 時限 | 完賽與重設 |
+|---|---:|---:|---|
+| LEVEL1（預設） | 10 m | 10 s | 從跑道頭置中直走，任一身體部位正向越線即完賽。碰欄、跌倒重設。 |
+| LEVEL2 | 50 m | 25 s | 操場環線，依序通過檢查點並正向通過終點。跌倒、碰欄可繼續。 |
+| LEVEL3 | 約 110.66 m | 40 s | 依參考圖與 2.5 m 淨寬定標，含坡丘、波浪、交錯柱、粗糙地、階梯、箱格和低摩擦彎道。規則同 LEVEL2。 |
+
+```bash
+uv run isaaclab train \
+  --rl_library skrl \
+  --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
+  --num_envs 64 \
+  --visualizer newton_gl \
+  env.race_level=LEVEL1
+  
+uv run isaaclab play \
+  --rl_library skrl \
+  --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
+  --num_envs 1 \
+  --visualizer newton_gl \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/ \
+  env.race_level=LEVEL1
+```
+
+可覆寫 `env.track_width`（共用淨寬）、`env.sprint_length`（直道長度）、`env.oval_length`（操場圈長）及 `env.forward_speed`（m/s，預設 0 表示依時限與路徑自動估算）。Level 2、3 使用前方 1.5 m 的中心線目標，轉向命令上限為 1 rad/s。截圖腳本會載入選定的訓練場景與 G1，在 `artifacts/scene_acceptance/` 輸出俯視、起點與細節三張 PNG。
+
 ## 1. 開始修改前
 
 1. 先讀取 G1 任務的 `env_cfg.py`、`env.py`、`rewards.py` 與 `agents/skrl_ppo_cfg.yaml`，確認當前版本的命令、重設、終止、材質及 checkpoint 載入流程。設定檔目錄為 `src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/`。
