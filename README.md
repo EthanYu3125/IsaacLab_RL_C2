@@ -1,120 +1,77 @@
-# Miislab_humanoid_gait_RL
+# Unitree G1 期末地形競速｜Codex 專案指南
 
-Train a Unitree G1 humanoid to walk over rough terrain with reinforcement learning (PPO), built on Isaac Lab 3.0.
+本專案延伸期中 Unitree G1 競速任務，使用 Isaac Lab 3.0.0 與 skrl PPO 訓練單台 G1。期末目標是在有彎道、障礙、低摩擦路面及其他機器人的賽道上完賽。以下「規則」與「固定介面」依課程簡報整理。「訓練流程」是建議實驗順序，供小組實作與驗證。
 
-The registered task is:
-- `Miislab-Humanoid-Gait-Rl-G1-Direct-v1`
+## 1. 開始修改前
 
-## Installation
+1. 先讀取 G1 任務的 `env_cfg.py`、`env.py`、`rewards.py` 與 `agents/skrl_ppo_cfg.yaml`，確認當前版本的命令、重設、終止、材質及 checkpoint 載入流程。設定檔目錄為 `src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/`。
+2. **期末開放修改 `env.py` 與 `env_cfg.py`，並允許從期中權重續訓。** 期中「只能改 reward 與 PPO」的限制已由期末簡報第 3 頁更新。可調整 `RewardsCfg`、`compute_rewards()`、PPO 超參數、訓練地形與環境邏輯。
+3. **保留 310 維 observation、37 維 action 的完整定義，以及策略網路層大小 `[512, 256, 128]`。** 沿用既有物理引擎設定、機器人、地形掃描器及接觸感測器。修改訓練場景時核對觀測順序、座標系、縮放及關節對應，使期中模型可直接回放。
 
-### 0. Prerequisites
+| 期中策略輸入 | 維度 |
+|---|---:|
+| 機體線速度、角速度、投影重力、速度命令 | 3 + 3 + 3 + 3 |
+| 關節相對位置、相對速度、上一步動作 | 37 + 37 + 37 |
+| 地形高度掃描 | 187（17 × 11）|
 
-- Linux (x86_64) with an NVIDIA GPU and driver
-- [uv](https://docs.astral.sh/uv/getting-started/installation/):
-  ```bash
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  ```
+## 2. 比賽規則與命令
 
-### 1. Clone Isaac Lab 3.0 (clone only, do not install)
+- **抽圖與排名**：比賽當天從 3 張地圖抽出 1 張。完賽者按時間排名，其餘按距離排名。第 16 頁是範例圖，可參考彎道與地形銜接方式。
+- **跌倒與碰撞**：跌倒後可起身續賽，機器人之間可以碰撞。模擬數值發散並產生 NaN 會遭淘汰。
+- **前進與側向命令**：通常給固定前進速度，柱林區降低前進命令。側向命令為 0。航向偏差過大時，先原地轉向再前進。
+- **轉向命令**：以賽道中心線前方 1.5 m 的位置作為目標，yaw 角速度命令限制在 ±1 rad/s。柱林區的轉向命令不會替機器人繞柱。獎勵設計要容許局部繞行，也要保留重新對準賽道的能力。
+
+## 3. 建立訓練地形
+
+在 `env_cfg.py` 匯入 `isaaclab.terrains as terrain_gen` 與 `TerrainGeneratorCfg`，定義 `MY_TERRAINS_CFG`，填入下表對應的 `sub_terrains`，再將 `HumanoidGaitRlSceneCfg.terrain.terrain_generator` 從 `ROUGH_TERRAINS_CFG` 改為新設定。
+
+簡報的訓練網格使用 8 × 8 m 區塊、10 列難度、每列 20 個區塊、全圖外緣 20 m。水平與垂直解析度分別為 0.1 m 與 0.005 m，`slope_threshold=0.75`、`use_cache=False`。`proportion` 表示相對占比。`platform_width` 表示中央平臺寬度，子地形的 `border_width` 表示該區塊邊緣的平坦帶。
+
+| 官方地形池 | 比賽特徵與可調項目 | 簡報的訓練範例 |
+|---|---|---|
+| 坡丘 Slope | 上坡、平臺、下坡；可調坡度及平臺高度 | `HfPyramidSlopedTerrainCfg`，坡度 0–0.4、平臺 2 m；反向坡使用 `HfInvertedPyramidSlopedTerrainCfg` |
+| 波浪 Wave | 整個跑道寬度有連續起伏；可調波高 | `HfWaveTerrainCfg`，振幅 0.02–0.20 m，每區塊 3 波 |
+| 柱林 Pillars | 方柱以 2–1–2 交錯排列；可調柱子尺寸、柱距、列距及區段速度 | `MeshRepeatedBoxesTerrainCfg`，範例由 4 至 12 根，柱高 1 m、截面 0.4 × 0.4 m；精確的 2–1–2 排列須另建配置 |
+| 泥地彎道 Mud | 左、右、左連續轉向；泥地比沙地滑，高度掃描呈平坦；可調摩擦與軟硬度 | `MeshPlaneTerrainCfg` 搭配泥地摩擦取樣範例 0.15–0.35。須將取樣值實際套用到接觸材質 |
+| 粗糙地 Rough | 每 10 cm 有隨機高度變化；可調高低差與排列 | `HfRandomUniformTerrainCfg`，`noise_range=(0.02, 0.12)`、`noise_step=0.02` |
+| 階梯橋 Stairs | 上階、平臺、下階；可調階高 | `MeshPyramidStairsTerrainCfg`，階高 0.05–0.23 m、階深 0.3 m、平臺 3 m；下階可用反向階梯 |
+| 箱格 Boxes | 格狀方塊有隨機高低差；可調高差與排列 | `MeshRandomGridTerrainCfg`，格寬 0.45 m、高度範圍 0.05–0.25 m |
+
+以上數值用於建立訓練範例。正式地形池依第 15 頁列出的七類建置。*註1
+
+## 4. 建議訓練流程
+
+1. **重現期中基準。** 先在原任務載入期中 checkpoint，確認可起步、前進與轉向。記錄模型來源及正規化設定，再從同一權重開始期末實驗。
+2. **分地形續訓。** 保留速度與轉向追蹤，從低難度逐步提高坡度、高低差及階高。柱林評估通過率，泥地評估轉彎滑移。確認高度掃描實際涵蓋柱體，並用接觸測試驗證泥地摩擦有生效。
+3. **串接賽段、跌倒復原與選模。** 用含彎道與不同地形順序的測試跑道評估完整回合。檢查期中軀幹接觸即重設的邏輯，讓一般跌倒後可繼續採取動作。記錄跌倒、起身、恢復前進所需時間及 NaN，分開統計各類結果。
+
+獎勵以沿賽道前進、正確轉向及通過地形為主。原地轉向時追蹤 yaw 命令，柱林繞行時容許短暫橫移，泥地觀察腳掌著地時的滑動。跌倒後可鼓勵恢復站姿並繼續前進，避免反覆跌倒再起身取得額外淨收益。沿用期中加總方式時，每個 reward 項目回傳每個環境一個值，由環境統一乘同名權重與 `step_dt`。
+
+## 5. 執行與驗收
+
+在含有 `pyproject.toml` 的 G1 專案根目錄執行。新環境先依期中說明安裝 Isaac Lab，再執行：
 
 ```bash
-git clone --branch v3.0.0 https://github.com/isaac-sim/IsaacLab.git ~/isaac/IsaacLab-3.0.0
-```
-
-> - The directory must be named `IsaacLab-3.0.0` and the version must be `v3.0.0`.
-> - Do **not** run `./isaaclab.sh -i` or `uv sync` inside the Isaac Lab directory. Every package is installed into
->   this project's own environment in step 3.
-
-### 2. Clone this project
-
-```bash
-mkdir -p ~/codes
-git clone https://github.com/Frank0613/Miislab_humanoid_gait_RL.git ~/codes/Miislab_humanoid_gait_RL
-```
-
-This project finds Isaac Lab through the relative path `../../isaac/IsaacLab-3.0.0`, so the directories must be laid
-out like this:
-
-```
-~/
-├── isaac/
-│   └── IsaacLab-3.0.0/            ← step 1
-└── codes/
-    └── Miislab_humanoid_gait_RL/   ← step 2 (codes can have any name, but must be exactly one level deep)
-```
-
-### 3. Install
-
-```bash
-cd ~/codes/Miislab_humanoid_gait_RL
 uv sync
-```
-
-The first run downloads Isaac Sim, PyTorch and the other dependencies (over 10 GB), so it takes a while. Everything is
-installed into the project's `.venv`.
-
-> A warning like `VIRTUAL_ENV=... does not match the project environment path` means another virtual environment is
-> active in your shell. It is safe to ignore, or run `deactivate` first.
-
-### 4. Check that the task is found
-
-```bash
-export OMNI_KIT_ACCEPT_EULA=YES   # accept the Isaac Sim EULA; without it, the first launch asks and you answer Yes
 uv run isaaclab list_envs
+taskId=Miislab-Humanoid-Gait-Rl-G1-Direct-v1
+uv run isaaclab zero_agent --task "$taskId" --num_envs 16
+uv run isaaclab train --rl_library skrl --task "$taskId" --num_envs 64 --max_iterations 10
 ```
 
-The table must list `Miislab-Humanoid-Gait-Rl-G1-Direct-v1`.
-
-### 5. Test training
+最後一行用於短程驗證。正式續訓前執行 `uv run isaaclab train --help`，核對專案採用的 checkpoint 載入參數，並從啟動紀錄確認模型已載入。回放指令如下：
 
 ```bash
-uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
-    --num_envs 64 --max_iterations 10
+checkpointPath="/absolute/path/to/agent.pt"
+uv run isaaclab play --rl_library skrl --task "$taskId" --checkpoint "$checkpointPath" --num_envs 16
 ```
 
-It finishes in about a minute with the progress bar at `240/240`. The run creates
-`logs/skrl/humanoid_gait_rl_g1/<date-time>_ppo_torch/checkpoints/` containing `best_agent.pt`, which means the
-installation works.
+- **場景驗收**：預覽碰撞幾何、出生點與地形銜接，分別檢查降速、原地轉向、泥地滑移及跌倒後持續執行。
+- **模型比較**：使用相同測試地圖及起始條件，記錄 NaN 淘汰次數、完賽率、完賽時間、未完賽前進距離與各地形失敗位置。保留代表性的成功與失敗回放。
+- **繳交**：每隊一個可由 G1 任務載入的 `.pt` checkpoint，另附報告說明最終 reward、其他嘗試與觀察結果。截止為 **12/18（五）23:59**，競賽日為 **12/22（二）**。
 
-## Train and play
+## 6. 來源與註記
 
-```bash
-# Full training (4096 environments by default)
-uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1
+期末簡報第 3–7 頁說明修改範圍與地形生成，第 8–14 頁列出地形範例，第 15–17 頁說明賽規、範例地圖與繳交要求。期中簡報第 13–17、19–30 頁提供任務執行與模型介面。
 
-# Play the latest run
-uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
-    --num_envs 16 --viz kit --checkpoint latest
-
-# Play a specific checkpoint
-uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
-    --num_envs 16 --viz kit --checkpoint logs/skrl/humanoid_gait_rl_g1/<run>/checkpoints/best_agent.pt
-
-# Training curves
-uv run tensorboard --logdir logs/skrl
-```
-
-Each run is saved under `logs/skrl/humanoid_gait_rl_g1/<run>/`:
-
-```
-<run>/
-├── checkpoints/best_agent.pt   ← the checkpoint to submit
-├── params/                     ← env and agent configuration used by this run
-└── events.out.tfevents.*       ← TensorBoard log
-```
-
-## What you can edit
-
-Only edit the blocks framed by `TODO: EDIT BELOW` and `TODO: END` in these two files; leave everything else unchanged.
-
-| File | What you can change |
-|---|---|
-| `src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py` | Reward weights and parameters, and how each reward term is computed |
-| `src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/agents/skrl_ppo_cfg.yaml` | PPO hyperparameters and the training length `timesteps` |
-
-Reward weights can also be overridden from the command line without editing any file, for example:
-
-```bash
-uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
-    env.rewards.flat_orientation_l2=-3.0
-```
+*註1：地形投影片的分母寫 8，第 15 頁地形池列 7 類。簡報以沙地比較摩擦，未將沙地列入正式池。正式前進速度、柱林降速值與三張地圖的配置缺少數值資料，訓練時應做成可調參數。
