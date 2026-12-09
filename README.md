@@ -16,13 +16,8 @@
 uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 
 --num_envs 64 --visualizer newton_gl env.race_level=LEVEL1 --max_iterations 72000
   
-uv run isaaclab play \
-  --rl_library skrl \
-  --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
-  --num_envs 1 \
-  --visualizer newton_gl \
-  --checkpoint logs/skrl/humanoid_gait_rl_g1/ \
-  env.race_level=LEVEL1
+uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 
+--num_envs 1 --visualizer newton_gl --checkpoint logs/skrl/humanoid_gait_rl_g1/ env.race_level=LEVEL1
 ```
 
 可覆寫 `env.track_width`（共用淨寬）、`env.sprint_length`（直道長度）、`env.oval_length`（操場圈長）及 `env.forward_speed`（m/s，預設 0 表示依時限與路徑自動估算）。Level 2、3 使用前方 1.5 m 的中心線目標，轉向命令上限為 1 rad/s。截圖腳本會載入選定的訓練場景與 G1，在 `artifacts/scene_acceptance/` 輸出俯視、起點與細節三張 PNG。
