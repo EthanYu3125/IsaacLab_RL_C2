@@ -13,12 +13,8 @@
 | LEVEL3 | 約 110.66 m | 40 s | 依參考圖與 2.5 m 淨寬定標，含坡丘、波浪、交錯柱、粗糙地、階梯、箱格和低摩擦彎道。規則同 LEVEL2。 |
 
 ```bash
-uv run isaaclab train \
-  --rl_library skrl \
-  --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
-  --num_envs 64 \
-  --visualizer newton_gl \
-  env.race_level=LEVEL1
+uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 
+--num_envs 64 --visualizer newton_gl env.race_level=LEVEL1 --max_iterations 72000
   
 uv run isaaclab play \
   --rl_library skrl \
