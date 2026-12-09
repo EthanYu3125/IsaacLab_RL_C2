@@ -5,7 +5,7 @@
   "level": "LEVEL1",
   "seed": 42,
   "num_envs": 64,
-  "max_iterations": 10,
+  "max_iterations": 500,
   "overrides": [
     "env.rewards.sprint_progress=0.5",
     "env.rewards.sprint_finish=1.0"
