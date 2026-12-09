@@ -10,8 +10,8 @@ by the weight of the same name in :class:`RewardsCfg` and by ``step_dt``, then s
 
 Edit only the blocks framed by ``TODO: EDIT BELOW`` and ``TODO: END``.
 
-LEVEL1 scores commanded progress and finishing. The circuit rewards follow the
-Isaac Lab G1 rough-terrain velocity task.
+All levels use the Isaac Lab G1 gait rewards. LEVEL1 also scores commanded
+progress, finishing, and keeping a foot on the ground.
 """
 
 from __future__ import annotations
@@ -51,9 +51,10 @@ class RewardsCfg:
     feet_air_time = 0.25
     feet_slide = -0.1
 
-    # LEVEL1 weights, expressed per meter and per completed sprint.
+    # LEVEL1 progress reward per meter, finish bonus per sprint, and airborne penalty per second.
     forward_progress = 1.0
     finish_bonus = 60.0
+    both_feet_airborne = -2.0
     sprint_tracking_std_xy = 0.5  # m/s
     sprint_tracking_std_yaw = 0.5  # rad/s
 
@@ -86,15 +87,6 @@ def compute_rewards(
     lin_delta, yaw_delta = velocity_command_errors(env) if command_errors is None else command_errors
     lin_vel_error = lin_delta.square().sum(dim=1)
     yaw_rate_error = yaw_delta.square()
-    if env.track.level == RaceLevel.LEVEL1:
-        tracking_error = lin_vel_error / cfg.sprint_tracking_std_xy**2 + yaw_rate_error / cfg.sprint_tracking_std_yaw**2
-        match = (-tracking_error).exp().nan_to_num(nan=0.0)
-        # Distance and finish are event amounts. Undo the aggregate time-step multiplier.
-        return {
-            "forward_progress": env.race.forward_progress * match / env.step_dt,
-            "finish_bonus": env._finished.float() / env.step_dt,
-        }
-
     data = env._robot.data
     joint_pos = data.joint_pos.torch
     default_joint_pos = data.default_joint_pos.torch
@@ -147,7 +139,7 @@ def compute_rewards(
     feet_vel = data.body_lin_vel_w.torch[:, env._feet_body_ids, :2]
     feet_slide = torch.sum(feet_vel.norm(dim=-1) * feet_contact, dim=1)
 
-    return {
+    rewards = {
         "termination": env._failed.float(),
         "track_lin_vel_xy_exp": torch.exp(-lin_vel_error / cfg.tracking_std**2),
         "track_ang_vel_z_exp": torch.exp(-yaw_rate_error / cfg.tracking_std**2),
@@ -161,4 +153,14 @@ def compute_rewards(
         "feet_air_time": feet_air_time,
         "feet_slide": feet_slide,
     }
+    if env.track.level == RaceLevel.LEVEL1:
+        tracking_error = lin_vel_error / cfg.sprint_tracking_std_xy**2 + yaw_rate_error / cfg.sprint_tracking_std_yaw**2
+        match = (-tracking_error).exp().nan_to_num(nan=0.0)
+        # Distance and finish are event amounts. Undo the aggregate time-step multiplier.
+        rewards["forward_progress"] = env.race.forward_progress * match / env.step_dt
+        rewards["finish_bonus"] = env._finished.float() / env.step_dt
+        # Use this step's upward normal force, so side contact or an older step cannot count as support.
+        foot_support = contact.net_normal_forces_w.torch[:, env._feet_sensor_ids, 2] > cfg.feet_contact_force_threshold
+        rewards["both_feet_airborne"] = (~foot_support.any(dim=1)).float()
+    return rewards
     # ==================== TODO: END ====================

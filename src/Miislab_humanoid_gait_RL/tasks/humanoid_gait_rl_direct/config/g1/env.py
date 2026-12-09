@@ -209,8 +209,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         root_pose[:, 2] += 0.04
         root_pose[:, 3:7] = self.race.spawn_quat
         root_vel = self._robot.data.default_root_vel.torch[env_ids].clone()
-        # joints: default pose at rest
         joint_pos = self._robot.data.default_joint_pos.torch[env_ids].clone()
+        if self.track.level == RaceLevel.LEVEL1 and self.cfg.sprint_reset_joint_noise > 0:
+            noise = self.cfg.sprint_reset_joint_noise
+            joint_pos += torch.empty_like(joint_pos).uniform_(-noise, noise)
+            limits = self._robot.data.soft_joint_pos_limits.torch[env_ids]
+            joint_pos.clamp_(limits[..., 0], limits[..., 1])
         joint_vel = torch.zeros_like(joint_pos)
         self._robot.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=env_ids)
         self._robot.write_root_velocity_to_sim_index(root_velocity=root_vel, env_ids=env_ids)
