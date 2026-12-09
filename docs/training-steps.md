@@ -27,6 +27,21 @@ uv run python scripts/export_training_summary.py "/實際/TensorBoard事件目�
 
 5. 將 JSON 與回放統計提交至該階段分支，推送前同步隊友變更。Repo 是公開的，checkpoint、原始事件、完整日誌與影片留在伺服器。
 
+## 第一階段｜多環境長訓
+
+先以 512 個環境短跑 50 次 PPO 更新。若共用 GPU 有餘裕，可再用 1,024 個環境跑一次。兩次順序執行，沿用相同 reward、種子和初始權重。比較 `環境數 × 50 × 24 ÷ Training time`，單位為 transitions/s。512 優先，若 1,024 的吞吐量更高且記憶體有餘裕，再選 1,024。
+
+```bash
+n=512  # 比較組改為 1024
+uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
+  --viz none --num_envs "$n" --seed 42 --max_iterations 50 env.race_level=LEVEL1 \
+  env.rewards.sprint_progress=0.5 env.rewards.sprint_finish=1.0
+```
+
+開始長訓前，從短測 run 的 `params/env.yaml` 核對 `num_envs` 與兩個 reward 權重，並確認有產生 checkpoint。以 4 小時為目標時，可預留約 20 分鐘給啟動與存檔。`--max_iterations` 估算為 `50 × 13200 ÷ 短測 Training time 秒數`，向下取整。例如短測 90 秒，可設 7300。選定環境數和迭代數後，以同一條指令在 `tmux` 啟動長訓。若原本使用期中 checkpoint，短測與長訓使用同一份初始權重。
+
+無畫面時可從 TensorBoard 查看 `Episode_Termination/finished`、`failed`、`sprint_progress` 與 `Metrics/error_vel_xy`。終止標量用於看趨勢，完賽率仍需用逐回合評估計算。長訓完成後另存 JSON，例如 `reports/stage1/candidate-512env-long-seed42.json`，填本次實際的環境數及迭代數。
+
 ## Git／LFS 推送故障排除 SOP
 
 適用於 VS Code 發佈／推送卡住或失敗。一次只保留一個 push；不要因為卡住就反覆按「發佈」。
