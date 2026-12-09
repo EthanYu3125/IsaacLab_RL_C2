@@ -26,3 +26,64 @@ uv run python scripts/export_training_summary.py "/實際/TensorBoard事件目�
 舊指令的 `$sha` 是訓練當時的 Git SHA，`$iterations` 是當時的 `--max_iterations`，`$progress` 和 `$finish` 是上方兩個完整的 `env.rewards.…=數值` 設定。若當時未記 SHA，先從該次 checkout 的 Git 紀錄核對；只有確認訓練後沒有切換或更新 commit 時，才使用目前的 `git rev-parse HEAD`。基準組改用 `--variant baseline`、另一個 JSON 檔名及對應路徑，並省略兩個 `--override`。
 
 5. 將 JSON 與回放統計提交至該階段分支，推送前同步隊友變更。Repo 是公開的，checkpoint、原始事件、完整日誌與影片留在伺服器。
+
+## Git／LFS 推送故障排除 SOP
+
+適用於 VS Code 發佈／推送卡住或失敗。一次只保留一個 push；不要因為卡住就反覆按「發佈」。
+
+1. **確認分支與提交。** 在專案根目錄執行，並確認目前分支是預期的階段分支、工作目錄內容正確：
+
+   ```bash
+   git status --short --branch
+   git branch --show-current
+   git rev-parse HEAD
+   git ls-remote origin refs/heads/Yu_stage1
+   ```
+
+   將 `Yu_stage1` 換成目前階段分支。`git ls-remote` 只查詢遠端分支 SHA，不會推送；記下本地與遠端 SHA。若遠端有本地尚未包含的隊友提交，先停止並按團隊流程整合，**不要 force push**。
+
+2. **中止卡住的推送。** 優先使用 VS Code 的取消操作；若 GUI 沒有取消選項，可在終端機找出相關程序：
+
+   ```bash
+   ps -eo pid,ppid,etime,stat,args | grep -E '[g]it push|[g]it-lfs pre-push|[g]it-lfs-transfer'
+   ```
+
+   對照命令列確認 PID 屬於本次 push。執行下列指令前，將尖括號中的佔位符換成實際 PID：
+
+   ```bash
+   kill -INT <git-push-PID>
+   ```
+
+   如果 `git-lfs pre-push` 或 `git-lfs-transfer` 子程序仍存在，重新檢查它們的 PID，僅對確認屬於本次 push 的程序送出 `kill -TERM <PID>`。不要使用 `killall`、廣泛的 `pkill`，也不要直接對不明程序使用 `kill -9`。確認舊程序都停止後再繼續。
+
+3. **確認 SSH 與 LFS 狀態。**
+
+   ```bash
+   ssh -T git@github.com
+   git lfs status
+   ```
+
+   SSH 認證成功表示基本 SSH 連線可用；若失敗，先修復 SSH key／GitHub 權限。若 push 卡在 `git-lfs-transfer`，嘗試下一步的單次 HTTPS 基本傳輸。
+
+4. **單次改用 LFS HTTPS 基本傳輸推送。**
+
+   ```bash
+   git -c lfs.basictransfersonly=true push origin Yu_stage1
+   ```
+
+   將分支名換成目前階段分支。這個選項只作用於這次命令，不會永久修改 Git 設定，也不會略過 LFS 檔案上傳；它讓 LFS 避開自訂 SSH 傳輸，改用基本 HTTP(S) 傳輸。Git 本身仍依 `origin` 設定的 URL 推送。不要用 `GIT_LFS_SKIP_PUSH` 或其他方式跳過 LFS。
+
+5. **確認遠端確實收到提交。** Push 成功後再查遠端 SHA：
+
+   ```bash
+   git rev-parse HEAD
+   git ls-remote origin refs/heads/Yu_stage1
+   ```
+
+   正常情況下，遠端分支 SHA 應與 `git rev-parse HEAD` 相同；若不同，先確認是否有其他人同時更新分支，不要直接 force push。若再次失敗，停止重試並保存錯誤訊息，另外檢查：
+
+   ```bash
+   git lfs logs last
+   ```
+
+   分享診斷輸出前先移除任何 token、密碼或私人路徑。不要用 force push 作為推送故障的解法。
