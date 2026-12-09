@@ -47,6 +47,8 @@ class RewardsCfg:
     joint_deviation_torso = -0.1
     feet_air_time = 0.25
     feet_slide = -0.1
+    sprint_progress = 0.0
+    sprint_finish = 0.0
 
     # term parameters
     tracking_std = 0.5  # velocity error at which the tracking rewards drop to exp(-1)
@@ -111,6 +113,16 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
     feet_vel = data.body_lin_vel_w.torch[:, env._feet_body_ids, :2]
     feet_slide = torch.sum(feet_vel.norm(dim=-1) * feet_contact, dim=1)
 
+    # Level 1 runs along world +X. Cap the speed incentive above the target.
+    sprint_progress = torch.zeros_like(lin_vel_error)
+    sprint_finish = torch.zeros_like(lin_vel_error)
+    if (cfg.sprint_progress or cfg.sprint_finish) and env.track.level.name == "LEVEL1":
+        target_speed = commands[:, 0].clamp_min(0.1)
+        forward_ratio = data.root_lin_vel_w.torch[:, 0] / target_speed
+        sprint_progress = forward_ratio.clamp(-1.0, 1.0) * moving * ~env._failed
+        # Rewards are integrated over step_dt in the environment. Pay once at crossing.
+        sprint_finish = env._finished.float() / env.step_dt
+
     return {
         "termination": env._failed.float(),
         "track_lin_vel_xy_exp": torch.exp(-lin_vel_error / cfg.tracking_std**2),
@@ -127,5 +139,7 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         "joint_deviation_torso": joint_deviation(env._torso_joint_ids),
         "feet_air_time": feet_air_time,
         "feet_slide": feet_slide,
+        "sprint_progress": sprint_progress,
+        "sprint_finish": sprint_finish,
     }
     # ==================== TODO: END ====================
