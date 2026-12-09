@@ -4,7 +4,7 @@
   "variant": "candidate",
   "level": "LEVEL1",
   "seed": 42,
-  "num_envs": 64,
+  "num_envs": 512,
   "max_iterations": 500,
   "overrides": [
     "env.rewards.sprint_progress=0.5",
