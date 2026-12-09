@@ -15,6 +15,7 @@ from isaaclab.sensors import ContactSensorCfg, RayCasterCfg, patterns
 from isaaclab.sim import SimulationCfg
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass, replace
+from isaaclab.visualizers.visualizer_cfg import VisualizerCfg
 from isaaclab_newton.physics import (
     KaminoPADMMSolverCfg,
     MJWarpSolverCfg,
@@ -107,8 +108,9 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     # simulation
     sim: SimulationCfg = SimulationCfg(
         dt=0.005,
-        render_interval=decimation,
+        render_interval=4 * decimation,
         physics=HumanoidGaitRlPhysicsCfg(),
+        default_visualizer_cfg=VisualizerCfg(max_visible_envs=1, randomly_sample_visible_envs=False),
         physics_material=sim_utils.RigidBodyMaterialCfg(
             friction_combine_mode="multiply",
             restitution_combine_mode="multiply",

@@ -16,6 +16,9 @@ class RaceProgress:
         self.ds = track.stations[1]
         self.previous = torch.zeros((count, 2), device=device)
         self.gate = torch.zeros(count, device=device, dtype=torch.long)
+        if not self.closed:
+            self.farthest_x = self.previous.new_zeros(count)
+            self.forward_progress = torch.zeros_like(self.farthest_x)
         gates = np.linspace(0, track.length, max(4, math.ceil(track.length / 2)) + 1)[1:]
         frames = [track.frame(s) for s in gates]
         self.gates = self.center.new_tensor(np.array([p for p, n in frames]))
@@ -42,6 +45,20 @@ class RaceProgress:
     def reset(self, ids):
         self.previous[ids] = 0
         self.gate[ids] = 0
+        if not self.closed:
+            self.farthest_x[ids] = 0
+            self.forward_progress[ids] = 0
+
+    def record_sprint_progress(self, xy, failed):
+        """Credit new forward distance only while the robot stays inside the lane."""
+        x, y = xy.unbind(dim=1)
+        inside = (y.abs() <= self.track.width / 2) & (self.previous[:, 1].abs() <= self.track.width / 2)
+        bounded_x = torch.where(x.isfinite(), x.clamp(0.0, self.track.length), self.farthest_x)
+        farthest_x = torch.maximum(self.farthest_x, bounded_x)
+        self.forward_progress[:] = torch.where(inside & ~failed, farthest_x - self.farthest_x, 0.0)
+        # Keep the high-water mark even on invalid steps so that re-entry cannot earn it again.
+        self.farthest_x.copy_(farthest_x)
+        self.previous.copy_(xy)
 
     def commands(self, xy, yaw):
         cmd = xy.new_zeros(len(xy), 3)

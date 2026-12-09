@@ -10,7 +10,8 @@ by the weight of the same name in :class:`RewardsCfg` and by ``step_dt``, then s
 
 Edit only the blocks framed by ``TODO: EDIT BELOW`` and ``TODO: END``.
 
-The default terms and weights follow Isaac Lab's G1 rough-terrain velocity task.
+LEVEL1 scores commanded progress and finishing. The circuit rewards follow the
+Isaac Lab G1 rough-terrain velocity task.
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ import torch
 
 from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_apply_inverse, yaw_quat
+
+from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel
 
 if TYPE_CHECKING:
     from .env import HumanoidGaitRlEnv
@@ -48,6 +51,12 @@ class RewardsCfg:
     feet_air_time = 0.25
     feet_slide = -0.1
 
+    # LEVEL1 weights, expressed per meter and per completed sprint.
+    forward_progress = 1.0
+    finish_bonus = 60.0
+    sprint_tracking_std_xy = 0.5  # m/s
+    sprint_tracking_std_yaw = 0.5  # rad/s
+
     # term parameters
     tracking_std = 0.5  # velocity error at which the tracking rewards drop to exp(-1)
     feet_air_time_max = 0.4  # [s], single-stance time rewarded per step
@@ -55,28 +64,40 @@ class RewardsCfg:
     # ==================== TODO: END ====================
 
 
-def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.Tensor]:
+def velocity_command_errors(env: HumanoidGaitRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
+    """Planar error in the robot's yaw frame and yaw-rate error in the world frame."""
+    data = env._robot.data
+    vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch), data.root_lin_vel_w.torch[:, :3])
+    return env._commands[:, :2] - vel_yaw[:, :2], env._commands[:, 2] - data.root_ang_vel_w.torch[:, 2]
+
+
+def compute_rewards(
+    env: HumanoidGaitRlEnv,
+    cfg: RewardsCfg,
+    *,
+    command_errors: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> dict[str, torch.Tensor]:
     """Raw value of every reward term.
 
     Returns ``{term name: tensor of shape (num_envs,)}``; every name needs a weight in :class:`RewardsCfg`.
     Only read from ``env``: writing to it changes the task itself.
     """
     # ==================== TODO: EDIT BELOW (reward terms) ====================
+    lin_delta, yaw_delta = velocity_command_errors(env) if command_errors is None else command_errors
+    lin_vel_error = lin_delta.square().sum(dim=1)
+    yaw_rate_error = yaw_delta.square()
+    if env.track.level == RaceLevel.LEVEL1:
+        tracking_error = lin_vel_error / cfg.sprint_tracking_std_xy**2 + yaw_rate_error / cfg.sprint_tracking_std_yaw**2
+        match = (-tracking_error).exp().nan_to_num(nan=0.0)
+        # Distance and finish are event amounts. Undo the aggregate time-step multiplier.
+        return {
+            "forward_progress": env.race.forward_progress * match / env.step_dt,
+            "finish_bonus": env._finished.float() / env.step_dt,
+        }
+
     data = env._robot.data
-    contact = env._contact_sensor.data
-    commands = env._commands
     joint_pos = data.joint_pos.torch
     default_joint_pos = data.default_joint_pos.torch
-    moving = torch.linalg.norm(commands[:, :2], dim=1) > 0.1
-
-    # velocity tracking: linear in the gravity-aligned (yaw) frame, yaw rate in world frame
-    vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch), data.root_lin_vel_w.torch[:, :3])
-    lin_vel_error = torch.sum(torch.square(commands[:, :2] - vel_yaw[:, :2]), dim=1)
-    yaw_rate_error = torch.square(commands[:, 2] - data.root_ang_vel_w.torch[:, 2])
-
-    # base stability
-    ang_vel_xy = torch.sum(torch.square(data.root_ang_vel_b.torch[:, :2]), dim=1)
-    flat_orientation = torch.sum(torch.square(data.projected_gravity_b.torch[:, :2]), dim=1)
 
     # joint effort / smoothness
     joint_torques = torch.sum(
@@ -95,6 +116,21 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
     # deviation from the default pose of joints not essential for walking
     def joint_deviation(joint_ids):
         return torch.sum(torch.abs(joint_pos[:, joint_ids] - default_joint_pos[:, joint_ids]), dim=1)
+
+    common = {
+        "dof_torques_l2": joint_torques,
+        "dof_acc_l2": joint_accel,
+        "action_rate_l2": action_rate,
+        "dof_pos_limits": joint_pos_limits,
+    }
+    finger_deviation = joint_deviation(env._finger_joint_ids)
+
+    contact = env._contact_sensor.data
+    commands = env._commands
+    moving = torch.linalg.norm(commands[:, :2], dim=1) > 0.1
+
+    ang_vel_xy = torch.sum(torch.square(data.root_ang_vel_b.torch[:, :2]), dim=1)
+    flat_orientation = torch.sum(torch.square(data.projected_gravity_b.torch[:, :2]), dim=1)
 
     # feet: reward single-stance steps
     air_time = contact.current_air_time.torch[:, env._feet_sensor_ids]
@@ -117,13 +153,10 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         "track_ang_vel_z_exp": torch.exp(-yaw_rate_error / cfg.tracking_std**2),
         "ang_vel_xy_l2": ang_vel_xy,
         "flat_orientation_l2": flat_orientation,
-        "dof_torques_l2": joint_torques,
-        "dof_acc_l2": joint_accel,
-        "action_rate_l2": action_rate,
-        "dof_pos_limits": joint_pos_limits,
+        **common,
         "joint_deviation_hip": joint_deviation(env._hip_joint_ids),
         "joint_deviation_arms": joint_deviation(env._arm_joint_ids),
-        "joint_deviation_fingers": joint_deviation(env._finger_joint_ids),
+        "joint_deviation_fingers": finger_deviation,
         "joint_deviation_torso": joint_deviation(env._torso_joint_ids),
         "feet_air_time": feet_air_time,
         "feet_slide": feet_slide,

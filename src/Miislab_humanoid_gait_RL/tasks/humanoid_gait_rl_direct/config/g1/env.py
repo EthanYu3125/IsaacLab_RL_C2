@@ -14,13 +14,14 @@ import warp as wp
 
 from isaaclab.envs import DirectRLEnv
 from isaaclab.utils import index_fill_
-from isaaclab.utils.math import quat_apply, quat_apply_inverse, yaw_quat
-from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
+from isaaclab.utils.math import quat_apply
+from isaaclab.utils.warp import convert_to_warp_mesh
 
 from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel, RaceTrack
 
+from .height_scan import compute_track_heights
 from .race import RaceProgress, finish_vertices
-from .rewards import compute_rewards
+from .rewards import compute_rewards, velocity_command_errors
 
 if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
@@ -50,6 +51,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._finished = self._failed.clone()
         if self.track.level == RaceLevel.LEVEL1:
+            self._commands[:, 0] = self.race.speed[0]
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
             self._previous_finish_xy = torch.zeros(self.num_envs, len(self._finish_bodies), 2, device=self.device)
         colliders = [p.vertices for p in self.track.pieces if p.collision]
@@ -83,11 +85,23 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._error_vel_xy_sum = torch.zeros(self.num_envs, device=self.device)
         self._error_vel_yaw_sum = torch.zeros(self.num_envs, device=self.device)
 
+    def _setup_scene(self) -> None:
+        """Place the initial preview camera relative to the first race environment."""
+        camera = self.cfg.sim.default_visualizer_cfg
+        if camera is None or "newton_gl" not in self.sim.resolve_visualizer_types():
+            return
+
+        origin = self.scene.env_origins[0].tolist()
+        eye = tuple(center + offset for center, offset in zip(origin, camera.eye, strict=True))
+        target = tuple(center + offset for center, offset in zip(origin, camera.lookat, strict=True))
+        self.sim.set_camera_view(eye, target)
+
     def _position(self):
         return self._robot.data.root_pos_w.torch[:, :2] - self._terrain.env_origins[:, :2]
 
     def _update_commands(self):
-        self._commands[:] = self.race.commands(self._position(), self._robot.data.heading_w.torch)
+        if self.track.level != RaceLevel.LEVEL1:
+            self._commands[:] = self.race.commands(self._position(), self._robot.data.heading_w.torch)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._actions = actions.clone()
@@ -102,11 +116,16 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._update_commands()
         # Preserve the mounted scanner's yaw-aligned ray grid. Intersect the local lane
         # in addition to the global ground, excluding G1 and other cloned worlds.
-        ground = self._height_scanner.data.ray_hits_w.torch[..., 2]
-        rays = self._height_scanner.ray_starts_w.torch - self._terrain.env_origins[:, None, :]
-        hits = raycast_mesh(rays, self._height_scanner.ray_directions_w.torch, self._track_mesh)[0][..., 2]
-        surface = torch.maximum(ground, torch.where(hits.isfinite(), hits + self._terrain.env_origins[:, 2:3], ground))
-        height_scan = (self._height_scanner.data.pos_w.torch[:, 2:3] - surface - 0.5).clip(-1.0, 1.0)
+        scanner = self._height_scanner
+        scan_data = scanner.data
+        height_scan = compute_track_heights(
+            self._track_mesh,
+            scan_data.ray_hits_w.torch,
+            scanner.ray_starts_w.torch,
+            scanner.ray_directions_w.torch,
+            scan_data.pos_w.torch,
+            self._terrain.env_origins,
+        )
         obs = torch.cat(
             (
                 data.root_com_lin_vel_b.torch,  # 3
@@ -123,8 +142,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         return {"policy": obs}
 
     def _get_rewards(self) -> torch.Tensor:
+        errors = velocity_command_errors(self)
         reward = torch.zeros(self.num_envs, device=self.device)
-        for name, value in compute_rewards(self, self.cfg.rewards).items():
+        for name, value in compute_rewards(self, self.cfg.rewards, command_errors=errors).items():
             weight = getattr(self.cfg.rewards, name, None)
             if weight is None:
                 raise KeyError(f"Reward term '{name}' has no weight: add `{name} = ...` to RewardsCfg in rewards.py")
@@ -134,11 +154,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._episode_sums[name] += value
             reward += value
 
-        # tracking errors for logging only, they do not enter the reward
-        data = self._robot.data
-        vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch), data.root_lin_vel_w.torch[:, :3])
-        self._error_vel_xy_sum += torch.linalg.norm(self._commands[:, :2] - vel_yaw[:, :2], dim=1)
-        self._error_vel_yaw_sum += torch.abs(self._commands[:, 2] - data.root_ang_vel_w.torch[:, 2])
+        lin_vel_error, yaw_rate_error = errors
+        self._error_vel_xy_sum += torch.linalg.norm(lin_vel_error, dim=1)
+        self._error_vel_yaw_sum += yaw_rate_error.abs()
         return reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -169,6 +187,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             )
             self._failed |= data.projected_gravity_b.torch[:, 2] > -0.5
             self._finished[:] = crossed & ~self._failed
+            self.race.record_sprint_progress(self._position(), self._failed)
         else:
             self._finished[:] = self.race.update(self._position())
         terminated = self._failed | self._finished

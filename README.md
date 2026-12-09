@@ -12,13 +12,15 @@
 | LEVEL2 | 50 m | 25 s | 操場環線，依序通過檢查點並正向通過終點。跌倒、碰欄可繼續。 |
 | LEVEL3 | 約 110.66 m | 40 s | 依參考圖與 2.5 m 淨寬定標，含坡丘、波浪、交錯柱、粗糙地、階梯、箱格和低摩擦彎道。規則同 LEVEL2。 |
 
+使用 `--visualizer newton_gl` 開啟訓練預覽時，預設顯示第 0 組環境，相機起始位置也會對準該組起點。預覽每 4 個策略步更新一次，可用 `env.sim.render_interval=4` 改回每步更新，或用 `--visualizer none` 純訓練。`--num_envs` 控制平行環境數，`--max_visible_envs` 控制預覽數量。
+
 ```bash
-uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 
---num_envs 64 --visualizer newton_gl env.race_level=LEVEL1 --max_iterations 72000
-  
-uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 
---num_envs 1 --visualizer newton_gl --checkpoint logs/skrl/humanoid_gait_rl_g1/ env.race_level=LEVEL1
+uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 env.race_level=LEVEL1 --visualizer newton_gl --num_envs 64 --max_iterations 1200
+uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 env.race_level=LEVEL1 --visualizer newton_gl --checkpoint "$checkpoint" --num_envs 1500 --max_iterations 1200
+uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 --num_envs 1 --visualizer newton_gl --checkpoint path/to/agent.pt env.race_level=LEVEL1
 ```
+
+LEVEL1 從站姿起跑。沿跑道到達新的最遠位置時，以新增前進公尺數乘上平面速度與轉向命令的符合度計分，完全符合命令時每公尺得 1 分。合法正向越線一次加 60 分。訓練與回放直立步態時，都使用上方的 LEVEL1 設定。既有雙肘 checkpoint 的關節參考姿勢與此模式不同，直立模式可從零訓練或載入既有直立 checkpoint。
 
 可覆寫 `env.track_width`（共用淨寬）、`env.sprint_length`（直道長度）、`env.oval_length`（操場圈長）及 `env.forward_speed`（m/s，預設 0 表示依時限與路徑自動估算）。Level 2、3 使用前方 1.5 m 的中心線目標，轉向命令上限為 1 rad/s。截圖腳本會載入選定的訓練場景與 G1，在 `artifacts/scene_acceptance/` 輸出俯視、起點與細節三張 PNG。
 
