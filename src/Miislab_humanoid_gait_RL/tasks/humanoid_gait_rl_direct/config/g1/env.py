@@ -227,7 +227,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         root_pose = self._robot.data.default_root_pose.torch[env_ids].clone()
         root_pose[:, :3] += self._terrain.env_origins[env_ids]
         root_pose[:, 2] += self.track.surface_height
-        root_pose[:, 3:7] = self.race.spawn_quat
+        root_pose[:, 3:7] = self.race.spawn_quat[env_ids]
         root_vel = self._robot.data.default_root_vel.torch[env_ids].clone()
         joint_pos = self._robot.data.default_joint_pos.torch[env_ids]
         self._robot.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=env_ids)

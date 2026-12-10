@@ -84,7 +84,10 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
             torch.testing.assert_close(simulator_joints[ids], nominal[ids], atol=0.0, rtol=0.0)
 
     torch.testing.assert_close(simulator_pose[ids, 2], origins[ids, 2] + 0.78)
-    torch.testing.assert_close(simulator_pose[ids, 3:], env.race.spawn_quat.expand(2, -1))
+    torch.testing.assert_close(simulator_pose[ids, 3:], env.race.spawn_quat[ids])
+    if level == RaceLevel.LEVEL2:
+        torch.testing.assert_close(simulator_pose[0, 3:], torch.tensor([0.0, 0.0, 0.0, 1.0]))
+        torch.testing.assert_close(simulator_pose[2, 3:], torch.tensor([0.0, 0.0, 1.0, 0.0]))
     torch.testing.assert_close(simulator_root_vel[ids], root_vel[ids])
     torch.testing.assert_close(nominal, torch.full_like(nominal, 0.2))
     torch.testing.assert_close(simulator_joints[1], torch.full((37,), 2.0))

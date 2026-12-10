@@ -51,7 +51,7 @@ class RewardsCfg:
     feet_slide = -0.1
 
     # Weights for progress per meter, event bonuses, and penalties per second.
-    forward_progress = 3
+    forward_progress = 6
     finish_bonus = 100.0
     both_feet_airborne = -0.1
     prolonged_double_support = -0.5
