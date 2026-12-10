@@ -1,289 +1,289 @@
 {
   "schema_version": 1,
-  "commit": "334b9ae0ffc4a2dbf309376229e6fed66989c544",
+  "commit": "598ad66ac2363ddcda4598d80ac57b22d45a9e76",
   "variant": "candidate",
   "level": "LEVEL1",
   "seed": 42,
   "num_envs": 512,
-  "max_iterations": 500,
+  "max_iterations": 30000,
   "overrides": [
     "env.rewards.sprint_progress=0.5",
     "env.rewards.sprint_finish=1.0"
   ],
-  "checkpoint_sha256": "d04ce4278a068b7f41842b5e822ddc5b4a060d60ea4f0266af1b2e8a6c02ef8d",
+  "checkpoint_sha256": "67957e97883142ea6d97f7e7adba28e43486a1536667ef60f7f4cc22881db293",
   "initial_checkpoint_sha256": null,
   "tensorboard_scalars": {
     "Episode / Total timesteps (max)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 500.0,
-      "last_20_finite_mean": 236.7,
+      "last_step": 720000,
+      "last_value": 480.0,
+      "last_20_finite_mean": 489.1,
       "nonfinite_samples": 0
     },
     "Episode / Total timesteps (mean)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 116.17357635498047,
-      "last_20_finite_mean": 83.10437660217285,
+      "last_step": 720000,
+      "last_value": 434.267333984375,
+      "last_20_finite_mean": 433.41455230712893,
       "nonfinite_samples": 0
     },
     "Episode / Total timesteps (min)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 41.0,
-      "last_20_finite_mean": 37.0,
+      "last_step": 720000,
+      "last_value": 47.0,
+      "last_20_finite_mean": 46.85,
       "nonfinite_samples": 0
     },
     "Episode_Reward/action_rate_l2": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.10332304239273071,
-      "last_20_finite_mean": -0.07065505143254995,
+      "last_step": 720000,
+      "last_value": -0.5310543775558472,
+      "last_20_finite_mean": -0.5352710604667663,
       "nonfinite_samples": 0
     },
     "Episode_Reward/ang_vel_xy_l2": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.06387625634670258,
-      "last_20_finite_mean": -0.04473037607967854,
+      "last_step": 720000,
+      "last_value": -0.02971312403678894,
+      "last_20_finite_mean": -0.027933410089462995,
       "nonfinite_samples": 0
     },
     "Episode_Reward/dof_acc_l2": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.022456903010606766,
-      "last_20_finite_mean": -0.013138588704168796,
+      "last_step": 720000,
+      "last_value": -0.04466988518834114,
+      "last_20_finite_mean": -0.04265727195888758,
       "nonfinite_samples": 0
     },
     "Episode_Reward/dof_pos_limits": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.007743110880255699,
-      "last_20_finite_mean": -0.004948902525939047,
+      "last_step": 720000,
+      "last_value": -0.03739487752318382,
+      "last_20_finite_mean": -0.03573780283331871,
       "nonfinite_samples": 0
     },
     "Episode_Reward/dof_torques_l2": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.0006004393217153847,
-      "last_20_finite_mean": -0.00036680759803857653,
+      "last_step": 720000,
+      "last_value": -0.012646881863474846,
+      "last_20_finite_mean": -0.012326316023245455,
       "nonfinite_samples": 0
     },
     "Episode_Reward/feet_air_time": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 0.0008364758105017245,
-      "last_20_finite_mean": 0.0005606072576483711,
+      "last_step": 720000,
+      "last_value": 0.0032125096768140793,
+      "last_20_finite_mean": 0.0033052727929316463,
       "nonfinite_samples": 0
     },
     "Episode_Reward/feet_slide": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.011080269701778889,
-      "last_20_finite_mean": -0.007417554012499749,
+      "last_step": 720000,
+      "last_value": -0.04650718718767166,
+      "last_20_finite_mean": -0.046568301506340504,
       "nonfinite_samples": 0
     },
     "Episode_Reward/flat_orientation_l2": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.013629540801048279,
-      "last_20_finite_mean": -0.00885969044174999,
+      "last_step": 720000,
+      "last_value": -0.5303908586502075,
+      "last_20_finite_mean": -0.5119434878230095,
       "nonfinite_samples": 0
     },
     "Episode_Reward/joint_deviation_arms": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.024994507431983948,
-      "last_20_finite_mean": -0.01681303237564862,
+      "last_step": 720000,
+      "last_value": -0.20466220378875732,
+      "last_20_finite_mean": -0.16461748108267785,
       "nonfinite_samples": 0
     },
     "Episode_Reward/joint_deviation_fingers": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.015136877074837685,
-      "last_20_finite_mean": -0.009995499439537526,
+      "last_step": 720000,
+      "last_value": -0.1103753000497818,
+      "last_20_finite_mean": -0.11091940365731716,
       "nonfinite_samples": 0
     },
     "Episode_Reward/joint_deviation_hip": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.011978632770478725,
-      "last_20_finite_mean": -0.00828712882939726,
+      "last_step": 720000,
+      "last_value": -0.26388540863990784,
+      "last_20_finite_mean": -0.2538784995675087,
       "nonfinite_samples": 0
     },
     "Episode_Reward/joint_deviation_torso": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.0035392495337873697,
-      "last_20_finite_mean": -0.0023438090342096985,
+      "last_step": 720000,
+      "last_value": -0.00951617956161499,
+      "last_20_finite_mean": -0.00981669849716127,
       "nonfinite_samples": 0
     },
     "Episode_Reward/sprint_finish": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 0.0,
-      "last_20_finite_mean": 0.0,
+      "last_step": 720000,
+      "last_value": 0.0973111093044281,
+      "last_20_finite_mean": 0.09731201156973839,
       "nonfinite_samples": 0
     },
     "Episode_Reward/sprint_progress": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 0.0,
-      "last_20_finite_mean": 0.0,
+      "last_step": 720000,
+      "last_value": 0.4154375195503235,
+      "last_20_finite_mean": 0.41439036577939986,
       "nonfinite_samples": 0
     },
     "Episode_Reward/termination": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.398333340883255,
-      "last_20_finite_mean": -0.399916672706604,
+      "last_step": 720000,
+      "last_value": -0.01075555570423603,
+      "last_20_finite_mean": -0.010728349024429918,
       "nonfinite_samples": 0
     },
     "Episode_Reward/track_ang_vel_z_exp": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 0.040737077593803406,
-      "last_20_finite_mean": 0.028961378801614045,
+      "last_step": 720000,
+      "last_value": 1.343471884727478,
+      "last_20_finite_mean": 1.3060447514057159,
       "nonfinite_samples": 0
     },
     "Episode_Reward/track_lin_vel_xy_exp": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 0.04223289340734482,
-      "last_20_finite_mean": 0.028104298654943703,
+      "last_step": 720000,
+      "last_value": 0.7647557854652405,
+      "last_20_finite_mean": 0.7613810122013092,
       "nonfinite_samples": 0
     },
     "Episode_Termination/failed": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 4.2166666984558105,
-      "last_20_finite_mean": 6.280416631698609,
+      "last_step": 720000,
+      "last_value": 0.04874999821186066,
+      "last_20_finite_mean": 0.04609722224995494,
       "nonfinite_samples": 0
     },
     "Episode_Termination/finished": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 0.0,
-      "last_20_finite_mean": 0.0,
+      "last_step": 720000,
+      "last_value": 1.6434721946716309,
+      "last_20_finite_mean": 1.6596111118793488,
       "nonfinite_samples": 0
     },
     "Episode_Termination/time_out": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 0.008333333767950535,
-      "last_20_finite_mean": 0.00041666668839752675,
+      "last_step": 720000,
+      "last_value": 0.0,
+      "last_20_finite_mean": 0.00010416666918899864,
       "nonfinite_samples": 0
     },
     "Learning / Learning rate": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 7.608596206409857e-05,
-      "last_20_finite_mean": 8.559670677641407e-05,
+      "last_step": 720000,
+      "last_value": 9.11251026991522e-06,
+      "last_20_finite_mean": 1.1218685358471703e-05,
       "nonfinite_samples": 0
     },
     "Loss / Entropy loss": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.40995296835899353,
-      "last_20_finite_mean": -0.4082241177558899,
+      "last_step": 720000,
+      "last_value": -0.3946399390697479,
+      "last_20_finite_mean": -0.3962779358029366,
       "nonfinite_samples": 0
     },
     "Loss / Policy loss": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.02159975841641426,
-      "last_20_finite_mean": -0.021540530305355788,
+      "last_step": 720000,
+      "last_value": -0.005333891604095697,
+      "last_20_finite_mean": -0.006625876179896295,
       "nonfinite_samples": 0
     },
     "Loss / Value loss": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 0.04492299258708954,
-      "last_20_finite_mean": 0.027939062099903822,
+      "last_step": 720000,
+      "last_value": 0.01952429488301277,
+      "last_20_finite_mean": 0.019436207972466944,
       "nonfinite_samples": 0
     },
     "Metrics/error_vel_xy": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 0.942107081413269,
-      "last_20_finite_mean": 0.9696855157613754,
+      "last_step": 720000,
+      "last_value": 0.1639203578233719,
+      "last_20_finite_mean": 0.16467077732086183,
       "nonfinite_samples": 0
     },
     "Metrics/error_vel_yaw": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 3.2862374782562256,
-      "last_20_finite_mean": 3.2580281257629395,
+      "last_step": 720000,
+      "last_value": 0.2517659068107605,
+      "last_20_finite_mean": 0.2652773499488831,
       "nonfinite_samples": 0
     },
     "Policy / Standard deviation": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 1.0205602645874023,
-      "last_20_finite_mean": 1.0096996545791626,
+      "last_step": 720000,
+      "last_value": 1.2648571729660034,
+      "last_20_finite_mean": 1.2723893404006958,
       "nonfinite_samples": 0
     },
     "Reward / Instantaneous reward (max)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 0.04470148682594299,
-      "last_20_finite_mean": 0.045744246989488604,
+      "last_step": 720000,
+      "last_value": 1.037845253944397,
+      "last_20_finite_mean": 1.0390812158584595,
       "nonfinite_samples": 0
     },
     "Reward / Instantaneous reward (mean)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -0.04880639538168907,
-      "last_20_finite_mean": -0.06447671838104725,
+      "last_step": 720000,
+      "last_value": 0.018239310011267662,
+      "last_20_finite_mean": 0.0189157803542912,
       "nonfinite_samples": 0
     },
     "Reward / Instantaneous reward (min)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -4.151092052459717,
-      "last_20_finite_mean": -4.158610868453979,
+      "last_step": 720000,
+      "last_value": -4.323444366455078,
+      "last_20_finite_mean": -4.2210200548172,
       "nonfinite_samples": 0
     },
     "Reward / Total reward (max)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -4.5964674949646,
-      "last_20_finite_mean": -4.359737825393677,
+      "last_step": 720000,
+      "last_value": 9.794649124145508,
+      "last_20_finite_mean": 10.013346004486085,
       "nonfinite_samples": 0
     },
     "Reward / Total reward (mean)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -5.908214569091797,
-      "last_20_finite_mean": -5.2998549222946165,
+      "last_step": 720000,
+      "last_value": 7.91975736618042,
+      "last_20_finite_mean": 8.201479625701904,
       "nonfinite_samples": 0
     },
     "Reward / Total reward (min)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": -10.803082466125488,
-      "last_20_finite_mean": -7.8745688676834105,
+      "last_step": 720000,
+      "last_value": -7.428214073181152,
+      "last_20_finite_mean": -10.233639669418334,
       "nonfinite_samples": 0
     },
     "Stats / Algorithm update time (ms)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 31.60872459411621,
-      "last_20_finite_mean": 31.625359058380127,
+      "last_step": 720000,
+      "last_value": 31.947818756103516,
+      "last_20_finite_mean": 31.932285213470458,
       "nonfinite_samples": 0
     },
     "Stats / Env stepping time (ms)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 23.0833740234375,
-      "last_20_finite_mean": 22.695991611480714,
+      "last_step": 720000,
+      "last_value": 22.060382843017578,
+      "last_20_finite_mean": 22.084611320495604,
       "nonfinite_samples": 0
     },
     "Stats / Inference time (ms)": {
       "samples": 100,
-      "last_step": 12000,
-      "last_value": 0.2627035081386566,
-      "last_20_finite_mean": 0.26155412197113037,
+      "last_step": 720000,
+      "last_value": 0.261757493019104,
+      "last_20_finite_mean": 0.2619140073657036,
       "nonfinite_samples": 0
     }
   }

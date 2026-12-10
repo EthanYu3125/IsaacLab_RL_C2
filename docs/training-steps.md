@@ -16,6 +16,7 @@ uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direc
 4. 匯出摘要。範例對應第一階段跑 10 次迭代的候選組，已展開 reward 設定，不需要先宣告 Bash 變數。將兩個路徑與 `<訓練當時的 Git SHA>` 換成實際值。若有續訓，在匯出指令附加 `--initial-checkpoint` 與起始模型路徑。
 
 ```bash
+rm reports/stage1/candidate-smoke-seed42.json
 uv run python scripts/export_training_summary.py "/實際/TensorBoard事件目錄" \
   reports/stage1/candidate-smoke-seed42.json \
   --commit "<訓練當時的 Git SHA>" --variant candidate --level LEVEL1 \
