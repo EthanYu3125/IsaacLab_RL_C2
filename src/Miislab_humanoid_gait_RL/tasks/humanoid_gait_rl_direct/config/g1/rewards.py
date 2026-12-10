@@ -15,6 +15,7 @@ The default terms and weights follow Isaac Lab's G1 rough-terrain velocity task.
 
 from __future__ import annotations
 
+from math import isnan
 from typing import TYPE_CHECKING
 
 import torch
@@ -34,7 +35,7 @@ class RewardsCfg:
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
     termination = -200.0
     track_lin_vel_xy_exp = 1.0
-    track_ang_vel_z_exp = 2.0
+    track_ang_vel_z_exp = float("nan")  # resolved from the race level unless overridden
     ang_vel_xy_l2 = -0.05
     flat_orientation_l2 = -1.0
     dof_torques_l2 = -1.5e-7
@@ -55,6 +56,12 @@ class RewardsCfg:
     feet_air_time_max = 0.4  # [s], single-stance time rewarded per step
     feet_contact_force_threshold = 1.0  # [N], a foot pushing harder than this counts as touching the ground
     # ==================== TODO: END ====================
+
+
+# Resolve after CLI parsing so an explicit weight, including zero, wins.
+def configure_reward_defaults(cfg: RewardsCfg, *, level2: bool) -> None:
+    if isnan(cfg.track_ang_vel_z_exp):
+        cfg.track_ang_vel_z_exp = 3.0 if level2 else 2.0
 
 
 def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.Tensor]:
