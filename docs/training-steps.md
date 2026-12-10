@@ -10,7 +10,7 @@
 
 ## 本輪｜驗證 LEVEL2 權重預設
 
-同步 `Yu_stage2` 並記下 Git SHA。用同一份 LEVEL1 checkpoint 跑 10 次更新，訓練指令省略所有 reward 覆寫。
+同步 `Yu_stage2` 並記下 Git SHA。此分支的共用 yaw 預設為 3.0，LEVEL1 驗收請使用 `Yu_stage1`。用同一份 LEVEL1 checkpoint 跑 10 次更新，訓練指令省略所有 reward 覆寫。
 
 ```bash
 task=Miislab-Humanoid-Gait-Rl-G1-Direct-v1
@@ -39,6 +39,6 @@ done
 
 各回放 20 回合，記完賽數、未完賽時通過的檢查點數及碰欄或跌倒。順手記一句「直道走得慢」或「主要時間花在停下轉向」。候選應增加有效進度，同時維持可過彎的步態。
 
-實驗期間用 CLI 覆寫測試權重。線速度權重定案後，將 LEVEL2 入選值寫入 `rewards.py` 的關卡預設，並用省略 reward 覆寫的命令核對 `params/env.yaml`。
+實驗期間用 CLI 覆寫測試權重。線速度權重定案後，將 LEVEL2 入選值寫入 `rewards.py` 的分支預設，並用省略 reward 覆寫的命令核對 `params/env.yaml`。
 
 每次手動下載 run 至本地 `logs/`，附訓練 SHA、起始 checkpoint 與回放結果。事件檔、`params/` 及 checkpoint 放在 Git 之外。
