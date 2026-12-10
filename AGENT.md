@@ -4,6 +4,15 @@
 
 在 Isaac Lab 以 skrl PPO 訓練 Unitree G1。主要工作是調整 `rewards.py`，根據各階段賽道完成模型訓練與驗收，並說明每項 reward 的設計依據、預期行為和實驗結果。競賽要求以 [期末競賽投影片](slide/期末競賽說明.pptx) 為準，保留 310 維觀測、37 維動作及策略網路層大小 `[512, 256, 128]`。最終交付可由 G1 任務載入的 `.pt` checkpoint 與 reward 設計說明。
 
+## 可修改的 G1 任務檔案
+
+以下四個檔案皆可依訓練需求修改，位於 `src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/`。
+
+- `rewards.py`：reward 計算、權重及參數。
+- `race.py`：賽道進度、檢查點、方向與速度指令。
+- `env.py`：環境步進、回合重設及終止判定。
+- `env_cfg.py`：環境場景、地形及訓練設定。
+
 ## 三階段里程碑
 
 | 階段 | 允許修改的 Git 分支 | 截止（台北時間） | 驗收目標 |
