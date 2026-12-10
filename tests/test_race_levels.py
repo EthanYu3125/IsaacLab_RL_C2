@@ -1,15 +1,19 @@
+import math
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
 
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 
 
 @pytest.mark.parametrize(
     ("level", "length", "timeout"),
-    [(RaceLevel.LEVEL1, 12.0, 10), (RaceLevel.LEVEL2, 63.0, 25), (RaceLevel.LEVEL3, 110.655, 40)],
+    [(RaceLevel.LEVEL1, 12.0, 15), (RaceLevel.LEVEL2, 63.0, 25), (RaceLevel.LEVEL3, 110.655, 40)],
 )
 def test_track_geometry_and_speed_budget(level, length, timeout):
     track = RaceTrack(level, sprint_length=12, oval_length=63)
@@ -20,9 +24,70 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
     commands = race.commands(torch.zeros(2, 2), torch.zeros(2))
     assert torch.all(commands[:, 0] > 0) and torch.all(commands[:, 1] == 0)
     if level == RaceLevel.LEVEL1:
+        default_track = RaceTrack()
+        default_race = RaceProgress(default_track, 2, "cpu")
+        expected_speed = 1.05 * default_track.length / 9.0
+        torch.testing.assert_close(
+            default_race.commands(torch.zeros(2, 2), torch.zeros(2))[:, 0], torch.full((2,), expected_speed)
+        )
+        manual = RaceProgress(track, 2, "cpu", speed=0.8)
+        torch.testing.assert_close(manual.commands(torch.zeros(2, 2), torch.zeros(2))[:, 0], torch.full((2,), 0.8))
         assert commands[:, 2].abs().sum() == 0
     else:
         assert race.commands(torch.zeros(2, 2), torch.full((2,), 3.14))[:, 0].sum() == 0
+
+
+def test_sprint_commands_steer_to_centerline_and_keep_pointing_forward_after_finish():
+    track = RaceTrack(sprint_length=12.0)
+    xy = torch.tensor(
+        [[4.0, 0.0], [4.0, 0.6], [4.0, -0.6], [4.0, 0.0], [4.0, 0.0], [11.5, 0.1], [12.0, 0.0], [12.2, 0.6]]
+    )
+    yaw = torch.tensor([0.0, 0.0, 0.0, 3.0, math.tau - 0.25, 0.0, 0.0, 0.0])
+    race = RaceProgress(track, len(xy), "cpu", speed=0.8)
+    commands = race.commands(xy, yaw)
+
+    correction = 2 * math.atan2(0.6, 1.5)
+    end_correction = 2 * math.atan2(0.1, 0.5)
+    torch.testing.assert_close(
+        commands,
+        torch.tensor(
+            [
+                [0.8, 0.0, 0.0],
+                [0.8, 0.0, -correction],
+                [0.8, 0.0, correction],
+                [0.0, 0.0, -1.0],
+                [0.8, 0.0, 0.5],
+                [0.8, 0.0, -end_correction],
+                [0.8, 0.0, 0.0],
+                [0.8, 0.0, 0.0],
+            ]
+        ),
+    )
+
+
+def test_sprint_environment_refreshes_commands_from_each_worlds_local_pose():
+    track = RaceTrack()
+    origins = torch.tensor([[0.0, 0.0, 0.0], [15.0, 10.0, 0.0]])
+    data = SimpleNamespace(
+        root_pos_w=SimpleNamespace(torch=origins + torch.tensor([[3.0, 0.4, 0.8], [3.0, -0.4, 0.8]])),
+        heading_w=SimpleNamespace(torch=torch.zeros(2)),
+    )
+    env = SimpleNamespace(
+        track=track,
+        race=RaceProgress(track, 2, "cpu", speed=0.8),
+        _commands=torch.zeros(2, 3),
+        _robot=SimpleNamespace(data=data),
+        _terrain=SimpleNamespace(env_origins=origins),
+    )
+    env._position = lambda: HumanoidGaitRlEnv._position(env)
+    HumanoidGaitRlEnv._update_commands(env)
+    turn = 2 * math.atan2(0.4, 1.5)
+    torch.testing.assert_close(env._commands, torch.tensor([[0.8, 0.0, -turn], [0.8, 0.0, turn]]))
+
+    data.root_pos_w.torch[0] = origins[0] + torch.tensor([0.0, 0.0, 0.8])
+    data.heading_w.torch[1] = -1.0
+    HumanoidGaitRlEnv._update_commands(env)
+    torch.testing.assert_close(env._commands, torch.tensor([[0.8, 0.0, 0.0], [0.0, 0.0, 1.0]]))
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])

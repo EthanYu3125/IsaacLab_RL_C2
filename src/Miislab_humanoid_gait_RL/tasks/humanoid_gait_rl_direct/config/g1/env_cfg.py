@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import math
-
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
 from isaaclab.envs import DirectRLEnvCfg
@@ -101,7 +99,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
 
     # env
     decimation = 4
-    episode_length_s = 10.0
+    episode_length_s = 15.0
     # - spaces definition (fixed contract: do not change)
     action_space = 37
     observation_space = 310
@@ -130,7 +128,6 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     race_level: RaceLevel = RaceLevel.LEVEL1
     track_width = 2.5
     sprint_length = 10.0
-    sprint_reset_joint_noise = 0.05  # Joint-position offset in radians for LEVEL1.
     oval_length = 50.0
     # Zero selects a speed derived from the configured length and time budget.
     forward_speed = 0.0
@@ -139,8 +136,6 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
 
     def configure_race(self, track: RaceTrack):
         """Apply the final CLI overrides before the scene is constructed."""
-        if not math.isfinite(self.sprint_reset_joint_noise) or self.sprint_reset_joint_noise < 0:
-            raise ValueError("sprint_reset_joint_noise must be finite and nonnegative")
         self.episode_length_s = track.timeout
         self.scene.env_spacing = track.spacing
         self.scene.terrain.env_spacing = track.spacing

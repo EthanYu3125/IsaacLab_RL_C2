@@ -35,11 +35,15 @@ class RaceProgress:
         factor = np.ones_like(cap)
         if track.level.value == "LEVEL3":
             factor[(track.stations[:-1] > 0.275 * track.length) & (track.stations[:-1] < 0.32 * track.length)] = 0.65
-        cruise = track.length / (0.9 * track.timeout)
+        # Keep the LEVEL1 walking speed independent of the episode timeout.
+        travel_budget = 0.9 * (track.timeout if self.closed else 10.0)
+        cruise = track.length / travel_budget
         for _ in range(120):
-            if np.sum(self.ds / np.minimum(cruise * factor, cap)) <= 0.9 * track.timeout:
+            if np.sum(self.ds / np.minimum(cruise * factor, cap)) <= travel_budget:
                 break
             cruise *= 1.04
+        if not self.closed:
+            cruise *= 1.05
         self.speed = self.center.new_tensor(np.minimum((speed or cruise) * factor, cap))
 
     def reset(self, ids):
@@ -63,18 +67,23 @@ class RaceProgress:
     def commands(self, xy, yaw):
         cmd = xy.new_zeros(len(xy), 3)
         if not self.closed:
-            cmd[:, 0] = self.speed[0]
-            return cmd
-        # Search only near the next ordered gate to avoid switching to an adjacent lane.
-        gate_end = ((self.gate + 1) * len(self.center) / len(self.gates)).long()
-        offsets = torch.arange(-math.ceil(4 / self.ds), math.ceil(1 / self.ds) + 1, device=xy.device)
-        candidates = (gate_end[:, None] + offsets) % len(self.center)
-        i = (self.center[candidates] - xy[:, None, :]).square().sum(-1).argmin(1)
-        nearest = candidates.gather(1, i[:, None]).flatten()
-        delta = self.center[(nearest + round(1.5 / self.ds)) % len(self.center)] - xy
-        error = torch.atan2(delta[:, 1], delta[:, 0]) - yaw
+            x, y = xy.unbind(dim=1)
+            target_x = (x + 1.5).clamp(0.0, self.track.length)
+            target_yaw = torch.where(x < self.track.length, torch.atan2(-y, target_x - x), 0.0)
+            speed = self.speed[0]
+        else:
+            # Search only near the next ordered gate to avoid switching to an adjacent lane.
+            gate_end = ((self.gate + 1) * len(self.center) / len(self.gates)).long()
+            offsets = torch.arange(-math.ceil(4 / self.ds), math.ceil(1 / self.ds) + 1, device=xy.device)
+            candidates = (gate_end[:, None] + offsets) % len(self.center)
+            i = (self.center[candidates] - xy[:, None, :]).square().sum(-1).argmin(1)
+            nearest = candidates.gather(1, i[:, None]).flatten()
+            delta = self.center[(nearest + round(1.5 / self.ds)) % len(self.center)] - xy
+            target_yaw = torch.atan2(delta[:, 1], delta[:, 0])
+            speed = self.speed[nearest]
+        error = target_yaw - yaw
         error = torch.atan2(error.sin(), error.cos())
-        cmd[:, 0] = self.speed[nearest] * (error.abs() < 1.0)
+        cmd[:, 0] = speed * (error.abs() < 1.0)
         cmd[:, 2] = (2 * error).clamp(-1, 1)
         return cmd
 

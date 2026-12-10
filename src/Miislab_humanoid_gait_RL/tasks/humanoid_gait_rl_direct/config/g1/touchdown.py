@@ -33,7 +33,7 @@ class AlternatingTouchdowns:
         first_reward = self._last_reward_step < 0
         first_foot = landed[:, 0] & (first_reward | self._expect_first_foot)
         second_foot = landed[:, 1] & (first_reward | ~self._expect_first_foot)
-        ready = first_reward | (step - self._last_reward_step > cfg.touchdown_min_interval_steps)
+        ready = first_reward | (step - self._last_reward_step >= cfg.touchdown_min_interval_steps)
         eligible = (forward_speed >= cfg.touchdown_min_forward_speed) & ~failed
         # The first sample establishes the previous contact state after reset.
         self.awarded[:] = (step > 1) & eligible & ready & (first_foot | second_foot)

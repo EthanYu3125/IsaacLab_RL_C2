@@ -46,10 +46,12 @@ class Piece:
 
 
 class RaceTrack:
+    surface_height = 0.04
+
     def __init__(self, level=RaceLevel.LEVEL1, width=2.5, sprint_length=10.0, oval_length=50.0):
         self.level = RaceLevel(level)
         self.width = width
-        self.timeout = {RaceLevel.LEVEL1: 10, RaceLevel.LEVEL2: 25, RaceLevel.LEVEL3: 40}[self.level]
+        self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 25, RaceLevel.LEVEL3: 40}[self.level]
         if not all(math.isfinite(v) and v > 0 for v in (width, sprint_length, oval_length)):
             raise ValueError("Track dimensions must be finite and positive")
         if self.level == RaceLevel.LEVEL1:
@@ -146,7 +148,7 @@ class RaceTrack:
                 return complex_track and low <= fraction < high
 
             mud = region(0.80, 0.94)
-            add("Surface", a, b, -half, half, 0.04, "mud" if mud else "road", bottom=0.005)
+            add("Surface", a, b, -half, half, self.surface_height, "mud" if mud else "road", bottom=0.005)
             if region(0.08, 0.13) or region(0.16, 0.22):
                 slope = f < 0.15
                 low, high = (0.08, 0.13) if slope else (0.16, 0.22)

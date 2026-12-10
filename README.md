@@ -8,7 +8,7 @@
 
 | 關卡 | 預設中心線長度 | 時限 | 完賽與重設 |
 |---|---:|---:|---|
-| LEVEL1（預設） | 10 m | 10 s | 從跑道頭置中直走，任一身體部位正向越線即完賽。碰欄、跌倒重設。 |
+| LEVEL1（預設） | 10 m | 15 s | 從直立預設姿勢沿中心線前進。任一身體部位正向越線即完賽。跌倒、碰欄或超時重設。 |
 | LEVEL2 | 50 m | 25 s | 操場環線，依序通過檢查點並正向通過終點。跌倒、碰欄可繼續。 |
 | LEVEL3 | 約 110.66 m | 40 s | 依參考圖與 2.5 m 淨寬定標，含坡丘、波浪、交錯柱、粗糙地、階梯、箱格和低摩擦彎道。規則同 LEVEL2。 |
 
@@ -21,11 +21,11 @@ uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct
 uv run tensorboard --logdir logs/skrl/humanoid_gait_rl_g1
 ```
 
-LEVEL1 從站姿起跑。每次重設時，37 個關節各自從預設角度附近均勻取樣 ±0.05 rad（約 ±2.9°），角度裁切至關節軟限制。`env.sprint_reset_joint_noise=0` 可恢復固定起跑姿勢。出生位置、機體朝向和策略的關節參考姿勢沿用直立模式。訓練與回放直立步態時，都使用上方的 LEVEL1 設定。既有雙肘 checkpoint 的關節參考姿勢與此模式不同，直立模式可從零訓練或載入既有直立 checkpoint。
+LEVEL1 每次重設時，機體以直立姿勢面向跑道，37 個關節使用固定預設角度。完賽獎勵為 60 × 15 ÷ 完賽秒數。
 
 預設固定每 9,600 個環境步存一次 checkpoint。
 
-可覆寫 `env.track_width`（共用淨寬）、`env.sprint_length`（直道長度）、`env.oval_length`（操場圈長）及 `env.forward_speed`（m/s，預設 0 表示依時限與路徑自動估算）。Level 2、3 使用前方 1.5 m 的中心線目標，轉向命令上限為 1 rad/s。截圖腳本會載入選定的訓練場景與 G1，在 `artifacts/scene_acceptance/` 輸出俯視、起點與細節三張 PNG。
+可覆寫 `env.track_width`（共用淨寬）、`env.sprint_length`（直道長度）、`env.oval_length`（操場圈長）及 `env.forward_speed`（m/s，預設 0 表示自動估算）。LEVEL1 的預設直道巡航命令約為 1.167 m/s。各關使用前方 1.5 m 的中心線目標，轉向命令上限為 1 rad/s。截圖腳本會載入選定的訓練場景與 G1，在 `artifacts/scene_acceptance/` 輸出俯視、起點與細節三張 PNG。
 
 ## 1. 開始修改前
 

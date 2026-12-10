@@ -46,14 +46,14 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
         self._previous_actions = torch.zeros_like(self._actions)
 
-        # commands: [lin_vel_x, lin_vel_y, ang_vel_z]; ang_vel_z is derived from the heading error every step
+        # Commands are refreshed for the next action in _get_observations.
         self._commands = torch.zeros(self.num_envs, 3, device=self.device)
         self.race = RaceProgress(self.track, self.num_envs, self.device, cfg.forward_speed)
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._finished = self._failed.clone()
         if self.track.level == RaceLevel.LEVEL1:
-            self._commands[:, 0] = self.race.speed[0]
             self._touchdowns = AlternatingTouchdowns(self.num_envs, self.device)
+            (self._torso_body_id,), _ = self._robot.find_bodies("torso_link")
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
             self._previous_finish_xy = torch.zeros(self.num_envs, len(self._finish_bodies), 2, device=self.device)
         colliders = [p.vertices for p in self.track.pieces if p.collision]
@@ -102,8 +102,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         return self._robot.data.root_pos_w.torch[:, :2] - self._terrain.env_origins[:, :2]
 
     def _update_commands(self):
-        if self.track.level != RaceLevel.LEVEL1:
-            self._commands[:] = self.race.commands(self._position(), self._robot.data.heading_w.torch)
+        self._commands[:] = self.race.commands(self._position(), self._robot.data.heading_w.torch)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._actions = actions.clone()
@@ -185,10 +184,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             contact = self._contact_sensor.data
             torso = contact.net_normal_forces_w_history.torch[:, :, self._torso_sensor_ids]
             fence = self.scene["fence_contact"].data.normal_force_matrix_w_history.torch
-            self._failed[:] = (torso.norm(dim=-1).flatten(1).amax(1) > self.cfg.torso_contact_threshold) | (
-                fence.norm(dim=-1).flatten(1).amax(1) > 0
-            )
-            self._failed |= data.projected_gravity_b.torch[:, 2] > -0.5
+            torso_contact = torso.norm(dim=-1).flatten(1).amax(1) > self.cfg.torso_contact_threshold
+            fence_contact = fence.norm(dim=-1).flatten(1).amax(1) > 0
+            tipped_over = data.projected_gravity_b.torch[:, 2] > -0.5
+            self._failed[:] = torso_contact | fence_contact | tipped_over
             self._finished[:] = crossed & ~self._failed
             self.race.record_sprint_progress(self._position(), self._failed)
             foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
@@ -210,23 +209,18 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         index_fill_(self._actions, env_ids, 0.0)
         index_fill_(self._previous_actions, env_ids, 0.0)
 
-        # Start centered on the stripe and facing the first straight.
+        # Start centered on the stripe in the local race frame.
         root_pose = self._robot.data.default_root_pose.torch[env_ids].clone()
         root_pose[:, :3] += self._terrain.env_origins[env_ids]
-        root_pose[:, 2] += 0.04
+        root_pose[:, 2] += self.track.surface_height
         root_pose[:, 3:7] = self.race.spawn_quat
         root_vel = self._robot.data.default_root_vel.torch[env_ids].clone()
-        joint_pos = self._robot.data.default_joint_pos.torch[env_ids].clone()
-        if self.track.level == RaceLevel.LEVEL1 and self.cfg.sprint_reset_joint_noise > 0:
-            noise = self.cfg.sprint_reset_joint_noise
-            joint_pos += torch.empty_like(joint_pos).uniform_(-noise, noise)
-            limits = self._robot.data.soft_joint_pos_limits.torch[env_ids]
-            joint_pos.clamp_(limits[..., 0], limits[..., 1])
-        joint_vel = torch.zeros_like(joint_pos)
+        joint_pos = self._robot.data.default_joint_pos.torch[env_ids]
         self._robot.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=env_ids)
+        self._robot.write_joint_state_to_sim_index(
+            position=joint_pos, velocity=torch.zeros_like(joint_pos), env_ids=env_ids
+        )
         self._robot.write_root_velocity_to_sim_index(root_velocity=root_vel, env_ids=env_ids)
-        self._robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
-        self._robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
 
         # Reset checkpoint progression only for the worlds that just ended.
         self.race.reset(env_ids)

@@ -36,10 +36,10 @@ class RewardsCfg:
     # ==================== TODO: EDIT BELOW (reward weights and parameters) ====================
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
     termination = -200.0
-    track_lin_vel_xy_exp = 1.0
+    track_lin_vel_xy_exp = 1.5
     track_ang_vel_z_exp = 2.0
-    ang_vel_xy_l2 = -0.05
-    flat_orientation_l2 = -1.0
+    ang_vel_xy_l2 = -0.1
+    flat_orientation_l2 = -1.8
     dof_torques_l2 = -1.5e-7
     dof_acc_l2 = -1.25e-7
     action_rate_l2 = -0.005
@@ -52,7 +52,7 @@ class RewardsCfg:
     feet_slide = -0.1
 
     # LEVEL1 weights for progress per meter, event bonuses, and penalties per second.
-    forward_progress = 1.0
+    forward_progress = 1.5
     finish_bonus = 60.0
     both_feet_airborne = -2.0
     prolonged_double_support = -1.0
@@ -60,9 +60,12 @@ class RewardsCfg:
     standstill = -3.0
     alternating_touchdown = 0.2
     swing_foot_forward = 0.5
+    stance_foot_backward = 0.25
+    swing_foot_forward_relative = 0.25
     swing_foot_speed_cap = 1.0  # m/s projected along the translation command
+    relative_foot_speed_cap = 1.0  # m/s along the torso's forward axis
     touchdown_min_forward_speed = 0.2  # m/s along the straight
-    touchdown_min_interval_steps = 5  # Require strictly more than this many policy steps.
+    touchdown_min_interval_steps = 15  # Minimum number of policy steps between rewarded landings.
     standstill_speed_threshold = 0.1  # m/s
     sprint_tracking_std_xy = 0.5  # m/s
     sprint_tracking_std_yaw = 0.5  # rad/s
@@ -168,8 +171,10 @@ def compute_rewards(
         match = (-tracking_error).exp().nan_to_num(nan=0.0)
         # Distance and finish are event amounts. Undo the aggregate time-step multiplier.
         rewards["forward_progress"] = env.race.forward_progress * match / env.step_dt
-        rewards["finish_bonus"] = env._finished.float() / env.step_dt
-        rewards["both_feet_airborne"] = (~env._touchdowns.support.any(dim=1)).float()
+        elapsed_time = env.episode_length_buf.clamp_min(1) * env.step_dt
+        rewards["finish_bonus"] = env._finished.float() * (env.track.timeout / elapsed_time) / env.step_dt
+        support = env._touchdowns.support
+        rewards["both_feet_airborne"] = (~support.any(dim=1)).float()
         support_steps = env._touchdowns.double_support_steps
         rewards["prolonged_double_support"] = (support_steps > cfg.double_support_grace_steps).float()
         rewards["alternating_touchdown"] = env._touchdowns.awarded.float() / env.step_dt
@@ -180,7 +185,22 @@ def compute_rewards(
         feet_vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch)[:, None], feet_vel_w)[..., :2]
         command_direction = commands[:, :2] / command_speed.clamp_min(0.1)[:, None]
         along_command = (feet_vel_yaw * command_direction[:, None]).sum(dim=-1)
-        swing_speed = along_command.masked_fill(env._touchdowns.support, 0.0).amax(dim=1)
-        rewards["swing_foot_forward"] = swing_speed.clamp(0.0, cfg.swing_foot_speed_cap) * (moving & ~env._failed)
+        swing_speed = along_command.masked_fill(support, 0.0).amax(dim=1)
+        active = moving & ~env._failed
+        rewards["swing_foot_forward"] = swing_speed.clamp(0.0, cfg.swing_foot_speed_cap) * active
+
+        # Measure each foot against the torso in the horizontal plane during single support.
+        torso_vel_w = data.body_lin_vel_w.torch[:, env._torso_body_id]
+        torso_yaw = yaw_quat(data.body_quat_w.torch[:, env._torso_body_id])
+        relative_x = quat_apply_inverse(torso_yaw[:, None], feet_vel_w - torso_vel_w[:, None])[..., 0]
+        single_support = active & (support[:, 0] ^ support[:, 1])
+        stance_speed = (-relative_x).masked_fill(~support, 0.0).amax(dim=1)
+        relative_swing_speed = relative_x.masked_fill(support, 0.0).amax(dim=1)
+        # Limit stance credit to forward torso motion so sliding a planted foot back cannot add reward.
+        torso_forward = quat_apply_inverse(torso_yaw, torso_vel_w)[:, 0].clamp(0.0, cfg.relative_foot_speed_cap)
+        rewards["stance_foot_backward"] = torch.minimum(stance_speed, torso_forward) * single_support
+        rewards["swing_foot_forward_relative"] = (
+            relative_swing_speed.clamp(0.0, cfg.relative_foot_speed_cap) * single_support
+        )
     return rewards
     # ==================== TODO: END ====================
