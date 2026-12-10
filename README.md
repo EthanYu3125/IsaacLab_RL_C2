@@ -8,20 +8,20 @@
 
 | 關卡 | 預設中心線長度 | 時限 | 完賽與重設 |
 |---|---:|---:|---|
-| LEVEL1（預設） | 10 m | 15 s | 從直立預設姿勢沿中心線前進。任一身體部位正向越線即完賽。跌倒、碰欄或超時重設。 |
-| LEVEL2 | 50 m | 25 s | 操場環線，依序通過檢查點並正向通過終點。跌倒、碰欄可繼續。 |
-| LEVEL3 | 約 110.66 m | 40 s | 依參考圖與 2.5 m 淨寬定標，含坡丘、波浪、交錯柱、粗糙地、階梯、箱格和低摩擦彎道。規則同 LEVEL2。 |
+| LEVEL1（預設） | 10 m | 15 s | 從直立預設姿勢沿中心線前進。任一身體部位正向越線即完賽。跌倒或超時重設。 |
+| LEVEL2 | 50 m | 50 s | 操場環線，依序通過檢查點並正向通過終點。跌倒或超時重設。 |
+| LEVEL3 | 約 110.66 m | 40 s | 依參考圖與 2.5 m 淨寬定標，含坡丘、波浪、交錯柱、粗糙地、階梯、箱格和低摩擦彎道。依序通過檢查點並正向通過終點。跌倒或碰欄扣分後可繼續，超時重設。 |
 
 使用 `--visualizer newton_gl` 開啟訓練預覽時，預設顯示第 0 組環境，相機起始位置也會對準該組起點。預覽每 4 個策略步更新一次，可用 `env.sim.render_interval=4` 改回每步更新，或用 `--visualizer none` 純訓練。`--num_envs` 控制平行環境數，`--max_visible_envs` 控制預覽數量。
 
 ```bash
 uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 env.race_level=LEVEL1 --visualizer newton_gl --num_envs 64 --max_iterations 1200
-uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 env.race_level=LEVEL1 --visualizer newton_gl --checkpoint "$checkpoint" --num_envs 1500 --max_iterations 1200
+uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 env.race_level=LEVEL1 --visualizer newton_gl --checkpoint "$checkpoint" --num_envs 1500 --max_iterations 3000
 uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 --num_envs 1 --visualizer newton_gl --checkpoint path/to/agent.pt env.race_level=LEVEL1
 uv run tensorboard --logdir logs/skrl/humanoid_gait_rl_g1
 ```
 
-LEVEL1 每次重設時，機體以直立姿勢面向跑道，37 個關節使用固定預設角度。完賽獎勵為 60 × 15 ÷ 完賽秒數。
+LEVEL1 每次重設時，機體以直立姿勢面向跑道，37 個關節使用固定預設角度。三個關卡共用 25 項獎勵及同一套權重。前進距離沿各關卡中心線計算，完賽獎勵為 `finish_bonus` × 該關時限 ÷ 完賽秒數。各關每次新碰欄扣一次失敗分，回合繼續。
 
 預設固定每 9,600 個環境步存一次 checkpoint。
 

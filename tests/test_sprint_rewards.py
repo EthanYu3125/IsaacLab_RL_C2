@@ -1,10 +1,12 @@
-"""Regression tests for LEVEL1 progress and finish rewards."""
+"""Regression tests for shared gait and race rewards."""
 
 import math
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+from isaaclab.utils.math import quat_from_euler_xyz
 
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv
@@ -14,22 +16,23 @@ from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.touchdown 
 
 pytestmark = pytest.mark.unit
 
-GAIT_WEIGHTS = {
-    "termination": -200.0,
-    "track_lin_vel_xy_exp": 1.5,
-    "track_ang_vel_z_exp": 2.0,
-    "ang_vel_xy_l2": -0.1,
-    "flat_orientation_l2": -1.8,
-    "dof_torques_l2": -1.5e-7,
-    "dof_acc_l2": -1.25e-7,
-    "action_rate_l2": -0.005,
-    "dof_pos_limits": -1.0,
-    "joint_deviation_hip": -0.1,
-    "joint_deviation_arms": -0.1,
-    "joint_deviation_fingers": -0.05,
-    "joint_deviation_torso": -0.1,
-    "feet_air_time": 0.25,
-    "feet_slide": -0.1,
+GAIT_TERMS = {
+    "termination",
+    "track_lin_vel_xy_exp",
+    "track_ang_vel_z_exp",
+    "ang_vel_xy_l2",
+    "flat_orientation_l2",
+    "torso_backward_lean_l2",
+    "dof_torques_l2",
+    "dof_acc_l2",
+    "action_rate_l2",
+    "dof_pos_limits",
+    "joint_deviation_hip",
+    "joint_deviation_arms",
+    "joint_deviation_fingers",
+    "joint_deviation_torso",
+    "feet_air_time",
+    "feet_slide",
 }
 
 
@@ -68,6 +71,8 @@ def add_neutral_gait_state(env, forces):
     env._arm_joint_ids = env._finger_joint_ids = env._torso_joint_ids = [0]
     env._feet_sensor_ids = env._feet_body_ids = [1, 2]
     env._torso_body_id = 0
+    env._failure_active = env._failed.clone()
+    env._fence_contact_active = torch.zeros_like(env._failed)
     env._touchdowns = AlternatingTouchdowns(count, "cpu")
     env._touchdowns.support.fill_(True)
 
@@ -87,7 +92,7 @@ def test_progress_credits_new_in_lane_distance_only():
         race.record_sprint_progress(torch.tensor([[x0, y0], [x1, y1]]), active)
         torch.testing.assert_close(race.forward_progress, torch.tensor(expected, dtype=torch.float32))
     race.reset(torch.tensor([0]))
-    assert race.farthest_x.tolist() == [0, 10]
+    assert race.farthest_progress.tolist() == [0, 10]
     assert race.forward_progress.tolist() == [0, 5]
     race.record_sprint_progress(torch.tensor([[2.0, 0.0], [10.0, 0.0]]), torch.tensor([True, False]))
     assert race.forward_progress.tolist() == [0, 0]
@@ -119,7 +124,7 @@ def test_progress_reward_multiplies_distance_by_command_match():
     weights = RewardsCfg()
     env._touchdowns.awarded[0] = True
     terms = compute_rewards(env, weights)
-    assert set(terms) == set(GAIT_WEIGHTS) | {
+    assert set(terms) == GAIT_TERMS | {
         "forward_progress",
         "finish_bonus",
         "both_feet_airborne",
@@ -130,7 +135,7 @@ def test_progress_reward_multiplies_distance_by_command_match():
         "stance_foot_backward",
         "swing_foot_forward_relative",
     }
-    assert {name: getattr(weights, name) for name in GAIT_WEIGHTS} == GAIT_WEIGHTS
+    assert all(isinstance(getattr(weights, name), (int, float)) for name in terms)
     assert all(value.shape == (4,) for value in terms.values())
     expected = torch.tensor([1.0, math.exp(-1), math.exp(-1), 2.0])
     torch.testing.assert_close(terms["forward_progress"] * env.step_dt, expected)
@@ -139,9 +144,37 @@ def test_progress_reward_multiplies_distance_by_command_match():
     for level in (RaceLevel.LEVEL2, RaceLevel.LEVEL3):
         env.track = RaceTrack(level)
         circuit_terms = compute_rewards(env, weights)
-        assert set(circuit_terms) == set(GAIT_WEIGHTS)
+        assert set(circuit_terms) == set(terms)
         for name, value in circuit_terms.items():
             torch.testing.assert_close(value, terms[name])
+
+
+@pytest.mark.parametrize("level", list(RaceLevel))
+def test_torso_backward_lean_penalty_uses_the_torso_and_respects_tolerance_and_cap(level):
+    rear = torch.deg2rad(torch.tensor([0.0, -20.0, 0.0, 10.0, 15.0, 20.0, 30.0, 40.0, 20.0]))
+    roll = torch.deg2rad(torch.tensor([0.0, 0.0, 30.0, 0.0, 0.0, 0.0, 0.0, 0.0, 15.0]))
+    yaw = torch.deg2rad(torch.tensor([0.0, 0.0, 90.0, 0.0, 0.0, 0.0, 0.0, 0.0, 140.0]))
+    count = rear.numel()
+    inactive = torch.zeros(count, dtype=torch.bool)
+    env = SimpleNamespace(
+        track=RaceTrack(level),
+        race=SimpleNamespace(forward_progress=torch.zeros(count)),
+        step_dt=0.02,
+        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(count, 3)))),
+        _commands=torch.zeros(count, 3),
+        _finished=inactive,
+        _failed=inactive,
+    )
+    add_neutral_gait_state(env, torch.zeros(count, 1, 3, 3))
+    # The pelvis stays upright in every case, while the torso can pitch independently.
+    env._robot.data.body_quat_w.torch[:, 0] = quat_from_euler_xyz(roll, -rear, yaw)
+    cfg = RewardsCfg()
+    terms = compute_rewards(env, cfg, command_errors=(env._commands[:, :2], env._commands[:, 2]))
+    assert not terms["flat_orientation_l2"].any()
+    torch.testing.assert_close(
+        terms["torso_backward_lean_l2"] * cfg.torso_backward_lean_l2 * env.step_dt,
+        torch.tensor([0.0, 0.0, 0.0, 0.0, -0.01, -0.04, -0.16, -0.16, -0.04]),
+    )
 
 
 def test_airborne_penalty_requires_no_current_support_from_either_foot():
@@ -165,7 +198,7 @@ def test_airborne_penalty_requires_no_current_support_from_either_foot():
     env._touchdowns.update(forces[:, 1:, 2], torch.ones(4, dtype=torch.long), torch.zeros(4), env._failed, weights)
     errors = torch.zeros(4, 2), torch.zeros(4)
     term = compute_rewards(env, weights, command_errors=errors)["both_feet_airborne"]
-    torch.testing.assert_close(term * weights.both_feet_airborne * env.step_dt, torch.tensor([-0.04, 0.0, 0.0, 0.0]))
+    torch.testing.assert_close(term, torch.tensor([1.0, 0.0, 0.0, 0.0]))
 
 
 def test_prolonged_double_support_penalty_starts_on_step_eleven_and_clears():
@@ -188,8 +221,8 @@ def test_prolonged_double_support_penalty_starts_on_step_eleven_and_clears():
     for step in range(1, 13):
         tracker.update(forces, torch.full((2,), step), speed, failed, cfg)
         term = compute_rewards(env, cfg, command_errors=errors)["prolonged_double_support"]
-        expected = -0.02 if step > 10 else 0.0
-        torch.testing.assert_close(term * cfg.prolonged_double_support * env.step_dt, torch.full((2,), expected))
+        expected = float(step > 10)
+        torch.testing.assert_close(term, torch.full((2,), expected))
 
     forces[0, 1] = 0.0
     tracker.update(forces, torch.full((2,), 13), speed, failed, cfg)
@@ -253,8 +286,8 @@ def test_swing_reward_uses_the_best_unloaded_foot_along_the_command():
     cfg = RewardsCfg()
     terms = compute_rewards(env, cfg, command_errors=(commands[:, :2], commands[:, 2]))
     torch.testing.assert_close(
-        terms["swing_foot_forward"] * cfg.swing_foot_forward * env.step_dt,
-        torch.tensor([0.006, 0.005, 0.0, 0.01, 0.0, 0.004, 0.0]),
+        terms["swing_foot_forward"],
+        torch.tensor([0.6, 0.5, 0.0, 1.0, 0.0, 0.4, 0.0]),
     )
 
 
@@ -341,20 +374,22 @@ def test_simultaneous_touchdown_awards_once_and_reset_is_per_environment():
     assert touchdowns.awarded.tolist() == [True, False]
 
 
-@pytest.mark.parametrize(("finish_time", "finish_bonus"), [(15.0, 60.0), (12.0, 75.0), (9.0, 100.0)])
-def test_sprint_pays_time_scaled_finish_once_and_prioritizes_failures(finish_time, finish_bonus):
+@pytest.mark.parametrize(("finish_time", "finish_multiplier"), [(15.0, 1.0), (12.0, 1.25), (9.0, 5 / 3)])
+def test_sprint_pays_time_scaled_finish_once_and_prioritizes_failures(finish_time, finish_multiplier):
     count = 5
     track = RaceTrack()
     step_dt = 0.02
     max_episode_length = round(track.timeout / step_dt)
     cfg = SimpleNamespace(torso_contact_threshold=1.0, rewards=RewardsCfg())
     positions = torch.tensor([[10.1, 0.0, 0.1]] * count)
+    positions[2, 0] = 9.8  # Fence contact before the finish line.
     positions[3, 0] = 9.9  # Reverse crossing.
     positions[4, 1] = 2.0  # Outside the lane.
     torso = torch.zeros(count, 1, 3, 3)
     torso[1, 0, 0, 2] = 5.0
-    fence = torch.zeros(count, 1, 1, 3)
-    fence[2, 0, 0, 1] = 5.0
+    fence = torch.zeros(count, 1, 1, 1, 3)
+    fence[2, 0, 0, 0, 1] = 5.0
+    torso[2, 0, 0, 1] = 5.0  # A torso-to-fence impact alone is not a fall.
     zero_velocity = SimpleNamespace(torch=torch.zeros(count, 3))
     quat = torch.tensor([[0.0, 0, 0, 1]] * count)
     origins = torch.tensor([[5.0, -17.0, 0.0]] * count)
@@ -387,6 +422,7 @@ def test_sprint_pays_time_scaled_finish_once_and_prioritizes_failures(finish_tim
         _error_vel_xy_sum=torch.zeros(count),
         _error_vel_yaw_sum=torch.zeros(count),
         _torso_sensor_ids=[0],
+        _fence_torso_sensor_ids=[0],
         scene={
             "fence_contact": SimpleNamespace(
                 data=SimpleNamespace(normal_force_matrix_w_history=SimpleNamespace(torch=fence))
@@ -397,11 +433,12 @@ def test_sprint_pays_time_scaled_finish_once_and_prioritizes_failures(finish_tim
     env.episode_length_buf[:3] = round(finish_time / step_dt)
     env._previous_finish_xy[3, 0, 0] = 10.1
     env._previous_finish_xy[4, 0, 1] = 2.0
-    env.race.farthest_x.fill_(10.0)  # Isolate the transition reward.
+    env.race.farthest_progress.fill_(10.0)  # Isolate the transition reward.
     terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
-    assert terminated.tolist() == [True, True, True, False, False]
-    assert truncated.tolist() == [False, False, False, True, True]
+    assert terminated.tolist() == [True, True, False, False, False]
+    assert truncated.tolist() == [False, False, finish_time == track.timeout, True, True]
     reward = HumanoidGaitRlEnv._get_rewards(env)
+    finish_bonus = cfg.rewards.finish_bonus * finish_multiplier
     tracking = step_dt * (cfg.rewards.track_lin_vel_xy_exp + cfg.rewards.track_ang_vel_z_exp)
     torch.testing.assert_close(reward, torch.tensor([finish_bonus, -4.0, -4.0, 0.0, 0.0]) + tracking)
     torch.testing.assert_close(env._episode_sums["termination"], torch.tensor([0.0, -4.0, -4.0, 0.0, 0.0]))
@@ -410,3 +447,93 @@ def test_sprint_pays_time_scaled_finish_once_and_prioritizes_failures(finish_tim
     assert terminated[4]
     HumanoidGaitRlEnv._get_rewards(env)
     torch.testing.assert_close(env._episode_sums["finish_bonus"], torch.tensor([finish_bonus, 0, 0, 0, 0]))
+
+
+@pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
+def test_circuit_rewards_forward_touchdown_failure_onset_and_finish(level):
+    track = RaceTrack(level)
+    race = RaceProgress(track, 1, "cpu")
+    # Start on the return straight where running along the course means moving toward negative world X.
+    station = 0.5 * track.length
+    point, normal = track.frame(station)
+    tangent = torch.tensor([normal[1], -normal[0]], dtype=torch.float32)
+    assert tangent[0] < -0.5
+    position = torch.as_tensor(point, dtype=torch.float32)[None]
+    race.gate.fill_(math.ceil(station / track.length * len(race.gates)) - 1)
+    race.previous.copy_(position)
+    race.farthest_progress.fill_(station)
+    velocity = torch.zeros(1, 3)
+    velocity[0, :2] = tangent
+    step_dt = 0.02
+    cfg = SimpleNamespace(torso_contact_threshold=1.0, rewards=RewardsCfg())
+    fence = torch.zeros(1, 3, 1, 1, 3)
+    torso_history = torch.zeros(1, 3, 3, 3)
+    env = SimpleNamespace(
+        cfg=cfg,
+        track=track,
+        race=race,
+        num_envs=1,
+        device="cpu",
+        step_dt=step_dt,
+        episode_length_buf=torch.tensor([2]),
+        max_episode_length=round(track.timeout / step_dt),
+        _robot=SimpleNamespace(
+            data=SimpleNamespace(
+                root_lin_vel_w=SimpleNamespace(torch=velocity),
+                root_ang_vel_w=SimpleNamespace(torch=torch.zeros(1, 3)),
+            )
+        ),
+        _position=lambda: position,
+        _commands=torch.zeros(1, 3),
+        _failed=torch.zeros(1, dtype=torch.bool),
+        _finished=torch.zeros(1, dtype=torch.bool),
+        _episode_sums={},
+        _error_vel_xy_sum=torch.zeros(1),
+        _error_vel_yaw_sum=torch.zeros(1),
+        _torso_sensor_ids=[0],
+        _fence_torso_sensor_ids=[0],
+        scene={
+            "fence_contact": SimpleNamespace(
+                data=SimpleNamespace(normal_force_matrix_w_history=SimpleNamespace(torch=fence))
+            )
+        },
+    )
+    add_neutral_gait_state(env, torso_history)
+    env._touchdowns.support[0, 1] = False
+    terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
+    assert not (terminated | truncated).item()
+    HumanoidGaitRlEnv._get_rewards(env)
+    assert env._episode_sums["alternating_touchdown"].item() == pytest.approx(cfg.rewards.alternating_touchdown)
+
+    resets_on_failure = level == RaceLevel.LEVEL2
+    for current, previous in ((5.0, 0.0), (5.0, 5.0), (0.0, 5.0), (5.0, 0.0)):
+        forces = torch.tensor([current, previous])
+        fence[0, :2, 0, 0, 0] = forces
+        torso_history[0, :2, 0, 0] = forces
+        terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
+        assert not (terminated | truncated).item()
+        HumanoidGaitRlEnv._get_rewards(env)
+    assert env._episode_sums["termination"].item() == pytest.approx(2 * cfg.rewards.termination * step_dt)
+
+    fence.zero_()
+    torso_history.zero_()
+    race.gate.fill_(len(race.gates) - 1)
+    before_finish = torch.as_tensor(track.frame(track.length - 0.05)[0])
+    race.previous[0] = before_finish
+    position[0] = torch.as_tensor(track.frame(track.length + 0.05)[0])
+    env.episode_length_buf.fill_(round(track.timeout / (2 * step_dt)))
+    if resets_on_failure:
+        gravity = env._robot.data.projected_gravity_b.torch
+        gravity[0, 2] = -0.4
+        terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
+        assert terminated.item() and not truncated.item()
+        HumanoidGaitRlEnv._get_rewards(env)
+        assert env._episode_sums["finish_bonus"].item() == 0.0
+        gravity[0, 2] = -1.0
+        race.previous[0] = before_finish
+    terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
+    assert terminated.item() and not truncated.item()
+    HumanoidGaitRlEnv._get_rewards(env)
+    HumanoidGaitRlEnv._get_dones(env)
+    HumanoidGaitRlEnv._get_rewards(env)
+    assert env._episode_sums["finish_bonus"].item() == pytest.approx(2 * cfg.rewards.finish_bonus)

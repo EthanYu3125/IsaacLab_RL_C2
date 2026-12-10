@@ -16,14 +16,26 @@ class RaceProgress:
         self.ds = track.stations[1]
         self.previous = torch.zeros((count, 2), device=device)
         self.gate = torch.zeros(count, device=device, dtype=torch.long)
-        if not self.closed:
-            self.farthest_x = self.previous.new_zeros(count)
-            self.forward_progress = torch.zeros_like(self.farthest_x)
+        self.farthest_progress = self.previous.new_zeros(count)
+        self.forward_progress = torch.zeros_like(self.farthest_progress)
         gates = np.linspace(0, track.length, max(4, math.ceil(track.length / 2)) + 1)[1:]
         frames = [track.frame(s) for s in gates]
         self.gates = self.center.new_tensor(np.array([p for p, n in frames]))
         self.normals = self.center.new_tensor(np.array([n for p, n in frames]))
         self.tangents = torch.stack([self.normals[:, 1], -self.normals[:, 0]], dim=-1)
+        if self.closed:
+            gate_numbers = torch.arange(1, len(gates) + 1, device=device)
+            gate_end = gate_numbers * len(self.center) // len(gates)
+            offsets = torch.arange(-math.ceil(4 / self.ds), math.ceil(1 / self.ds) + 1, device=device)
+            # Keep unwrapped indices for distance before the start and across the lap seam.
+            self._nearby_segments = gate_end[:, None] + offsets
+            self._nearby_indices = self._nearby_segments % len(self.center)
+            self._segment_delta = self.center.roll(-1, dims=0) - self.center
+            length = self._segment_delta.norm(dim=1, keepdim=True).clamp_min(1e-8)
+            self._segment_tangent = self._segment_delta / length
+            self._segment_inverse_length = length.squeeze(1).reciprocal()
+            self._on_course = torch.ones(count, device=device, dtype=torch.bool)
+            self.course_tangent = self._segment_tangent[0].expand(count, -1).clone()
         _, n = track.frame(0)
         yaw = math.atan2(-n[0], n[1])
         self.spawn_quat = self.center.new_tensor([0, 0, math.sin(yaw / 2), math.cos(yaw / 2)])
@@ -35,8 +47,9 @@ class RaceProgress:
         factor = np.ones_like(cap)
         if track.level.value == "LEVEL3":
             factor[(track.stations[:-1] > 0.275 * track.length) & (track.stations[:-1] < 0.32 * track.length)] = 0.65
-        # Keep the LEVEL1 walking speed independent of the episode timeout.
-        travel_budget = 0.9 * (track.timeout if self.closed else 10.0)
+        # Preserve the LEVEL1 and LEVEL2 pace when the episode timeout increases.
+        pace_time = {"LEVEL1": 10.0, "LEVEL2": 25.0}.get(track.level.value, track.timeout)
+        travel_budget = 0.9 * pace_time
         cruise = track.length / travel_budget
         for _ in range(120):
             if np.sum(self.ds / np.minimum(cruise * factor, cap)) <= travel_budget:
@@ -49,20 +62,42 @@ class RaceProgress:
     def reset(self, ids):
         self.previous[ids] = 0
         self.gate[ids] = 0
-        if not self.closed:
-            self.farthest_x[ids] = 0
-            self.forward_progress[ids] = 0
+        self.farthest_progress[ids] = 0
+        self.forward_progress[ids] = 0
+        if self.closed:
+            self._on_course[ids] = True
+            self.course_tangent[ids] = self._segment_tangent[0]
+
+    def _record_progress(self, station, eligible):
+        station = torch.where(station.isfinite(), station.clamp(0.0, self.track.length), self.farthest_progress)
+        farthest = torch.maximum(self.farthest_progress, station)
+        self.forward_progress[:] = torch.where(eligible, farthest - self.farthest_progress, 0.0)
+        # Keep the high-water mark even on invalid steps so re-entry cannot earn that distance again.
+        self.farthest_progress.copy_(farthest)
 
     def record_sprint_progress(self, xy, failed):
         """Credit new forward distance only while the robot stays inside the lane."""
         x, y = xy.unbind(dim=1)
         inside = (y.abs() <= self.track.width / 2) & (self.previous[:, 1].abs() <= self.track.width / 2)
-        bounded_x = torch.where(x.isfinite(), x.clamp(0.0, self.track.length), self.farthest_x)
-        farthest_x = torch.maximum(self.farthest_x, bounded_x)
-        self.forward_progress[:] = torch.where(inside & ~failed, farthest_x - self.farthest_x, 0.0)
-        # Keep the high-water mark even on invalid steps so that re-entry cannot earn it again.
-        self.farthest_x.copy_(farthest_x)
+        self._record_progress(x, inside & ~failed)
         self.previous.copy_(xy)
+
+    def _record_lap_progress(self, xy, failed):
+        indices = self._nearby_indices[self.gate]
+        offset = xy[:, None, :] - self.center[indices]
+        tangent = self._segment_tangent[indices]
+        fraction = ((offset * tangent).sum(dim=-1) * self._segment_inverse_length[indices]).clamp(0.0, 1.0)
+        distance_sq = (offset - fraction[..., None] * self._segment_delta[indices]).square().sum(dim=-1)
+        closest = distance_sq.argmin(dim=1, keepdim=True)
+        segment = self._nearby_segments[self.gate].gather(1, closest).squeeze(1)
+        station = (segment + fraction.gather(1, closest).squeeze(1)) * self.ds
+        inside = distance_sq.gather(1, closest).squeeze(1) <= (self.track.width / 2) ** 2
+        eligible = inside & self._on_course
+        if failed is not None:
+            eligible &= ~failed
+        self._record_progress(station, eligible)
+        self._on_course.copy_(inside)
+        self.course_tangent.copy_(self._segment_tangent[segment % len(self.center)])
 
     def commands(self, xy, yaw):
         cmd = xy.new_zeros(len(xy), 3)
@@ -73,9 +108,7 @@ class RaceProgress:
             speed = self.speed[0]
         else:
             # Search only near the next ordered gate to avoid switching to an adjacent lane.
-            gate_end = ((self.gate + 1) * len(self.center) / len(self.gates)).long()
-            offsets = torch.arange(-math.ceil(4 / self.ds), math.ceil(1 / self.ds) + 1, device=xy.device)
-            candidates = (gate_end[:, None] + offsets) % len(self.center)
+            candidates = self._nearby_indices[self.gate]
             i = (self.center[candidates] - xy[:, None, :]).square().sum(-1).argmin(1)
             nearest = candidates.gather(1, i[:, None]).flatten()
             delta = self.center[(nearest + round(1.5 / self.ds)) % len(self.center)] - xy
@@ -87,7 +120,7 @@ class RaceProgress:
         cmd[:, 2] = (2 * error).clamp(-1, 1)
         return cmd
 
-    def update(self, xy):
+    def update(self, xy, failed=None):
         point = self.gates[self.gate]
         tangent = self.tangents[self.gate]
         before = ((self.previous - point) * tangent).sum(1)
@@ -97,6 +130,7 @@ class RaceProgress:
         inside = ((crossing - point) * self.normals[self.gate]).sum(1).abs() <= self.track.width / 2
         passed = (before < 0) & (after >= 0) & inside
         done = passed & (self.gate == len(self.gates) - 1)
+        self._record_lap_progress(xy, failed)
         self.gate = (self.gate + passed.long()).clamp_max(len(self.gates) - 1)
         self.previous.copy_(xy)
         return done

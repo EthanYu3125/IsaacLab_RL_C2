@@ -28,7 +28,10 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     env._episode_sums = {}
     env.episode_length_buf = torch.ones(3)
     env.reset_time_outs = torch.zeros(3, dtype=torch.bool)
+    env.reset_terminated = torch.zeros(3, dtype=torch.bool)
     env._failed = torch.zeros(3, dtype=torch.bool)
+    env._failure_active = torch.ones(3, dtype=torch.bool)
+    env._fence_contact_active = torch.ones(3, dtype=torch.bool)
     env._finished = torch.zeros(3, dtype=torch.bool)
     env._error_vel_xy_sum = torch.zeros(3)
     env._error_vel_yaw_sum = torch.zeros(3)
@@ -90,5 +93,7 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     torch.testing.assert_close(simulator_pose[ids, :2], origins[ids, :2])
     expected_contact = [level != RaceLevel.LEVEL1, True, level != RaceLevel.LEVEL1]
     assert env._previous_finish_xy.bool().any(dim=(1, 2)).tolist() == expected_contact
-    assert env._touchdowns.support.all(dim=1).tolist() == expected_contact
-    assert env._touchdowns.double_support_steps.tolist() == [11 * contact for contact in expected_contact]
+    assert env._touchdowns.support.all(dim=1).tolist() == [False, True, False]
+    assert env._touchdowns.double_support_steps.tolist() == [0, 11, 0]
+    assert env._failure_active.tolist() == [False, True, False]
+    assert env._fence_contact_active.tolist() == [False, True, False]

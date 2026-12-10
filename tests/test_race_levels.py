@@ -13,7 +13,7 @@ from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race impor
 
 @pytest.mark.parametrize(
     ("level", "length", "timeout"),
-    [(RaceLevel.LEVEL1, 12.0, 15), (RaceLevel.LEVEL2, 63.0, 25), (RaceLevel.LEVEL3, 110.655, 40)],
+    [(RaceLevel.LEVEL1, 12.0, 15), (RaceLevel.LEVEL2, 63.0, 50), (RaceLevel.LEVEL3, 110.655, 40)],
 )
 def test_track_geometry_and_speed_budget(level, length, timeout):
     track = RaceTrack(level, sprint_length=12, oval_length=63)
@@ -35,6 +35,9 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
         assert commands[:, 2].abs().sum() == 0
     else:
         assert race.commands(torch.zeros(2, 2), torch.full((2,), 3.14))[:, 0].sum() == 0
+        if level == RaceLevel.LEVEL2:
+            default_race = RaceProgress(RaceTrack(level), 1, "cpu")
+            assert default_race.speed[0].item() == pytest.approx(50.0 / (0.9 * 25.0))
 
 
 def test_sprint_commands_steer_to_centerline_and_keep_pointing_forward_after_finish():
@@ -97,16 +100,39 @@ def test_ordered_lap_and_independent_reset(level):
     assert not race.update(torch.zeros(2, 2)).any()
     # World 1 remains at start as world 0 completes a full lap.
     results = []
+    distance = torch.zeros(2)
     for s in np.arange(0.10, track.length + 0.2, 0.1):
         xy = np.stack([track.frame(s)[0], np.zeros(2)])
         results.append(race.update(torch.tensor(xy, dtype=torch.float32)).clone())
+        distance += race.forward_progress
     result = torch.stack(results)
     assert result[:, 0].sum() == 1 and result[:, 1].sum() == 0
+    torch.testing.assert_close(distance, torch.tensor([track.length, 0.0]), atol=0.001, rtol=0)
     race.reset(torch.tensor([0]))
     assert race.gate.tolist() == [0, 0]
     # Crossing the start stripe backwards or jumping to the last gate cannot finish.
     for s in (-0.1, -1.0, 0.1, track.length - 2.0, 0.1):
         assert not race.update(torch.tensor([track.frame(s)[0].tolist()] * 2)).any()
+
+
+@pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
+def test_circuit_progress_does_not_credit_backtracking_or_reentry(level):
+    track = RaceTrack(level)
+    race = RaceProgress(track, 1, "cpu")
+    for station, lateral, failed, expected in (
+        (0.4, 0.0, False, 0.4),
+        (0.2, 0.0, False, 0.0),
+        (0.4, 0.0, False, 0.0),
+        (0.7, 3.0, False, 0.0),
+        (0.8, 0.0, False, 0.0),
+        (1.0, 0.0, False, 0.2),
+        (1.2, 0.0, True, 0.0),
+        (1.4, 0.0, False, 0.2),
+    ):
+        point, normal = track.frame(station)
+        xy = torch.as_tensor(point + lateral * normal, dtype=torch.float32)[None]
+        assert not race.update(xy, torch.tensor([failed])).item()
+        assert race.forward_progress.item() == pytest.approx(expected, abs=0.01)
 
 
 def test_obstacles_and_friction_are_in_collision_asset():

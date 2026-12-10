@@ -50,10 +50,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._commands = torch.zeros(self.num_envs, 3, device=self.device)
         self.race = RaceProgress(self.track, self.num_envs, self.device, cfg.forward_speed)
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        self._failure_active = self._failed.clone()
+        self._fence_contact_active = self._failed.clone()
         self._finished = self._failed.clone()
+        self._touchdowns = AlternatingTouchdowns(self.num_envs, self.device)
+        (self._torso_body_id,), _ = self._robot.find_bodies("torso_link")
         if self.track.level == RaceLevel.LEVEL1:
-            self._touchdowns = AlternatingTouchdowns(self.num_envs, self.device)
-            (self._torso_body_id,), _ = self._robot.find_bodies("torso_link")
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
             self._previous_finish_xy = torch.zeros(self.num_envs, len(self._finish_bodies), 2, device=self.device)
         colliders = [p.vertices for p in self.track.pieces if p.collision]
@@ -79,6 +81,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # bodies: contact sensor indices and the matching articulation body indices, feet ordered [left, right]
         self._feet_sensor_ids, _ = self._contact_sensor.find_sensors(".*_ankle_roll_link")
         self._torso_sensor_ids, _ = self._contact_sensor.find_sensors("torso_link")
+        self._fence_torso_sensor_ids, _ = self.scene["fence_contact"].find_sensors("torso_link")
         self._feet_body_ids, _ = self._robot.find_bodies(".*_ankle_roll_link")
 
         # logging: per-episode sum of each reward term, created the first time a term is seen
@@ -162,8 +165,26 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self.max_episode_length
-        if self.track.level == RaceLevel.LEVEL1:
-            data = self._robot.data
+        data = self._robot.data
+        contact = self._contact_sensor.data
+        torso = contact.net_normal_forces_w_history.torch[:, :, self._torso_sensor_ids]
+        fence = self.scene["fence_contact"].data.normal_force_matrix_w_history.torch
+        # Remove rail forces before treating torso contact as a fall.
+        torso_fence = fence[:, :, self._fence_torso_sensor_ids].sum(dim=-2)
+        torso_contact = (torso - torso_fence).norm(dim=-1).flatten(1).amax(1) > self.cfg.torso_contact_threshold
+        fence_contact = fence[:, 0].ne(0).flatten(1).any(1)
+        tipped_over = data.projected_gravity_b.torch[:, 2] > -0.5
+        fallen = torso_contact | tipped_over
+        failure = fallen | fence_contact
+        level = self.track.level
+        reset_on_failure = level in (RaceLevel.LEVEL1, RaceLevel.LEVEL2)
+        fall_penalty = fallen if reset_on_failure else fallen & ~self._failure_active
+        self._failed[:] = fall_penalty | (fence_contact & ~self._fence_contact_active)
+        self._failure_active.copy_(fallen)
+        self._fence_contact_active.copy_(fence_contact)
+        position = self._position()
+        planar_velocity = data.root_lin_vel_w.torch[:, :2]
+        if level == RaceLevel.LEVEL1:
             points = (
                 quat_apply(
                     data.body_quat_w.torch[:, self._finish_bodies], self._finish_vertices.expand(self.num_envs, -1, -1)
@@ -181,22 +202,15 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 & (crossing_y.abs() <= self.track.width / 2)
             ).any(1)
             previous.copy_(points[..., :2])
-            contact = self._contact_sensor.data
-            torso = contact.net_normal_forces_w_history.torch[:, :, self._torso_sensor_ids]
-            fence = self.scene["fence_contact"].data.normal_force_matrix_w_history.torch
-            torso_contact = torso.norm(dim=-1).flatten(1).amax(1) > self.cfg.torso_contact_threshold
-            fence_contact = fence.norm(dim=-1).flatten(1).amax(1) > 0
-            tipped_over = data.projected_gravity_b.torch[:, 2] > -0.5
-            self._failed[:] = torso_contact | fence_contact | tipped_over
-            self._finished[:] = crossed & ~self._failed
-            self.race.record_sprint_progress(self._position(), self._failed)
-            foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
-            self._touchdowns.update(
-                foot_forces_z, self.episode_length_buf, data.root_lin_vel_w.torch[:, 0], self._failed, self.cfg.rewards
-            )
+            self.race.record_sprint_progress(position, failure)
+            forward_speed = planar_velocity[:, 0]
         else:
-            self._finished[:] = self.race.update(self._position())
-        terminated = self._failed | self._finished
+            crossed = self.race.update(position, failure)
+            forward_speed = (planar_velocity * self.race.course_tangent).sum(dim=1)
+        foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
+        self._touchdowns.update(foot_forces_z, self.episode_length_buf, forward_speed, failure, self.cfg.rewards)
+        self._finished[:] = crossed & ~fallen if reset_on_failure else crossed
+        terminated = (self._finished | fallen) if reset_on_failure else self._finished
         return terminated, time_out & ~terminated
 
     def _reset_idx(self, env_ids: torch.Tensor | None):
@@ -224,18 +238,20 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
         # Reset checkpoint progression only for the worlds that just ended.
         self.race.reset(env_ids)
+        self._touchdowns.reset(env_ids)
         if self.track.level == RaceLevel.LEVEL1:
             self._previous_finish_xy[env_ids] = 0.0
-            self._touchdowns.reset(env_ids)
 
         # logging
         extras = dict()
         for key in self._episode_sums:
             extras["Episode_Reward/" + key] = torch.mean(self._episode_sums[key][env_ids]) / self.max_episode_length_s
             index_fill_(self._episode_sums[key], env_ids, 0.0)
-        extras["Episode_Termination/failed"] = self._failed[env_ids].sum()
+        extras["Episode_Termination/failed"] = (self.reset_terminated[env_ids] & ~self._finished[env_ids]).sum()
         extras["Episode_Termination/finished"] = self._finished[env_ids].sum()
         self._failed[env_ids] = False
+        self._failure_active[env_ids] = False
+        self._fence_contact_active[env_ids] = False
         self._finished[env_ids] = False
         extras["Episode_Termination/time_out"] = torch.count_nonzero(self.reset_time_outs[env_ids])
         extras["Metrics/error_vel_xy"] = torch.mean(self._error_vel_xy_sum[env_ids] / episode_steps)

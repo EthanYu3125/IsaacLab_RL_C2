@@ -153,9 +153,8 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             collision_cfg=None,
             solver_cfg=replace(physics.solver_cfg, use_mujoco_contacts=True),
         )
-        if track.level == RaceLevel.LEVEL1:
-            self.scene.fence_contact = ContactSensorCfg(
-                prim_path="{ENV_REGEX_NS}/Robot/.*",
-                filter_shape_prim_expr=["{ENV_REGEX_NS}/RaceTrack/Fence_.*"],
-                history_length=1,
-            )
+        self.scene.fence_contact = ContactSensorCfg(
+            prim_path="{ENV_REGEX_NS}/Robot/.*",
+            filter_shape_prim_expr=["{ENV_REGEX_NS}/RaceTrack/Fence_.*"],
+            history_length=self.scene.contact_forces.history_length,
+        )
