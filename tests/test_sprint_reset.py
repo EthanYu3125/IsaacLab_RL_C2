@@ -11,6 +11,7 @@ from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env_cfg import HumanoidGaitRlEnvCfg
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.touchdown import AlternatingTouchdowns
 
 pytestmark = pytest.mark.unit
 
@@ -42,6 +43,9 @@ def test_reset_joint_noise_is_seeded_bounded_and_local(monkeypatch, level, noise
     env._actions = torch.zeros(3, 37)
     env._previous_actions = torch.zeros_like(env._actions)
     env._previous_finish_xy = torch.zeros(3, 1, 2)
+    env._touchdowns = AlternatingTouchdowns(3, "cpu")
+    env._touchdowns.support.fill_(True)
+    env._touchdowns.double_support_steps.fill_(11)
     origins = torch.tensor([[0.0, 0.0, 0.0], [10.0, -10.0, 0.0], [20.0, -10.0, 0.0]])
     env._terrain = SimpleNamespace(env_origins=origins)
 
@@ -108,6 +112,9 @@ def test_reset_joint_noise_is_seeded_bounded_and_local(monkeypatch, level, noise
     assert not simulator_root_vel[ids].any()
     torch.testing.assert_close(simulator_pose[ids, :3], origins[ids] + torch.tensor([0.0, 0.0, 0.78]))
     torch.testing.assert_close(simulator_pose[ids, 3:], env.race.spawn_quat.expand(2, -1))
+    expected_contact = [level != RaceLevel.LEVEL1, True, level != RaceLevel.LEVEL1]
+    assert env._touchdowns.support.all(dim=1).tolist() == expected_contact
+    assert env._touchdowns.double_support_steps.tolist() == [11 * contact for contact in expected_contact]
 
 
 @pytest.mark.parametrize("noise", [-0.05, float("inf"), float("nan")])

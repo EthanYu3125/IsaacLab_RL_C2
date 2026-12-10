@@ -22,6 +22,7 @@ from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel, RaceTra
 from .height_scan import compute_track_heights
 from .race import RaceProgress, finish_vertices
 from .rewards import compute_rewards, velocity_command_errors
+from .touchdown import AlternatingTouchdowns
 
 if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
@@ -52,6 +53,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._finished = self._failed.clone()
         if self.track.level == RaceLevel.LEVEL1:
             self._commands[:, 0] = self.race.speed[0]
+            self._touchdowns = AlternatingTouchdowns(self.num_envs, self.device)
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
             self._previous_finish_xy = torch.zeros(self.num_envs, len(self._finish_bodies), 2, device=self.device)
         colliders = [p.vertices for p in self.track.pieces if p.collision]
@@ -180,7 +182,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 & (crossing_y.abs() <= self.track.width / 2)
             ).any(1)
             previous.copy_(points[..., :2])
-            torso = self._contact_sensor.data.net_normal_forces_w_history.torch[:, :, self._torso_sensor_ids]
+            contact = self._contact_sensor.data
+            torso = contact.net_normal_forces_w_history.torch[:, :, self._torso_sensor_ids]
             fence = self.scene["fence_contact"].data.normal_force_matrix_w_history.torch
             self._failed[:] = (torso.norm(dim=-1).flatten(1).amax(1) > self.cfg.torso_contact_threshold) | (
                 fence.norm(dim=-1).flatten(1).amax(1) > 0
@@ -188,6 +191,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._failed |= data.projected_gravity_b.torch[:, 2] > -0.5
             self._finished[:] = crossed & ~self._failed
             self.race.record_sprint_progress(self._position(), self._failed)
+            foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
+            self._touchdowns.update(
+                foot_forces_z, self.episode_length_buf, data.root_lin_vel_w.torch[:, 0], self._failed, self.cfg.rewards
+            )
         else:
             self._finished[:] = self.race.update(self._position())
         terminated = self._failed | self._finished
@@ -225,6 +232,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self.race.reset(env_ids)
         if self.track.level == RaceLevel.LEVEL1:
             self._previous_finish_xy[env_ids] = 0.0
+            self._touchdowns.reset(env_ids)
 
         # logging
         extras = dict()

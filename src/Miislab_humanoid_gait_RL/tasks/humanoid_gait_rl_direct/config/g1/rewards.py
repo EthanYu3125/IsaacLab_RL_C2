@@ -11,7 +11,7 @@ by the weight of the same name in :class:`RewardsCfg` and by ``step_dt``, then s
 Edit only the blocks framed by ``TODO: EDIT BELOW`` and ``TODO: END``.
 
 All levels use the Isaac Lab G1 gait rewards. LEVEL1 also scores commanded
-progress, finishing, and keeping a foot on the ground.
+progress, finishing, and alternating touchdowns, and penalizes airborne and stationary steps.
 """
 
 from __future__ import annotations
@@ -51,10 +51,19 @@ class RewardsCfg:
     feet_air_time = 0.25
     feet_slide = -0.1
 
-    # LEVEL1 progress reward per meter, finish bonus per sprint, and airborne penalty per second.
+    # LEVEL1 weights for progress per meter, event bonuses, and penalties per second.
     forward_progress = 1.0
     finish_bonus = 60.0
     both_feet_airborne = -2.0
+    prolonged_double_support = -1.0
+    double_support_grace_steps = 10
+    standstill = -3.0
+    alternating_touchdown = 0.2
+    swing_foot_forward = 0.5
+    swing_foot_speed_cap = 1.0  # m/s projected along the translation command
+    touchdown_min_forward_speed = 0.2  # m/s along the straight
+    touchdown_min_interval_steps = 5  # Require strictly more than this many policy steps.
+    standstill_speed_threshold = 0.1  # m/s
     sprint_tracking_std_xy = 0.5  # m/s
     sprint_tracking_std_yaw = 0.5  # rad/s
 
@@ -119,7 +128,8 @@ def compute_rewards(
 
     contact = env._contact_sensor.data
     commands = env._commands
-    moving = torch.linalg.norm(commands[:, :2], dim=1) > 0.1
+    command_speed = torch.linalg.norm(commands[:, :2], dim=1)
+    moving = command_speed > 0.1
 
     ang_vel_xy = torch.sum(torch.square(data.root_ang_vel_b.torch[:, :2]), dim=1)
     flat_orientation = torch.sum(torch.square(data.projected_gravity_b.torch[:, :2]), dim=1)
@@ -136,8 +146,8 @@ def compute_rewards(
     # feet sliding while pressed on the ground
     feet_forces = contact.net_normal_forces_w_history.torch[:, :, env._feet_sensor_ids]
     feet_contact = feet_forces.norm(dim=-1).max(dim=1)[0] > cfg.feet_contact_force_threshold
-    feet_vel = data.body_lin_vel_w.torch[:, env._feet_body_ids, :2]
-    feet_slide = torch.sum(feet_vel.norm(dim=-1) * feet_contact, dim=1)
+    feet_vel_w = data.body_lin_vel_w.torch[:, env._feet_body_ids]
+    feet_slide = torch.sum(feet_vel_w[..., :2].norm(dim=-1) * feet_contact, dim=1)
 
     rewards = {
         "termination": env._failed.float(),
@@ -159,8 +169,18 @@ def compute_rewards(
         # Distance and finish are event amounts. Undo the aggregate time-step multiplier.
         rewards["forward_progress"] = env.race.forward_progress * match / env.step_dt
         rewards["finish_bonus"] = env._finished.float() / env.step_dt
-        # Use this step's upward normal force, so side contact or an older step cannot count as support.
-        foot_support = contact.net_normal_forces_w.torch[:, env._feet_sensor_ids, 2] > cfg.feet_contact_force_threshold
-        rewards["both_feet_airborne"] = (~foot_support.any(dim=1)).float()
+        rewards["both_feet_airborne"] = (~env._touchdowns.support.any(dim=1)).float()
+        support_steps = env._touchdowns.double_support_steps
+        rewards["prolonged_double_support"] = (support_steps > cfg.double_support_grace_steps).float()
+        rewards["alternating_touchdown"] = env._touchdowns.awarded.float() / env.step_dt
+        planar_speed = torch.linalg.norm(data.root_lin_vel_w.torch[:, :2], dim=1)
+        rewards["standstill"] = (moving & (planar_speed < cfg.standstill_speed_threshold)).float()
+
+        # Compare the swing foot's motion and the translation command in the same yaw frame.
+        feet_vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch)[:, None], feet_vel_w)[..., :2]
+        command_direction = commands[:, :2] / command_speed.clamp_min(0.1)[:, None]
+        along_command = (feet_vel_yaw * command_direction[:, None]).sum(dim=-1)
+        swing_speed = along_command.masked_fill(env._touchdowns.support, 0.0).amax(dim=1)
+        rewards["swing_foot_forward"] = swing_speed.clamp(0.0, cfg.swing_foot_speed_cap) * (moving & ~env._failed)
     return rewards
     # ==================== TODO: END ====================

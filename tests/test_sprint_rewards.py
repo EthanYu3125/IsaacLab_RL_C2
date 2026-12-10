@@ -10,6 +10,7 @@ from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import RewardsCfg, compute_rewards
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.touchdown import AlternatingTouchdowns
 
 pytestmark = pytest.mark.unit
 
@@ -37,6 +38,8 @@ def add_neutral_gait_state(env, forces):
     count = env._commands.shape[0]
     joints = torch.zeros(count, 37)
     data = env._robot.data
+    if not hasattr(data, "root_quat_w"):
+        data.root_quat_w = SimpleNamespace(torch=torch.tensor([[0.0, 0.0, 0.0, 1.0]] * count))
     data.joint_pos = SimpleNamespace(torch=joints)
     data.default_joint_pos = SimpleNamespace(torch=joints)
     data.joint_acc = SimpleNamespace(torch=joints)
@@ -60,6 +63,8 @@ def add_neutral_gait_state(env, forces):
     env._ankle_joint_ids = env._hip_joint_ids = [0, 1]
     env._arm_joint_ids = env._finger_joint_ids = env._torso_joint_ids = [0]
     env._feet_sensor_ids = env._feet_body_ids = [1, 2]
+    env._touchdowns = AlternatingTouchdowns(count, "cpu")
+    env._touchdowns.support.fill_(True)
 
 
 def test_progress_credits_new_in_lane_distance_only():
@@ -107,12 +112,23 @@ def test_progress_reward_multiplies_distance_by_command_match():
     )
     add_neutral_gait_state(env, torch.zeros(4, 1, 3, 3))
     weights = RewardsCfg()
+    env._touchdowns.awarded[0] = True
     terms = compute_rewards(env, weights)
-    assert set(terms) == set(GAIT_WEIGHTS) | {"forward_progress", "finish_bonus", "both_feet_airborne"}
+    assert set(terms) == set(GAIT_WEIGHTS) | {
+        "forward_progress",
+        "finish_bonus",
+        "both_feet_airborne",
+        "prolonged_double_support",
+        "standstill",
+        "alternating_touchdown",
+        "swing_foot_forward",
+    }
     assert {name: getattr(weights, name) for name in GAIT_WEIGHTS} == GAIT_WEIGHTS
     assert all(value.shape == (4,) for value in terms.values())
     expected = torch.tensor([1.0, math.exp(-1), math.exp(-1), 2.0])
     torch.testing.assert_close(terms["forward_progress"] * env.step_dt * weights.forward_progress, expected)
+    touchdown_bonus = terms["alternating_touchdown"] * env.step_dt * weights.alternating_touchdown
+    torch.testing.assert_close(touchdown_bonus, torch.tensor([0.2, 0.0, 0.0, 0.0]))
     for level in (RaceLevel.LEVEL2, RaceLevel.LEVEL3):
         env.track = RaceTrack(level)
         circuit_terms = compute_rewards(env, weights)
@@ -126,7 +142,7 @@ def test_airborne_penalty_requires_no_current_support_from_either_foot():
         track=RaceTrack(),
         race=SimpleNamespace(forward_progress=torch.zeros(4)),
         step_dt=0.02,
-        _robot=SimpleNamespace(data=SimpleNamespace()),
+        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(4, 3)))),
         _commands=torch.zeros(4, 3),
         _finished=torch.zeros(4, dtype=torch.bool),
         _failed=torch.zeros(4, dtype=torch.bool),
@@ -139,14 +155,153 @@ def test_airborne_penalty_requires_no_current_support_from_either_foot():
     forces[:, 1:, 2] = torch.tensor([[0.0, 1.0], [1.1, 0.0], [0.0, 1.1], [5.0, 5.0]])
     forces[0, 1, 1] = 50.0  # A lateral contact does not support the foot.
     weights = RewardsCfg()
+    env._touchdowns.update(forces[:, 1:, 2], torch.ones(4, dtype=torch.long), torch.zeros(4), env._failed, weights)
     errors = torch.zeros(4, 2), torch.zeros(4)
     term = compute_rewards(env, weights, command_errors=errors)["both_feet_airborne"]
     torch.testing.assert_close(term * weights.both_feet_airborne * env.step_dt, torch.tensor([-0.04, 0.0, 0.0, 0.0]))
 
 
+def test_prolonged_double_support_penalty_starts_on_step_eleven_and_clears():
+    cfg = RewardsCfg()
+    speed = torch.zeros(2)
+    failed = torch.zeros(2, dtype=torch.bool)
+    env = SimpleNamespace(
+        track=RaceTrack(),
+        race=SimpleNamespace(forward_progress=torch.zeros(2)),
+        step_dt=0.02,
+        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(2, 3)))),
+        _commands=torch.zeros(2, 3),
+        _finished=torch.zeros(2, dtype=torch.bool),
+        _failed=failed,
+    )
+    add_neutral_gait_state(env, torch.zeros(2, 1, 3, 3))
+    tracker = env._touchdowns
+    forces = torch.full((2, 2), 5.0)
+    errors = torch.zeros(2, 2), speed
+    for step in range(1, 13):
+        tracker.update(forces, torch.full((2,), step), speed, failed, cfg)
+        term = compute_rewards(env, cfg, command_errors=errors)["prolonged_double_support"]
+        expected = -0.02 if step > 10 else 0.0
+        torch.testing.assert_close(term * cfg.prolonged_double_support * env.step_dt, torch.full((2,), expected))
+
+    forces[0, 1] = 0.0
+    tracker.update(forces, torch.full((2,), 13), speed, failed, cfg)
+    term = compute_rewards(env, cfg, command_errors=errors)["prolonged_double_support"]
+    assert term.tolist() == [0, 1]
+    forces[0, 1] = 5.0
+    tracker.update(forces, torch.full((2,), 14), speed, failed, cfg)
+    assert tracker.double_support_steps.tolist() == [1, 14]
+    tracker.reset(torch.tensor([1]))
+    assert tracker.double_support_steps.tolist() == [1, 0]
+
+
+def test_standstill_penalty_requires_a_translation_command_and_low_planar_speed():
+    velocity = torch.tensor([[0.0, 0, 0], [0.05, 0, 1], [0.1, 0, 0], [0, 0.2, 0], [0, 0, 0]])
+    env = SimpleNamespace(
+        track=RaceTrack(),
+        race=SimpleNamespace(forward_progress=torch.zeros(5)),
+        step_dt=0.02,
+        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=velocity))),
+        _commands=torch.tensor([[1.0, 0, 0]] * 4 + [[0.0, 0, 1.0]]),
+        _finished=torch.zeros(5, dtype=torch.bool),
+        _failed=torch.zeros(5, dtype=torch.bool),
+    )
+    add_neutral_gait_state(env, torch.zeros(5, 1, 3, 3))
+    weights = RewardsCfg()
+    errors = env._commands[:, :2] - velocity[:, :2], env._commands[:, 2]
+    term = compute_rewards(env, weights, command_errors=errors)["standstill"]
+    torch.testing.assert_close(term * weights.standstill * env.step_dt, torch.tensor([-0.06, -0.06, 0.0, 0.0, 0.0]))
+
+
+def test_swing_reward_uses_the_best_unloaded_foot_along_the_command():
+    count = 7
+    commands = torch.tensor([[1.0, 0, 0]] * count)
+    commands[4] = torch.tensor([0.0, 0.0, 1.0])  # Rotation only.
+    commands[5] = torch.tensor([0.0, 0.5, 0.0])  # Lateral translation.
+    env = SimpleNamespace(
+        track=RaceTrack(),
+        race=SimpleNamespace(forward_progress=torch.zeros(count)),
+        step_dt=0.02,
+        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(count, 3)))),
+        _commands=commands,
+        _finished=torch.zeros(count, dtype=torch.bool),
+        _failed=torch.tensor([False] * (count - 1) + [True]),
+    )
+    add_neutral_gait_state(env, torch.zeros(count, 1, 3, 3))
+    half_sqrt = math.sqrt(0.5)
+    env._robot.data.root_quat_w.torch[1] = torch.tensor([0.0, 0.0, half_sqrt, half_sqrt])
+    env._robot.data.body_lin_vel_w.torch[:, 1:, :2] = torch.tensor(
+        [
+            [[0.6, 0.0], [3.0, 0.0]],
+            [[0.0, 0.5], [0.0, 0.3]],
+            [[-0.7, 0.0], [0.0, 0.8]],
+            [[2.0, 0.0], [0.0, 0.0]],
+            [[0.8, 0.0], [0.0, 0.0]],
+            [[0.0, 0.4], [0.8, 0.0]],
+            [[0.8, 0.0], [0.0, 0.0]],
+        ]
+    )
+    env._touchdowns.support.fill_(False)
+    env._touchdowns.support[0, 1] = True
+    cfg = RewardsCfg()
+    terms = compute_rewards(env, cfg, command_errors=(commands[:, :2], commands[:, 2]))
+    torch.testing.assert_close(
+        terms["swing_foot_forward"] * cfg.swing_foot_forward * env.step_dt,
+        torch.tensor([0.006, 0.005, 0.0, 0.01, 0.0, 0.004, 0.0]),
+    )
+
+
+def test_touchdown_requires_alternation_spacing_and_forward_speed():
+    touchdowns = AlternatingTouchdowns(1, "cpu")
+    cfg = RewardsCfg()
+    for step, forces, speed, failed, expected in (
+        (1, (5.0, 0.0), 0.3, False, False),  # Establish initial support.
+        (2, (5.0, 5.0), 0.3, False, True),  # The second foot can earn the first reward.
+        (3, (5.0, 0.0), 0.3, False, False),
+        (8, (5.0, 5.0), 0.3, False, False),  # Same foot as last reward.
+        (9, (0.0, 5.0), 0.3, False, False),
+        (10, (5.0, 5.0), 0.2, False, True),
+        (11, (5.0, 0.0), 0.3, False, False),
+        (15, (5.0, 5.0), 0.3, False, False),  # Exactly five steps is too soon.
+        (16, (5.0, 5.0), 0.3, False, False),  # Continued support cannot earn a reward.
+        (17, (5.0, 0.0), 0.3, False, False),
+        (18, (5.0, 5.0), -0.3, False, False),  # No credit while moving backward.
+        (19, (5.0, 5.0), 0.3, False, False),  # A rejected touchdown is not credited later.
+        (20, (5.0, 0.0), 0.3, False, False),
+        (21, (5.0, 5.0), 0.19, False, False),
+        (22, (5.0, 0.0), 0.3, False, False),
+        (23, (5.0, 5.0), 0.3, True, False),  # No credit on the failure step.
+        (24, (5.0, 0.0), 0.3, False, False),
+        (25, (5.0, 5.0), 0.3, False, True),
+        (26, (0.0, 5.0), 0.3, False, False),
+        (31, (5.0, 5.0), 0.3, False, True),  # The earliest valid spacing is six steps.
+    ):
+        touchdowns.update(
+            torch.tensor([forces]), torch.tensor([step]), torch.tensor([speed]), torch.tensor([failed]), cfg
+        )
+        assert touchdowns.awarded.item() == expected
+
+
+def test_simultaneous_touchdown_awards_once_and_reset_is_per_environment():
+    touchdowns = AlternatingTouchdowns(2, "cpu")
+    cfg = RewardsCfg()
+    speed = torch.full((2,), 0.3)
+    failed = torch.zeros(2, dtype=torch.bool)
+    touchdowns.update(torch.zeros(2, 2), torch.ones(2, dtype=torch.long), speed, failed, cfg)
+    touchdowns.update(torch.full((2, 2), 5.0), torch.full((2,), 2), speed, failed, cfg)
+    assert touchdowns.awarded.tolist() == [True, True]
+    touchdowns.reset(torch.tensor([0]))
+    assert touchdowns.awarded.tolist() == [False, True]
+    touchdowns.update(torch.zeros(2, 2), torch.tensor([1, 8]), speed, failed, cfg)
+    touchdowns.update(torch.tensor([[5.0, 0.0], [5.0, 0.0]]), torch.tensor([2, 9]), speed, failed, cfg)
+    assert touchdowns.awarded.tolist() == [True, False]
+
+
 def test_sprint_pays_finish_once_and_prioritizes_failures():
     count = 5
     track = RaceTrack()
+    step_dt = 0.02
+    max_episode_length = round(track.timeout / step_dt)
     cfg = SimpleNamespace(torso_contact_threshold=1.0, rewards=RewardsCfg())
     positions = torch.tensor([[10.1, 0.0, 0.1]] * count)
     positions[3, 0] = 9.9  # Reverse crossing.
@@ -171,9 +326,9 @@ def test_sprint_pays_finish_once_and_prioritizes_failures():
         race=RaceProgress(track, count, "cpu"),
         num_envs=count,
         device="cpu",
-        step_dt=0.02,
-        episode_length_buf=torch.full((count,), 500),
-        max_episode_length=500,
+        step_dt=step_dt,
+        episode_length_buf=torch.full((count,), max_episode_length),
+        max_episode_length=max_episode_length,
         _robot=SimpleNamespace(data=data),
         _terrain=SimpleNamespace(env_origins=origins),
         _position=lambda: positions[:, :2],
