@@ -131,11 +131,14 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     forward_speed = 0.0
     torso_contact_threshold = 1.0
     log_height_scan = False
+    level3_training_timeout_s = 0.0  # Zero uses the standard race time limit.
     rewards: RewardsCfg = RewardsCfg()
 
     def configure_race(self, track: RaceTrack):
         """Apply the final CLI overrides before the scene is constructed."""
         self.episode_length_s = track.timeout
+        if track.level == RaceLevel.LEVEL3 and self.level3_training_timeout_s > 0.0:
+            self.episode_length_s = self.level3_training_timeout_s
         self.scene.env_spacing = track.spacing
         self.scene.terrain.env_spacing = track.spacing
         self.scene.race_track = AssetBaseCfg(
