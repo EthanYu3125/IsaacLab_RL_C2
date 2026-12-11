@@ -14,6 +14,12 @@ class RaceProgress:
         self.closed = track.level.value != "LEVEL1"
         self.center = torch.as_tensor(track.center[:-1].copy(), device=device, dtype=torch.float32)
         self.ds = track.stations[1]
+        pillars = [piece.vertices[:4, :2] for piece in track.pieces if piece.name.startswith("Pillar_")]
+        if pillars:
+            footprints = np.stack(pillars)
+            self.pillar_bounds = self.center.new_tensor(np.stack((footprints.min(axis=1), footprints.max(axis=1))))
+        else:
+            self.pillar_bounds = None
         self.previous = torch.zeros((count, 2), device=device)
         self.gate = torch.zeros(count, device=device, dtype=torch.long)
         gates = np.linspace(0, track.length, max(4, math.ceil(track.length / 2)) + 1)[1:]
@@ -38,6 +44,15 @@ class RaceProgress:
                 break
             cruise *= 1.04
         self.speed = self.center.new_tensor(np.minimum((speed or cruise) * factor, cap))
+
+    def pillar_clearance(self, xy, velocity_xy):
+        """Minimum distance to a pillar footprint along a short projected path."""
+        lower, upper = self.pillar_bounds
+        half_step = 0.2 * velocity_xy
+        samples = torch.stack((xy, xy + half_step, xy + 2 * half_step), dim=1)
+        samples = samples[:, :, None, :]
+        separation = torch.maximum(lower - samples, samples - upper).clamp_min(0.0)
+        return separation.norm(dim=-1).amin(dim=(1, 2))
 
     def reset(self, ids):
         self.previous[ids] = 0

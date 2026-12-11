@@ -49,8 +49,10 @@ class RewardsCfg:
     feet_slide = -0.1
     sprint_progress = 0.0
     sprint_finish = 0.0
+    pillar_proximity = 0.0
 
     # term parameters
+    pillar_clearance_m = 0.55  # [m], root-to-pillar margin
     tracking_std = 0.5  # velocity error at which the tracking rewards drop to exp(-1)
     feet_air_time_max = 0.4  # [s], single-stance time rewarded per step
     feet_contact_force_threshold = 1.0  # [N], a foot pushing harder than this counts as touching the ground
@@ -123,6 +125,12 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         # Rewards are integrated over step_dt in the environment. Pay once at crossing.
         sprint_finish = env._finished.float() / env.step_dt
 
+    pillar_proximity = torch.zeros_like(lin_vel_error)
+    if cfg.pillar_proximity and env.race.pillar_bounds is not None:
+        clearance = env.race.pillar_clearance(env._position(), data.root_lin_vel_w.torch[:, :2])
+        # Clearance is measured from the root to the pillar footprint.
+        pillar_proximity = (1.0 - clearance / cfg.pillar_clearance_m).clamp(0.0, 1.0).square()
+
     return {
         "termination": env._failed.float(),
         "track_lin_vel_xy_exp": torch.exp(-lin_vel_error / cfg.tracking_std**2),
@@ -141,5 +149,6 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         "feet_slide": feet_slide,
         "sprint_progress": sprint_progress,
         "sprint_finish": sprint_finish,
+        "pillar_proximity": pillar_proximity,
     }
     # ==================== TODO: END ====================
