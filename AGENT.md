@@ -6,12 +6,22 @@
 
 ## 可修改的 G1 任務檔案
 
-以下四個檔案皆可依訓練需求修改，位於 `src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/`。
+在下列競賽限制內，以下四個檔案皆可依訓練需求修改，位於 `src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/`。
 
 - `rewards.py`：reward 計算、權重及參數。
 - `race.py`：賽道進度、檢查點、方向與速度指令。
 - `env.py`：環境步進、回合重設及終止判定。
 - `env_cfg.py`：環境場景、地形及訓練設定。
+
+## 期末競賽固定限制
+
+依期末競賽投影片，所有階段的訓練、回放與診斷均遵守以下限制。
+
+- 保留 310 維觀測的完整定義，含欄位順序、座標系、縮放與 187 點高度掃描的取樣和輸入方式。
+- 保留 37 維動作的完整定義，含關節對應及動作轉換。
+- 保留策略網路隱藏層大小 `[512, 256, 128]`。
+- 保留物理引擎配置 `HumanoidGaitRlPhysicsCfg`，以及場景的 `robot`、`height_scanner` 和 `contact_forces`。高度掃描器的安裝偏移、對齊方式、網格和解析度亦屬固定設定。
+- 地形生成、地面材質與摩擦、速度指令、重設姿態及 reward 可依競賽規範調整。診斷可讀取並記錄既有訊號。
 
 ## 三階段里程碑
 
