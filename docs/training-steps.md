@@ -8,16 +8,18 @@
 
 在共用伺服器使用自己的 clone 或 worktree。每輪先確認分支乾淨，再用 `git pull --ff-only` 同步並記錄 `git rev-parse HEAD`。推送只用該階段分支，遇分歧先整合隊友提交。
 
-## 本輪｜定位 LEVEL3 柱林撞擊
+## 本輪｜比較第二排柱的掃描預警
 
-`2026-12-11_12-19-05_ppo_torch` 的回放在 LEVEL2 為 20/20，在 LEVEL3 為 0/20，仍在柱林撞柱翻倒。保留該次回放的 checkpoint 檔名、雜湊與 Git SHA。
-
-穿過第一排空隙後會撞上正前方的第二排柱。用同一模型回放，錄下碰撞前約一秒的畫面與終端 `height_scan` 行。
+目前第二排柱直到撞擊才出現明顯的高度及策略輸入變化。以同一模型、同一種子各回放一次，把高度掃描網格向前移 0.5 m 作為診斷對照。網格仍為 187 維，平常使用的預設偏移為 0.0。
 
 ```bash
-uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
-  --num_envs 1 --visualizer newton_gl --checkpoint /path/to/level3-model.pt \
-  env.race_level=LEVEL3 env.log_height_scan=true
+task=Miislab-Humanoid-Gait-Rl-G1-Direct-v1
+checkpoint=/path/to/level3-model.pt
+for offset in 0.0 0.5; do
+  uv run isaaclab play --rl_library skrl --task "$task" --seed 42 \
+    --num_envs 1 --visualizer newton_gl --checkpoint "$checkpoint" \
+    env.race_level=LEVEL3 env.log_height_scan=true env.height_scan_forward_offset="$offset"
+done
 ```
 
-每五步輸出一次。看第二排碰撞前 `ahead_rise` 是否升高、`peak_range` 還剩多少公尺，以及 `policy_range` 是否有起伏。原始高度升高但策略值一直貼在同一個裁切上限或下限時，先檢查觀測縮放。若足夠早就有起伏但仍直撞，再做避障 reward 對照。
+每次撞到第二排後可結束該次回放。比較撞前一秒的 `ahead_reach`（當下正前方覆蓋距離），以及 `ahead_rise` 和 `policy_range` 第一次明顯變化的步數。地面平坦時多個點高度相同，這時 `peak_range` 的起伏無法判定柱距。網格位移也會改變各觀測索引對應的位置，這輪以預警時間為主。

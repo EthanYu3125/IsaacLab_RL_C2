@@ -131,10 +131,17 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     forward_speed = 0.0
     torso_contact_threshold = 1.0
     log_height_scan = False
+    height_scan_forward_offset = 0.0  # LEVEL3-only diagnostic, in meters
     rewards: RewardsCfg = RewardsCfg()
 
     def configure_race(self, track: RaceTrack):
         """Apply the final CLI overrides before the scene is constructed."""
+        if track.level == RaceLevel.LEVEL3 and self.height_scan_forward_offset:
+            scanner = self.scene.height_scanner
+            x, y, z = scanner.offset.pos
+            self.scene.height_scanner = replace(
+                scanner, offset=replace(scanner.offset, pos=(x + self.height_scan_forward_offset, y, z))
+            )
         self.episode_length_s = track.timeout
         self.scene.env_spacing = track.spacing
         self.scene.terrain.env_spacing = track.spacing

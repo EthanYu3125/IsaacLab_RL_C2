@@ -140,12 +140,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         peak_idx = ahead_rise.argmax()
         peak_rise = float(ahead_rise[peak_idx])
         peak_range = float(forward[ahead][peak_idx])
+        ahead_reach = float(forward[ahead].max())
         seen_min = float(height_scan[0, ahead].min())
         seen_max = float(height_scan[0, ahead].max())
         print(
             f"height_scan step={step} x={position[0]:.2f} y={position[1]:.2f} "
             f"ahead_rise={peak_rise:.2f}m peak_range={peak_range:.2f}m "
-            f"policy_range=[{seen_min:.2f},{seen_max:.2f}]"
+            f"ahead_reach={ahead_reach:.2f}m policy_range=[{seen_min:.2f},{seen_max:.2f}]"
         )
 
     def _get_rewards(self) -> torch.Tensor:
