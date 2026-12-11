@@ -107,6 +107,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         hits = raycast_mesh(rays, self._height_scanner.ray_directions_w.torch, self._track_mesh)[0][..., 2]
         surface = torch.maximum(ground, torch.where(hits.isfinite(), hits + self._terrain.env_origins[:, 2:3], ground))
         height_scan = (self._height_scanner.data.pos_w.torch[:, 2:3] - surface - 0.5).clip(-1.0, 1.0)
+        if self.cfg.log_height_scan and self.num_envs == 1:
+            step = int(self.episode_length_buf[0].item())
+            if step % 5 == 0:
+                self._log_height_scan(step, rays, surface - ground, height_scan)
         obs = torch.cat(
             (
                 data.root_com_lin_vel_b.torch,  # 3
@@ -121,6 +125,28 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             dim=-1,
         )
         return {"policy": obs}
+
+    def _log_height_scan(self, step, rays, surface_rise, height_scan):
+        """Report the forward scan corridor for a single replay environment."""
+        position = self._position()[0]
+        offsets = rays[0, :, :2] - position
+        yaw = self._robot.data.heading_w.torch[0]
+        forward = offsets[:, 0] * yaw.cos() + offsets[:, 1] * yaw.sin()
+        lateral = -offsets[:, 0] * yaw.sin() + offsets[:, 1] * yaw.cos()
+        ahead = (forward > 0) & (lateral.abs() <= 0.25)
+        if not ahead.any():
+            return
+        ahead_rise = surface_rise[0, ahead]
+        peak_idx = ahead_rise.argmax()
+        peak_rise = float(ahead_rise[peak_idx])
+        peak_range = float(forward[ahead][peak_idx])
+        seen_min = float(height_scan[0, ahead].min())
+        seen_max = float(height_scan[0, ahead].max())
+        print(
+            f"height_scan step={step} x={position[0]:.2f} y={position[1]:.2f} "
+            f"ahead_rise={peak_rise:.2f}m peak_range={peak_range:.2f}m "
+            f"policy_range=[{seen_min:.2f},{seen_max:.2f}]"
+        )
 
     def _get_rewards(self) -> torch.Tensor:
         reward = torch.zeros(self.num_envs, device=self.device)

@@ -130,6 +130,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     # Zero selects a speed derived from the configured length and time budget.
     forward_speed = 0.0
     torso_contact_threshold = 1.0
+    log_height_scan = False
     rewards: RewardsCfg = RewardsCfg()
 
     def configure_race(self, track: RaceTrack):
