@@ -70,7 +70,12 @@ class RaceProgress:
             cruise *= 1.04
         if not self.closed:
             cruise *= 1.05
-        self.speed = self.center.new_tensor(np.minimum((speed or cruise) * factor, cap))
+        profile = np.minimum((speed or cruise) * factor, cap)
+        if track.level.value == "LEVEL2":
+            # The semicircles extend beyond the ends of the two straight sections.
+            on_bend = np.abs(track.center[:-1, 0]) > track.oval_radius
+            profile *= np.where(on_bend, 0.75, 1.25)
+        self.speed = self.center.new_tensor(profile)
 
     def reset(self, ids):
         self.previous[ids] = 0

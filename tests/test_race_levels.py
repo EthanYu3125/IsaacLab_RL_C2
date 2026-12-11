@@ -8,6 +8,7 @@ from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
 
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env_cfg import HumanoidGaitRlEnvCfg
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 
 
@@ -38,7 +39,39 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
         assert race.commands(torch.zeros(2, 2), start_yaw + math.pi)[:, 0].sum() == 0
         if level == RaceLevel.LEVEL2:
             default_race = RaceProgress(RaceTrack(level), 1, "cpu")
-            assert default_race.speed[0].item() == pytest.approx(50.0 / (0.9 * 25.0))
+            assert default_race.speed[0].item() == pytest.approx(1.25 * 50.0 / (0.9 * 25.0))
+
+
+def test_play_mode_shows_all_environments_and_enables_outcome_report():
+    cfg = HumanoidGaitRlEnvCfg()
+    cfg.scene.num_envs = 128
+    assert cfg.sim.default_visualizer_cfg.max_visible_envs == 1
+    cfg.play_mode()
+    assert cfg.scene.num_envs == 128
+    assert cfg.sim.default_visualizer_cfg.max_visible_envs is None
+    assert cfg.report_play_outcomes
+    assert cfg.observation_noise_model is None
+
+
+@pytest.mark.parametrize("speed", [0.0, 1.6, 8.0])
+def test_level2_scales_the_previous_straight_and_capped_bend_speeds(speed):
+    track = RaceTrack(RaceLevel.LEVEL2)
+    race = RaceProgress(track, 2, "cpu", speed=speed)
+    center = track.center
+    angle = np.unwrap(np.arctan2(*np.gradient(center, axis=0)[:, ::-1].T))
+    old_cap = 0.88 / np.maximum(np.abs(np.gradient(angle, race.ds))[:-1], 0.001)
+    old_profile = np.minimum(speed or track.length / (0.9 * 25), old_cap)
+
+    for station_fraction, scale in ((0.0, 1.25), (0.25, 0.75), (0.5, 1.25), (0.75, 0.75)):
+        station = station_fraction * track.length
+        index = round(station / race.ds)
+        assert race.speed[index].item() == pytest.approx(scale * old_profile[index])
+        race.gate.fill_(max(0, math.ceil(station_fraction * len(race.gates)) - 1))
+        point = torch.as_tensor(center[index], dtype=torch.float32)
+        xy = point * torch.tensor([[1.0, 1.0], [-1.0, 1.0]])
+        yaw = float(angle[index])
+        cmd = race.commands(xy, torch.tensor([yaw, math.pi - yaw]))
+        torch.testing.assert_close(cmd[:, 0], race.speed[index].expand(2))
 
 
 def test_sprint_commands_steer_to_centerline_and_keep_pointing_forward_after_finish():

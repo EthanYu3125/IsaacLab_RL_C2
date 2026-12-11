@@ -133,6 +133,16 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     forward_speed = 0.0
     torso_contact_threshold = 1.0
     rewards: RewardsCfg = RewardsCfg()
+    report_play_outcomes: bool = False
+
+    def play_mode(self):
+        """Show all simulated environments and enable the playback summary."""
+        num_envs = self.scene.num_envs
+        super().play_mode()
+        self.scene.num_envs = num_envs
+        if self.sim.default_visualizer_cfg is not None:
+            self.sim.default_visualizer_cfg.max_visible_envs = None
+        self.report_play_outcomes = True
 
     def configure_race(self, track: RaceTrack):
         """Apply the final CLI overrides before the scene is constructed."""

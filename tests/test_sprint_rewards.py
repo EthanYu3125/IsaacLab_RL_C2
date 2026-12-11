@@ -23,6 +23,8 @@ GAIT_TERMS = {
     "ang_vel_xy_l2",
     "flat_orientation_l2",
     "torso_backward_lean_l2",
+    "torso_heading_error_l2",
+    "torso_lateral_lean_l2",
     "dof_torques_l2",
     "dof_acc_l2",
     "action_rate_l2",
@@ -143,6 +145,7 @@ def test_progress_reward_multiplies_distance_by_command_match():
     torch.testing.assert_close(touchdown_bonus, torch.tensor([0.2, 0.0, 0.0, 0.0]))
     for level in (RaceLevel.LEVEL2, RaceLevel.LEVEL3):
         env.track = RaceTrack(level)
+        race.course_tangent = torch.tensor([[1.0, 0.0]] * 4)
         circuit_terms = compute_rewards(env, weights)
         assert set(circuit_terms) == set(terms)
         for name, value in circuit_terms.items():
@@ -156,9 +159,10 @@ def test_torso_backward_lean_penalty_uses_the_torso_and_respects_tolerance_and_c
     yaw = torch.deg2rad(torch.tensor([0.0, 0.0, 90.0, 0.0, 0.0, 0.0, 0.0, 0.0, 140.0]))
     count = rear.numel()
     inactive = torch.zeros(count, dtype=torch.bool)
+    track = RaceTrack(level)
     env = SimpleNamespace(
-        track=RaceTrack(level),
-        race=SimpleNamespace(forward_progress=torch.zeros(count)),
+        track=track,
+        race=RaceProgress(track, count, "cpu"),
         step_dt=0.02,
         _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(count, 3)))),
         _commands=torch.zeros(count, 3),
@@ -174,6 +178,49 @@ def test_torso_backward_lean_penalty_uses_the_torso_and_respects_tolerance_and_c
     torch.testing.assert_close(
         terms["torso_backward_lean_l2"] * cfg.torso_backward_lean_l2 * env.step_dt,
         torch.tensor([0.0, 0.0, 0.0, 0.0, -0.01, -0.04, -0.16, -0.16, -0.04]),
+    )
+
+
+@pytest.mark.parametrize("level", list(RaceLevel))
+def test_torso_heading_and_lean_penalties_follow_the_course_symmetrically(level):
+    course_yaw = torch.deg2rad(torch.tensor([0.0, 0.0, 0.0, 0.0, 60.0, -60.0, 175.0, 0.0, 0.0, 0.0]))
+    if level == RaceLevel.LEVEL1:
+        course_yaw.zero_()
+    yaw_delta = torch.tensor([0.0, 30.0, -30.0, 8.0, 0.0, 0.0, 20.0, 30.0, 30.0, 30.0])
+    roll = torch.tensor([0.0, 15.0, -15.0, 4.0, 9.0, -9.0, 0.0, 15.0, 15.0, 0.0])
+    pitch = torch.deg2rad(torch.full_like(roll, 20.0))
+    commands = torch.column_stack(
+        (
+            torch.tensor([2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 0.0, 2.0, 0.0]),
+            torch.zeros_like(roll),
+            torch.tensor([0.0, 0.0, 0.0, 0.0, 0.4, -0.4, 0.0, 0.0, 0.0, -0.5]),
+        )
+    )
+    count = len(roll)
+    env = SimpleNamespace(
+        track=RaceTrack(level),
+        race=SimpleNamespace(
+            forward_progress=torch.zeros(count),
+            course_tangent=torch.column_stack((course_yaw.cos(), course_yaw.sin())),
+        ),
+        step_dt=0.02,
+        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(count, 3)))),
+        _commands=commands,
+        _finished=torch.zeros(count, dtype=torch.bool),
+        _failed=torch.zeros(count, dtype=torch.bool),
+    )
+    add_neutral_gait_state(env, torch.zeros(count, 1, 3, 3))
+    # A torso twist must count even while the pelvis pose is upright and facing forward.
+    env._robot.data.body_quat_w.torch[:, 0] = quat_from_euler_xyz(
+        torch.deg2rad(roll), pitch, course_yaw + torch.deg2rad(yaw_delta)
+    )
+    env._failure_active[8] = True
+    terms = compute_rewards(env, RewardsCfg(), command_errors=(commands[:, :2], commands[:, 2]))
+    torch.testing.assert_close(
+        terms["torso_heading_error_l2"], torch.tensor([0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 1.0])
+    )
+    torch.testing.assert_close(
+        terms["torso_lateral_lean_l2"], torch.tensor([0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     )
 
 
@@ -485,6 +532,7 @@ def test_circuit_rewards_forward_touchdown_failure_onset_and_finish(level):
         ),
         _position=lambda: position,
         _commands=torch.zeros(1, 3),
+        _play_outcomes=torch.zeros(3, dtype=torch.int64),
         _failed=torch.zeros(1, dtype=torch.bool),
         _finished=torch.zeros(1, dtype=torch.bool),
         _episode_sums={},
@@ -537,3 +585,36 @@ def test_circuit_rewards_forward_touchdown_failure_onset_and_finish(level):
     HumanoidGaitRlEnv._get_dones(env)
     HumanoidGaitRlEnv._get_rewards(env)
     assert env._episode_sums["finish_bonus"].item() == pytest.approx(2 * cfg.rewards.finish_bonus)
+
+    position[0] = before_finish
+    env.episode_length_buf.fill_(env.max_episode_length)
+    terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
+    assert not terminated.item() and truncated.item()
+    assert env._play_outcomes.tolist() == [1, int(resets_on_failure), 1]
+
+
+def test_play_summary_percentages_and_idempotent_close(capsys, monkeypatch):
+    from isaaclab.envs import DirectRLEnv
+
+    cleaned_up = []
+
+    def close_backend(env):
+        cleaned_up.append(env)
+
+    monkeypatch.setattr(DirectRLEnv, "close", close_backend)
+    env = HumanoidGaitRlEnv.__new__(HumanoidGaitRlEnv)
+    env._play_outcomes = torch.tensor([3, 1, 2])
+    env.close()
+    env.close()
+    report = capsys.readouterr().out
+    assert report.count("[G1 Play]") == 1
+    assert "成功完賽  3 回合（50.00%）" in report
+    assert "失敗  1 回合（16.67%）" in report
+    assert "超時 (timeout)  2 回合（33.33%）" in report
+    assert cleaned_up == [env, env]
+
+    env._play_outcomes = torch.zeros(3, dtype=torch.int64)
+    env.close()
+    report = capsys.readouterr().out
+    assert "已結束回合共 0 個" in report
+    assert report.count("0.00%") == 3

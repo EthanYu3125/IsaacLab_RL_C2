@@ -21,7 +21,9 @@ from typing import TYPE_CHECKING
 import torch
 
 from isaaclab.utils import configclass
-from isaaclab.utils.math import quat_apply_inverse, yaw_quat
+from isaaclab.utils.math import quat_apply_inverse, wrap_to_pi, yaw_quat
+
+from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel
 
 if TYPE_CHECKING:
     from .env import HumanoidGaitRlEnv
@@ -39,6 +41,8 @@ class RewardsCfg:
     ang_vel_xy_l2 = -0.5
     flat_orientation_l2 = -3
     torso_backward_lean_l2 = -2.0
+    torso_heading_error_l2 = -2.5
+    torso_lateral_lean_l2 = -3.0
     dof_torques_l2 = -1.5e-7
     dof_acc_l2 = -1.25e-7
     action_rate_l2 = -0.01
@@ -71,6 +75,9 @@ class RewardsCfg:
 
     # term parameters
     torso_backward_lean_free_angle = math.radians(10.0)  # rad
+    torso_heading_free_angle = math.radians(10.0)  # rad
+    torso_lateral_lean_free_angle = math.radians(5.0)  # rad
+    torso_corner_lean_extra_max = math.radians(5.0)  # rad
     tracking_std = 0.5  # velocity error at which the tracking rewards drop to exp(-1)
     feet_air_time_max = 0.4  # [s], single-stance time rewarded per step
     feet_contact_force_threshold = 1.0  # [N], a foot pushing harder than this counts as touching the ground
@@ -145,6 +152,23 @@ def compute_rewards(
     backward_excess = (backward_angle - cfg.torso_backward_lean_free_angle) / math.radians(10.0)
     backward_lean = backward_excess.clamp(0.0, 2.0).square()
 
+    # Measure the torso itself, including rotation relative to the pelvis.
+    torso_heading = torch.atan2(2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qy.square() + qz.square()))
+    if env.track.level == RaceLevel.LEVEL1:
+        heading_error = torso_heading
+    else:
+        tangent_x, tangent_y = env.race.course_tangent.unbind(dim=1)
+        heading_error = wrap_to_pi(torso_heading - torch.atan2(tangent_y, tangent_x))
+    heading_excess = (heading_error.abs() - cfg.torso_heading_free_angle) / math.radians(20.0)
+
+    lateral_z = 2.0 * (qy * qz + qx * qw)
+    up_z = 1.0 - 2.0 * (qx.square() + qy.square())
+    torso_roll = torch.atan2(lateral_z, up_z)
+    # Turning allows extra bank proportional to the commanded lateral acceleration.
+    corner_lean = (command_speed * commands[:, 2].abs() / 9.81).atan().clamp_max(cfg.torso_corner_lean_extra_max)
+    lateral_excess = (torso_roll.abs() - cfg.torso_lateral_lean_free_angle - corner_lean) / math.radians(10.0)
+    tracking_pose = (moving | (commands[:, 2].abs() > 0.1)) & ~env._failure_active
+
     # feet: reward single-stance steps
     air_time = contact.current_air_time.torch[:, env._feet_sensor_ids]
     contact_time = contact.current_contact_time.torch[:, env._feet_sensor_ids]
@@ -167,6 +191,8 @@ def compute_rewards(
         "ang_vel_xy_l2": ang_vel_xy,
         "flat_orientation_l2": flat_orientation,
         "torso_backward_lean_l2": backward_lean,
+        "torso_heading_error_l2": torch.where(tracking_pose, heading_excess.clamp(0.0, 2.0).square(), 0.0),
+        "torso_lateral_lean_l2": torch.where(tracking_pose, lateral_excess.clamp(0.0, 2.0).square(), 0.0),
         **common,
         "joint_deviation_hip": joint_deviation(env._hip_joint_ids),
         "joint_deviation_arms": joint_deviation(env._arm_joint_ids),

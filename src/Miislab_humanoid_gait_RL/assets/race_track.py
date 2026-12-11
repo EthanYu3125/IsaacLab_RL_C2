@@ -60,6 +60,7 @@ class RaceTrack:
             radius = oval_length / (4 + 2 * np.pi)
             if radius <= width / 2 + 0.25:
                 raise ValueError("Oval inner radius is too small for the lane width")
+            self.oval_radius = radius
             theta = np.linspace(-np.pi / 2, np.pi / 2, 161)
             arc = np.stack([radius * np.cos(theta), radius * np.sin(theta)], axis=1)
             points = np.vstack([[0, 0], arc + [radius, radius], -arc + [-radius, radius], [0, 0]])

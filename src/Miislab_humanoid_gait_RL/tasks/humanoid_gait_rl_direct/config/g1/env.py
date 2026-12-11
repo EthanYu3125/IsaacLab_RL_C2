@@ -53,6 +53,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._failure_active = self._failed.clone()
         self._fence_contact_active = self._failed.clone()
         self._finished = self._failed.clone()
+        self._play_outcomes = (
+            torch.zeros(3, dtype=torch.int64, device=self.device) if cfg.report_play_outcomes else None
+        )
         self._touchdowns = AlternatingTouchdowns(self.num_envs, self.device)
         (self._torso_body_id,), _ = self._robot.find_bodies("torso_link")
         if self.track.level == RaceLevel.LEVEL1:
@@ -211,7 +214,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._touchdowns.update(foot_forces_z, self.episode_length_buf, forward_speed, failure, self.cfg.rewards)
         self._finished[:] = crossed & ~fallen if reset_on_failure else crossed
         terminated = (self._finished | fallen) if reset_on_failure else self._finished
-        return terminated, time_out & ~terminated
+        truncated = time_out & ~terminated
+        outcomes = getattr(self, "_play_outcomes", None)
+        if outcomes is not None:
+            completed = self._finished.sum()
+            outcomes.add_(torch.stack((completed, terminated.sum() - completed, truncated.sum())))
+        return terminated, truncated
 
     def _reset_idx(self, env_ids: torch.Tensor | None):
         if env_ids is None or len(env_ids) == self.num_envs:
@@ -259,3 +267,20 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         index_fill_(self._error_vel_xy_sum, env_ids, 0.0)
         index_fill_(self._error_vel_yaw_sum, env_ids, 0.0)
         self.extras["log"] = extras
+
+    def close(self):
+        """Print the accumulated play outcomes once, before releasing the simulator."""
+        try:
+            outcomes = getattr(self, "_play_outcomes", None)
+            if outcomes is not None:
+                self._play_outcomes = None
+                counts = outcomes.tolist()
+                total = sum(counts)
+                labels = ("成功完賽", "失敗", "超時 (timeout)")
+                rows = [
+                    f"  {label}  {count} 回合（{count / (total or 1):.2%}）"
+                    for label, count in zip(labels, counts, strict=True)
+                ]
+                print("\n".join([f"[G1 Play] 已結束回合共 {total} 個", *rows]), flush=True)
+        finally:
+            super().close()
