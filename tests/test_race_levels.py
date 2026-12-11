@@ -14,7 +14,7 @@ from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race impor
 
 @pytest.mark.parametrize(
     ("level", "length", "timeout"),
-    [(RaceLevel.LEVEL1, 12.0, 15), (RaceLevel.LEVEL2, 63.0, 50), (RaceLevel.LEVEL3, 110.655, 40)],
+    [(RaceLevel.LEVEL1, 12.0, 15), (RaceLevel.LEVEL2, 63.0, 50), (RaceLevel.LEVEL3, 110.655, 80)],
 )
 def test_track_geometry_and_speed_budget(level, length, timeout):
     track = RaceTrack(level, sprint_length=12, oval_length=63)
@@ -22,7 +22,7 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
     assert track.timeout == timeout
     race = RaceProgress(track, 2, "cpu")
     assert float((race.ds / race.speed).sum()) < timeout
-    start_yaw = torch.tensor([0.0, math.pi]) if level == RaceLevel.LEVEL2 else torch.zeros(2)
+    start_yaw = 2 * torch.atan2(race.spawn_quat[:, 2], race.spawn_quat[:, 3])
     commands = race.commands(torch.zeros(2, 2), start_yaw)
     assert torch.all(commands[:, 0] > 0) and torch.all(commands[:, 1] == 0)
     if level == RaceLevel.LEVEL1:
@@ -72,6 +72,36 @@ def test_level2_scales_the_previous_straight_and_capped_bend_speeds(speed):
         yaw = float(angle[index])
         cmd = race.commands(xy, torch.tensor([yaw, math.pi - yaw]))
         torch.testing.assert_close(cmd[:, 0], race.speed[index].expand(2))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("speed", [0.0, 1.6, 8.0])
+def test_level3_scales_previous_speed_at_the_same_world_stations_in_both_directions(speed):
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 2, "cpu", speed=speed)
+    angle = np.unwrap(np.arctan2(*np.gradient(track.center, axis=0)[:, ::-1].T))
+    curvature = np.abs(np.gradient(angle, race.ds))[:-1]
+    cap = 0.88 / np.maximum(curvature, 0.001)
+    station_fraction = track.stations[:-1] / track.length
+    pillars = (station_fraction > 0.275) & (station_fraction < 0.32)
+    bends = curvature >= 0.15
+    factor = np.where(pillars, 0.65, 1.0)
+    cruise = track.length / 36.0
+    while np.sum(race.ds / np.minimum(cruise * factor, cap)) > 36.0:
+        cruise *= 1.04
+    previous = np.minimum((speed or cruise) * factor, cap)
+    expected = previous * np.where(pillars, 0.50, np.where(bends, 0.75, 1.0))
+    np.testing.assert_allclose(race.speed.numpy(), expected, rtol=1e-6)
+
+    pillar = np.flatnonzero(pillars)[0]
+    bend = np.flatnonzero(bends & ~pillars)[0]
+    straight = np.flatnonzero(~bends & ~pillars)[1]
+    for index in (pillar, bend, straight):
+        fraction = station_fraction[index]
+        race.gate[:] = torch.tensor([math.ceil(s * len(race.gates)) - 1 for s in (fraction, 1 - fraction)])
+        xy = torch.as_tensor(track.center[index], dtype=torch.float32).expand(2, -1)
+        yaw = torch.tensor([angle[index], angle[index] + math.pi], dtype=torch.float32)
+        torch.testing.assert_close(race.commands(xy, yaw)[:, 0], race.speed[index].expand(2))
 
 
 def test_sprint_commands_steer_to_centerline_and_keep_pointing_forward_after_finish():
@@ -172,6 +202,54 @@ def test_level2_opposite_laps_have_matching_progress_and_mirrored_commands():
         assert not race.update(position).any()
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("count", [1, 4, 5])
+def test_level3_assigns_fixed_directions_by_environment_index(count):
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, count, "cpu")
+    _, normal = track.frame(0)
+    direction = torch.where(torch.arange(count) < (count + 1) // 2, 1.0, -1.0)
+    yaw = 2 * torch.atan2(race.spawn_quat[:, 2], race.spawn_quat[:, 3])
+    heading = torch.stack([yaw.cos(), yaw.sin()], dim=1)
+    torch.testing.assert_close(heading, direction[:, None] * torch.tensor([normal[1], -normal[0]], dtype=torch.float32))
+    start_tangent = race.course_tangent.clone()
+    assert ((heading * start_tangent).sum(dim=1) > 0.99).all()
+    race.course_tangent[-1].zero_()
+    race.gate[-1] = 1
+    race.reset(torch.tensor([count - 1]))
+    torch.testing.assert_close(race.course_tangent, start_tangent)
+    assert race.gate[-1] == 0
+
+
+@pytest.mark.unit
+def test_level3_both_directions_follow_the_asymmetric_track_and_finish():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 2, "cpu")
+    direction = torch.tensor([[1.0], [-1.0]])
+    credited = torch.zeros(2)
+    finishes = torch.zeros(2, dtype=torch.long)
+    saw_turn = torch.zeros(2, dtype=torch.bool)
+    for station in np.linspace(0.1, track.length + 0.1, 450):
+        frames = [track.frame(station), track.frame(-station)]
+        xy = torch.as_tensor(np.array([p for p, n in frames]), dtype=torch.float32)
+        tangent = torch.as_tensor(np.array([[n[1], -n[0]] for p, n in frames]), dtype=torch.float32) * direction
+        finishes += race.update(xy)
+        credited += race.forward_progress
+        yaw = torch.atan2(tangent[:, 1], tangent[:, 0])
+        commands = race.commands(xy, yaw)
+        assert (commands[:, 0] > 0).all()
+        assert ((race.course_tangent * tangent).sum(dim=1) > 0.99).all()
+        saw_turn |= commands[:, 2].abs() > 0.1
+    assert saw_turn.all()
+    assert finishes.tolist() == [1, 1]
+    torch.testing.assert_close(credited, torch.full((2,), track.length), atol=0.001, rtol=0.0)
+
+    race.reset(torch.arange(2))
+    for station in (-0.1, -1.0, 0.1, track.length - 2.0, 0.1):
+        points = np.stack([track.frame(station)[0], track.frame(-station)[0]])
+        assert not race.update(torch.as_tensor(points, dtype=torch.float32)).any()
+
+
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
 def test_ordered_lap_and_independent_reset(level):
     track = RaceTrack(level)
@@ -216,6 +294,9 @@ def test_circuit_progress_does_not_credit_backtracking_or_reentry(level):
 
 def test_obstacles_and_friction_are_in_collision_asset():
     track = RaceTrack(RaceLevel.LEVEL3)
+    cfg = HumanoidGaitRlEnvCfg()
+    cfg.configure_race(track)
+    assert cfg.episode_length_s == 80
     stage = Usd.Stage.Open(track.usd_path())
     parts = {p.name.split("_")[0] for p in track.pieces if p.collision}
     assert {"Pillar", "Box", "Stair", "Rough", "Wave", "Hill", "Fence"} <= parts

@@ -41,8 +41,8 @@ class RewardsCfg:
     ang_vel_xy_l2 = -0.5
     flat_orientation_l2 = -3
     torso_backward_lean_l2 = -2.0
-    torso_heading_error_l2 = -2.5
-    torso_lateral_lean_l2 = -3.0
+    torso_heading_error_l2 = -1.5
+    torso_lateral_lean_l2 = -2.0
     dof_torques_l2 = -1.5e-7
     dof_acc_l2 = -1.25e-7
     action_rate_l2 = -0.01

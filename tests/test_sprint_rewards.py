@@ -553,7 +553,6 @@ def test_circuit_rewards_forward_touchdown_failure_onset_and_finish(level):
     HumanoidGaitRlEnv._get_rewards(env)
     assert env._episode_sums["alternating_touchdown"].item() == pytest.approx(cfg.rewards.alternating_touchdown)
 
-    resets_on_failure = level == RaceLevel.LEVEL2
     for current, previous in ((5.0, 0.0), (5.0, 5.0), (0.0, 5.0), (5.0, 0.0)):
         forces = torch.tensor([current, previous])
         fence[0, :2, 0, 0, 0] = forces
@@ -570,15 +569,14 @@ def test_circuit_rewards_forward_touchdown_failure_onset_and_finish(level):
     race.previous[0] = before_finish
     position[0] = torch.as_tensor(track.frame(track.length + 0.05)[0])
     env.episode_length_buf.fill_(round(track.timeout / (2 * step_dt)))
-    if resets_on_failure:
-        gravity = env._robot.data.projected_gravity_b.torch
-        gravity[0, 2] = -0.4
-        terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
-        assert terminated.item() and not truncated.item()
-        HumanoidGaitRlEnv._get_rewards(env)
-        assert env._episode_sums["finish_bonus"].item() == 0.0
-        gravity[0, 2] = -1.0
-        race.previous[0] = before_finish
+    gravity = env._robot.data.projected_gravity_b.torch
+    gravity[0, 2] = -0.4
+    terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
+    assert terminated.item() and not truncated.item()
+    HumanoidGaitRlEnv._get_rewards(env)
+    assert env._episode_sums["finish_bonus"].item() == 0.0
+    gravity[0, 2] = -1.0
+    race.previous[0] = before_finish
     terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
     assert terminated.item() and not truncated.item()
     HumanoidGaitRlEnv._get_rewards(env)
@@ -587,10 +585,13 @@ def test_circuit_rewards_forward_touchdown_failure_onset_and_finish(level):
     assert env._episode_sums["finish_bonus"].item() == pytest.approx(2 * cfg.rewards.finish_bonus)
 
     position[0] = before_finish
+    env.episode_length_buf.fill_(env.max_episode_length - 1)
+    terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
+    assert not (terminated | truncated).item()
     env.episode_length_buf.fill_(env.max_episode_length)
     terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
     assert not terminated.item() and truncated.item()
-    assert env._play_outcomes.tolist() == [1, int(resets_on_failure), 1]
+    assert env._play_outcomes.tolist() == [1, 1, 1]
 
 
 def test_play_summary_percentages_and_idempotent_close(capsys, monkeypatch):

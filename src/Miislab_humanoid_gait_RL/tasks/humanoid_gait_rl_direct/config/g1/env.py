@@ -180,9 +180,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         fallen = torso_contact | tipped_over
         failure = fallen | fence_contact
         level = self.track.level
-        reset_on_failure = level in (RaceLevel.LEVEL1, RaceLevel.LEVEL2)
-        fall_penalty = fallen if reset_on_failure else fallen & ~self._failure_active
-        self._failed[:] = fall_penalty | (fence_contact & ~self._fence_contact_active)
+        self._failed[:] = fallen | (fence_contact & ~self._fence_contact_active)
         self._failure_active.copy_(fallen)
         self._fence_contact_active.copy_(fence_contact)
         position = self._position()
@@ -212,8 +210,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             forward_speed = (planar_velocity * self.race.course_tangent).sum(dim=1)
         foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
         self._touchdowns.update(foot_forces_z, self.episode_length_buf, forward_speed, failure, self.cfg.rewards)
-        self._finished[:] = crossed & ~fallen if reset_on_failure else crossed
-        terminated = (self._finished | fallen) if reset_on_failure else self._finished
+        self._finished[:] = crossed & ~fallen
+        terminated = self._finished | fallen
         truncated = time_out & ~terminated
         outcomes = getattr(self, "_play_outcomes", None)
         if outcomes is not None:
