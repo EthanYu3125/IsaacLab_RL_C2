@@ -125,7 +125,7 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
 
     round_hip_motion = torch.zeros_like(lin_vel_error)
     round_hip_phase = torch.zeros_like(lin_vel_error)
-    if (cfg.round_hip_motion or cfg.round_hip_phase) and env.track.level.name == "LEVEL1":
+    if (cfg.round_hip_motion or cfg.round_hip_phase) and env.track.level.name in ("LEVEL1", "LEVEL2"):
         hip_ids = env._round_hip_joint_ids
         # Mirror the right roll axis so positive roll has the same meaning on either leg.
         scale = joint_pos.new_tensor(

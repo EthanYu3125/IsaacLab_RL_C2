@@ -206,6 +206,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._finished[:] = crossed & ~self._failed
         else:
             self._finished[:] = self.race.update(self._position())
+            return self._finished.clone(), time_out & ~self._finished
         terminated = self._failed | self._finished
         return terminated, time_out & ~terminated
 
