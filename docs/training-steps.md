@@ -1,28 +1,21 @@
-# G1 訓練操作
+# G1 圓形髖部動作訓練計畫
 
-| 階段 | Git 分支 | 截止（台北時間） | 任務 |
+| 階段 | Git 分支 | 截止（台北時間） | 訓練與驗收 |
 |---|---|---|---|
-| 1 | `Yu_stage1` | 12/12 中午 | LEVEL1，10 m 直線 |
-| 2 | `Yu_stage2` | 12/15 下午 | LEVEL2，50 m 環線 |
-| 3 | `Yu_stage3` | 12/18 下午 | LEVEL3，混合地形 |
+| 1 | `Yu_stage1_round` | 12/12 中午 | 從頭訓練圓形髖部動作，驗收直線前進與穩定性 |
+| 2 | `Yu_stage2_round` | 12/15 下午 | 練習足部推蹬起身，驗收恢復前進與環線表現 |
+| 3 | `Yu_stage3_round` | 12/18 下午 | 驗收混合地形、柱林跌倒起身與續跑 |
 
-在共用伺服器使用自己的 clone 或 worktree。每輪先確認分支乾淨，再用 `git pull --ff-only` 同步並記錄 `git rev-parse HEAD`。推送只用該階段分支，遇分歧先整合隊友提交。
+## 第一階段｜先建立可行的圓形動作
 
-## 本輪｜先提高 LEVEL3 到達柱林率
+1. 以髖屈伸和內外展角度作為兩軸，先建立小幅的圓形參考軌跡。保留速度追蹤、關節限位與足部接觸相關訊號。
+2. 用相同頻率、約半週期相位差做第一個基準，再對照左右腿頻率略有差異且初始相位相同的版本。實際頻率差會讓相位逐步漂移，因此觀察是否出現同時失去支撐或持續偏向同側。
+3. 回放記錄左右髖軌跡、足部交替承重、直線完賽與跌倒數。先以小幅短訓確認軌跡可學，再決定是否加大幅度。
 
-兩組從避障 −2.0 短訓的同一份回放 checkpoint 開始，各續訓 2,000 次。固定避障 −2.0、手臂 −0.1、原速度命令與 140 秒回合。只比較直立前進項 0.0 與 0.5。
+## 第二、三階段｜從足部推蹬驗收到續跑
 
-LEVEL3 訓練與回放固定在 140 秒時自動重設。跌倒、碰撞、卡住、越線均繼續當前回合；合法越線保留為紀錄。競賽比較仍另外統計 40 秒內的表現。回合時限在建立環境時套用，若保存的 YAML 仍顯示初始值，以實際回放步數核對，140 秒約為 7,000 個控制步。
+第二階段從入選的圓形步態出發，在有足夠時間復原的訓練回合練習不同倒地姿勢。手部沒有碰撞，因此使用足部接地、軀幹抬升、站穩與恢復前進判定成功。若出現原地揮腿、瞬間彈起後再倒或反覆倒地，應分開記錄。
 
-```bash
-task=Miislab-Humanoid-Gait-Rl-G1-Direct-v1
-checkpoint=/path/to/pillar-minus2-short-checkpoint.pt
-for speed_weight in 0.0 0.5; do
-  uv run isaaclab train --rl_library skrl --task "$task" --viz none \
-    --checkpoint "$checkpoint" --num_envs 512 --seed 42 --max_iterations 2000 \
-    env.race_level=LEVEL3 env.rewards.pillar_proximity=-2.0 \
-    env.rewards.joint_deviation_arms=-0.1 env.rewards.level3_forward_speed="$speed_weight" || break
-done
-```
+第三階段用同一標準測柱林與其他地形，記錄起身成功數／跌倒數、起身時間、起身後前進距離與完賽。維持競賽固定的觀測、動作和硬體配置。
 
-核對 `params/env.yaml`，並確認候選的 `Episode_Reward/level3_forward_speed` 有正值。每組回放 20 回合，記下到達柱林數、抵達的模擬時間、柱林前跌倒數與通過第二排數。候選要更早或更常抵達，且維持柱林前穩定性。若 TensorBoard 出現 NaN 或 Inf，保留首次異常的步數與終端紀錄。
+每輪在個人 clone 同步該階段分支，記錄 Git SHA、種子、起始權重與實際設定。本輪只有計畫更新，圓形軌跡 reward 尚待實作。
