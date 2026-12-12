@@ -36,16 +36,17 @@ class RewardsCfg:
     # ==================== TODO: EDIT BELOW (reward weights and parameters) ====================
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
     termination = -200.0
-    track_lin_vel_xy_exp = 5
-    track_ang_vel_z_exp = 7.5
+    track_lin_vel_x_exp = 3.0
+    track_ang_vel_z_exp = 5.0
+    turning_command_error = -0.2
     ang_vel_xy_l2 = -0.5
-    flat_orientation_l2 = -3
-    torso_backward_lean_l2 = -2.0
+    flat_orientation_l2 = -2
+    torso_backward_lean_l2 = -1.5
     torso_heading_error_l2 = -1.5
-    torso_lateral_lean_l2 = -2.0
+    torso_lateral_lean_l2 = -1.5
     dof_torques_l2 = -1.5e-7
     dof_acc_l2 = -1.25e-7
-    action_rate_l2 = -0.01
+    action_rate_l2 = -0.003
     dof_pos_limits = -1.0
     joint_deviation_hip = -0.1
     joint_deviation_arms = -0.1
@@ -53,6 +54,8 @@ class RewardsCfg:
     joint_deviation_torso = -0.1
     feet_air_time = 0.25
     feet_slide = -0.1
+    feet_toe_out_l2 = -0.5
+    feet_toe_first_l2 = -1
 
     # Weights for progress per meter, event bonuses, and penalties per second.
     forward_progress = 6
@@ -61,16 +64,17 @@ class RewardsCfg:
     prolonged_double_support = -0.5
     double_support_grace_steps = 10
     standstill = -3.0
-    alternating_touchdown = 0.2
-    swing_foot_forward = 0.1
+    overspeed_l2 = -0.5
+    alternating_touchdown = 0.3
+    swing_foot_forward = 0.2
     stance_foot_backward = 0.05
-    swing_foot_forward_relative = 0.05
+    swing_foot_forward_relative = 0.1
     swing_foot_speed_cap = 1.0  # m/s projected along the translation command
     relative_foot_speed_cap = 1.0  # m/s along the torso's forward axis
-    touchdown_min_forward_speed = 0.2  # m/s along the course
-    touchdown_min_interval_steps = 15  # Minimum number of policy steps between rewarded landings.
+    touchdown_min_forward_speed = 0.3  # m/s along the course
+    touchdown_min_interval_steps = 18  # Minimum number of policy steps between rewarded landings.
     standstill_speed_threshold = 0.1  # m/s
-    sprint_tracking_std_xy = 0.5  # m/s
+    sprint_tracking_std_xy = 0.5  # m/s, forward speed error in the progress term
     sprint_tracking_std_yaw = 0.5  # rad/s
 
     # term parameters
@@ -79,6 +83,7 @@ class RewardsCfg:
     torso_lateral_lean_free_angle = math.radians(5.0)  # rad
     torso_corner_lean_extra_max = math.radians(5.0)  # rad
     tracking_std = 0.5  # velocity error at which the tracking rewards drop to exp(-1)
+    turning_error_tolerance = 0.15  # rad/s
     feet_air_time_max = 0.4  # [s], single-stance time rewarded per step
     feet_contact_force_threshold = 1.0  # [N], a foot pushing harder than this counts as touching the ground
     # ==================== TODO: END ====================
@@ -104,7 +109,7 @@ def compute_rewards(
     """
     # ==================== TODO: EDIT BELOW (reward terms) ====================
     lin_delta, yaw_delta = velocity_command_errors(env) if command_errors is None else command_errors
-    lin_vel_error = lin_delta.square().sum(dim=1)
+    forward_error = lin_delta[:, 0].square()
     yaw_rate_error = yaw_delta.square()
     data = env._robot.data
     joint_pos = data.joint_pos.torch
@@ -140,6 +145,14 @@ def compute_rewards(
     commands = env._commands
     command_speed = torch.linalg.norm(commands[:, :2], dim=1)
     moving = command_speed > 0.1
+
+    yaw_command = commands[:, 2]
+    actual_yaw_rate = yaw_command - yaw_delta
+    tolerance = cfg.turning_error_tolerance
+    opposite_turn = ((yaw_command > tolerance) & (actual_yaw_rate < -tolerance)) | (
+        (yaw_command < -tolerance) & (actual_yaw_rate > tolerance)
+    )
+    turning_penalty = (yaw_delta.abs() > tolerance).float() + 2.0 * opposite_turn
 
     ang_vel_xy = torch.sum(torch.square(data.root_ang_vel_b.torch[:, :2]), dim=1)
     flat_orientation = torch.sum(torch.square(data.projected_gravity_b.torch[:, :2]), dim=1)
@@ -186,8 +199,9 @@ def compute_rewards(
 
     rewards = {
         "termination": env._failed.float(),
-        "track_lin_vel_xy_exp": torch.exp(-lin_vel_error / cfg.tracking_std**2),
+        "track_lin_vel_x_exp": torch.exp(-forward_error / cfg.tracking_std**2),
         "track_ang_vel_z_exp": torch.exp(-yaw_rate_error / cfg.tracking_std**2),
+        "turning_command_error": turning_penalty,
         "ang_vel_xy_l2": ang_vel_xy,
         "flat_orientation_l2": flat_orientation,
         "torso_backward_lean_l2": backward_lean,
@@ -201,7 +215,7 @@ def compute_rewards(
         "feet_air_time": feet_air_time,
         "feet_slide": feet_slide,
     }
-    tracking_error = lin_vel_error / cfg.sprint_tracking_std_xy**2 + yaw_rate_error / cfg.sprint_tracking_std_yaw**2
+    tracking_error = forward_error / cfg.sprint_tracking_std_xy**2 + yaw_rate_error / cfg.sprint_tracking_std_yaw**2
     match = (-tracking_error).exp().nan_to_num(nan=0.0)
     # Distance and finish are event amounts. Undo the aggregate time-step multiplier.
     rewards["forward_progress"] = env.race.forward_progress * match / env.step_dt
@@ -212,16 +226,41 @@ def compute_rewards(
     support_steps = env._touchdowns.double_support_steps
     rewards["prolonged_double_support"] = (support_steps > cfg.double_support_grace_steps).float()
     rewards["alternating_touchdown"] = env._touchdowns.awarded.float() / env.step_dt
-    planar_speed = torch.linalg.norm(data.root_lin_vel_w.torch[:, :2], dim=1)
+    planar_velocity = data.root_lin_vel_w.torch[:, :2]
+    planar_speed = torch.linalg.norm(planar_velocity, dim=1)
     rewards["standstill"] = (moving & (planar_speed < cfg.standstill_speed_threshold)).float()
+    if env.track.level == RaceLevel.LEVEL1:
+        forward_speed = planar_velocity[:, 0]
+    else:
+        forward_speed = (planar_velocity * env.race.course_tangent).sum(dim=1)
+    rewards["overspeed_l2"] = ((forward_speed - commands[:, 0] - 0.5) / 0.5).clamp(0.0, 1.0).square()
 
     # Compare the swing foot's motion and the translation command in the same yaw frame.
     feet_vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch)[:, None], feet_vel_w)[..., :2]
     command_direction = commands[:, :2] / command_speed.clamp_min(0.1)[:, None]
     along_command = (feet_vel_yaw * command_direction[:, None]).sum(dim=-1)
     swing_speed = along_command.masked_fill(support, 0.0).amax(dim=1)
-    active = moving & ~(env._failure_active | env._fence_contact_active)
+    active = moving & ~(env._failure_active | env._fence_contact_active | env._pillar_contact_active)
     rewards["swing_foot_forward"] = swing_speed.clamp(0.0, cfg.swing_foot_speed_cap) * active
+
+    fx, fy, fz, fw = data.body_quat_w.torch[:, env._feet_body_ids].unbind(dim=-1)
+    foot_forward = torch.stack(
+        (1.0 - 2.0 * (fy.square() + fz.square()), 2.0 * (fx * fy + fz * fw), 2.0 * (fx * fz - fy * fw)), dim=-1
+    )
+    foot_yaw = torch.atan2(foot_forward[..., 1], foot_forward[..., 0])
+    relative_yaw = wrap_to_pi(foot_yaw - torso_heading[:, None])
+    # Positive yaw points left, so the outward sign is opposite for the right foot.
+    outward_yaw = torch.stack((relative_yaw[:, 0], -relative_yaw[:, 1]), dim=1)
+    toe_out = ((outward_yaw - math.radians(10.0)) / math.radians(20.0)).clamp(0.0, 1.0).square()
+    loaded = active[:, None] & support
+    rewards["feet_toe_out_l2"] = toe_out.masked_fill(~loaded, 0.0).amax(dim=1)
+
+    foot_force = contact.net_normal_forces_w.torch[:, env._feet_sensor_ids]
+    surface_normal = foot_force / foot_force.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    toe_down = (-(foot_forward * surface_normal).sum(dim=-1)).clamp(-1.0, 1.0).asin()
+    toe_first = ((toe_down - math.radians(12.0)) / math.radians(20.0)).clamp(0.0, 1.0).square()
+    early_support = loaded & (contact_time > 0.0) & (contact_time <= 0.10) & (surface_normal[..., 2] >= 0.7)
+    rewards["feet_toe_first_l2"] = toe_first.masked_fill(~early_support, 0.0).amax(dim=1)
 
     # Measure each foot against the torso in the horizontal plane during single support.
     torso_vel_w = data.body_lin_vel_w.torch[:, env._torso_body_id]

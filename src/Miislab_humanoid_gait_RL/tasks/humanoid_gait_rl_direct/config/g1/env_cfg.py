@@ -6,8 +6,12 @@
 
 from __future__ import annotations
 
+import numpy as np
+from newton import ShapeFlags
+
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
+from isaaclab.cloner.cloner_strategies import sequential
 from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.physics import PhysxAutoCfg
 from isaaclab.scene import InteractiveSceneCfg
@@ -31,9 +35,38 @@ from isaaclab_tasks.utils import PresetCfg
 from isaaclab_assets import G1_MINIMAL_CFG
 
 from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
-from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
+from Miislab_humanoid_gait_RL.assets.race_track import (
+    TERRAIN_HEIGHT_SCALES,
+    TERRAIN_SECTIONS,
+    RaceLevel,
+    RaceTrack,
+    sample_terrain_profiles,
+)
 
 from .rewards import RewardsCfg
+
+
+@configclass
+class RaceCollisionPipelineCfg(NewtonCollisionPipelineCfg):
+    """Size the race collision buffer for pairs that can reach the narrow phase."""
+
+    def to_pipeline_args(self) -> dict:
+        from isaaclab_newton.physics.newton_manager import NewtonManager
+
+        args = super().to_pipeline_args()
+        model = NewtonManager.get_model()
+        if model is not None and self.broad_phase == "sap":
+            collidable = (model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0
+            worlds = model.shape_world.numpy()[collidable] + 1  # Global shapes occupy slot zero.
+            attached = model.shape_body.numpy()[collidable] >= 0
+            shapes = np.bincount(worlds, minlength=model.world_count + 1)
+            moving_shapes = np.bincount(worlds[attached], minlength=len(shapes))
+            shapes[1:] += shapes[0]
+            moving_shapes[1:] += moving_shapes[0]
+            # SAP filters pairs of world-static shapes before it writes candidate pairs.
+            possible = moving_shapes * (shapes - moving_shapes) + moving_shapes * (moving_shapes - 1) // 2
+            args["shape_pairs_max"] = max(1, int(possible.sum()))
+        return args
 
 
 @configclass
@@ -73,7 +106,13 @@ class HumanoidGaitRlSceneCfg(InteractiveSceneCfg):
         debug_vis=False,
     )
     race_track: AssetBaseCfg | None = None
+    track_hill: AssetBaseCfg | None = None
+    track_wave: AssetBaseCfg | None = None
+    track_rough: AssetBaseCfg | None = None
+    track_stair: AssetBaseCfg | None = None
+    track_box: AssetBaseCfg | None = None
     fence_contact: ContactSensorCfg | None = None
+    pillar_contact: ContactSensorCfg | None = None
     robot: ArticulationCfg = replace(G1_MINIMAL_CFG, prim_path="{ENV_REGEX_NS}/Robot")
     # 17 x 11 = 187 rays cast down from 20 m above the torso.
     # ``global_world_only`` keeps Newton rays from hitting the robot itself; other backends ignore it.
@@ -131,6 +170,8 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     oval_length = 50.0
     # Zero selects a speed derived from the configured length and time budget.
     forward_speed = 0.0
+    level3_speed_randomization: bool = True
+    level3_terrain_randomization: bool = False
     torso_contact_threshold = 1.0
     rewards: RewardsCfg = RewardsCfg()
     report_play_outcomes: bool = False
@@ -143,15 +184,34 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
         if self.sim.default_visualizer_cfg is not None:
             self.sim.default_visualizer_cfg.max_visible_envs = None
         self.report_play_outcomes = True
+        self.level3_speed_randomization = False
+        self.level3_terrain_randomization = False
 
     def configure_race(self, track: RaceTrack):
         """Apply the final CLI overrides before the scene is constructed."""
         self.episode_length_s = track.timeout
         self.scene.env_spacing = track.spacing
         self.scene.terrain.env_spacing = track.spacing
+        randomize_terrain = track.level == RaceLevel.LEVEL3 and self.level3_terrain_randomization
+        pieces, sections = track.terrain_partition if randomize_terrain else (track.pieces, {})
         self.scene.race_track = AssetBaseCfg(
-            prim_path="{ENV_REGEX_NS}/RaceTrack", spawn=sim_utils.UsdFileCfg(usd_path=track.usd_path())
+            prim_path="{ENV_REGEX_NS}/RaceTrack", spawn=sim_utils.UsdFileCfg(usd_path=track.usd_path(pieces))
         )
+        if sections:
+            self.scene.clone_cfg.clone_strategy = sample_terrain_profiles
+        elif self.scene.clone_cfg.clone_strategy is sample_terrain_profiles:
+            self.scene.clone_cfg.clone_strategy = sequential
+        for name in TERRAIN_SECTIONS:
+            section = None
+            if name in sections:
+                paths = [track.usd_path(track.scaled_section(name, scale)) for scale in TERRAIN_HEIGHT_SCALES]
+                section = AssetBaseCfg(
+                    prim_path=f"{{ENV_REGEX_NS}}/Track{name}",
+                    spawn=sim_utils.MultiAssetSpawnerCfg(
+                        assets_cfg=[sim_utils.UsdFileCfg(usd_path=path) for path in paths], random_choice=False
+                    ),
+                )
+            setattr(self.scene, f"track_{name.lower()}", section)
         physics = self.sim.physics
         if isinstance(physics, HumanoidGaitRlPhysicsCfg):
             physics = physics.default
@@ -160,11 +220,25 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
         self.sim.physics = replace(
             physics,
             class_type=None,
-            collision_cfg=None,
-            solver_cfg=replace(physics.solver_cfg, use_mujoco_contacts=True),
+            collision_cfg=(
+                RaceCollisionPipelineCfg(
+                    broad_phase="sap",
+                    rigid_contact_max=self.scene.num_envs * (physics.solver_cfg.nconmax or 300),
+                    max_triangle_pairs=2_500_000,
+                )
+                if sections
+                else None
+            ),
+            solver_cfg=replace(physics.solver_cfg, use_mujoco_contacts=not sections),
         )
         self.scene.fence_contact = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Robot/.*",
             filter_shape_prim_expr=["{ENV_REGEX_NS}/RaceTrack/Fence_.*"],
             history_length=self.scene.contact_forces.history_length,
         )
+        if track.level == RaceLevel.LEVEL3:
+            self.scene.pillar_contact = ContactSensorCfg(
+                prim_path="{ENV_REGEX_NS}/Robot/.*",
+                filter_shape_prim_expr=["{ENV_REGEX_NS}/RaceTrack/Pillar_.*"],
+                history_length=self.scene.contact_forces.history_length,
+            )

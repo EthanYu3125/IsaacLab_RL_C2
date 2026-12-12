@@ -6,7 +6,7 @@ import hashlib
 import math
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from functools import cached_property
 from pathlib import Path
@@ -36,6 +36,21 @@ COLORS = dict(
     mud=(0.33, 0.21, 0.12),
 )
 
+TERRAIN_SECTIONS = ("Hill", "Wave", "Rough", "Stair", "Box")
+TERRAIN_HEIGHT_SCALES = tuple(step / 100 for step in range(80, 121, 5))
+
+
+def sample_terrain_profiles(weights: np.ndarray, count: int) -> np.ndarray:
+    """Sample distinct clone profiles in rounds using the simulation's seeded NumPy RNG."""
+    profiles = np.flatnonzero(weights > 0)
+    if count <= len(profiles):
+        return np.random.choice(profiles, count, replace=False)
+    rounds, remainder = divmod(count, len(profiles))
+    return np.concatenate(
+        [np.random.permutation(profiles) for _ in range(rounds)]
+        + [np.random.choice(profiles, remainder, replace=False)]
+    )
+
 
 @dataclass(frozen=True)
 class Piece:
@@ -47,11 +62,12 @@ class Piece:
 
 class RaceTrack:
     surface_height = 0.04
+    pillar_depth = 0.32
 
     def __init__(self, level=RaceLevel.LEVEL1, width=2.5, sprint_length=10.0, oval_length=50.0):
         self.level = RaceLevel(level)
         self.width = width
-        self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 50, RaceLevel.LEVEL3: 80}[self.level]
+        self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 50, RaceLevel.LEVEL3: 140}[self.level]
         if not all(math.isfinite(v) and v > 0 for v in (width, sprint_length, oval_length)):
             raise ValueError("Track dimensions must be finite and positive")
         if self.level == RaceLevel.LEVEL1:
@@ -101,6 +117,15 @@ class RaceTrack:
             points = CubicSpline(t, anchors, axis=0, bc_type="periodic")(np.linspace(0, t[-1], 3001))
         distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
         self.length = float(oval_length if self.level == RaceLevel.LEVEL2 else distance[-1])
+        if self.level == RaceLevel.LEVEL3:
+            self.pillar_starts = 0.28 * self.length + 0.95 * np.arange(3)
+            self.pillar_offsets = ((-0.55, 0.55), (0.0,), (-0.55, 0.55))
+            # Previous three-pillar layout:
+            # self.pillar_starts = 0.28 * self.length + 0.95 * np.arange(1, 3)
+            # self.pillar_offsets = ((0.0,), (-0.55, 0.55))
+            # Previous single-pillar layout:
+            # self.pillar_starts = (0.28 * self.length + 0.95,)
+            # self.pillar_offsets = ((0.0,),)
         self.stations = np.linspace(0, self.length, math.ceil(self.length / 0.20) + 1)
         self.center = np.column_stack(
             [np.interp(self.stations * distance[-1] / self.length, distance, axis) for axis in points.T]
@@ -210,11 +235,10 @@ class RaceTrack:
                     collision=False,
                 )
         if complex_track:
-            for row, offsets in enumerate(((-0.55, 0.55), (0,), (-0.55, 0.55))):
+            for s, offsets in zip(self.pillar_starts, self.pillar_offsets, strict=True):
                 for y in offsets:
-                    s = 0.28 * self.length + row * 0.95
                     y *= half
-                    add("Pillar", s, s + 0.32, y - 0.16, y + 0.16, 1.14, "obstacle", bottom=0.04)
+                    add("Pillar", s, s + self.pillar_depth, y - 0.16, y + 0.16, 1.14, "obstacle", bottom=0.04)
         finish = self.length if self.level == RaceLevel.LEVEL1 else 0.0
         for i in range(2):
             for j in range(10):
@@ -233,9 +257,29 @@ class RaceTrack:
             add("Start", -0.10, 0.0, -half, half, 0.046, "white", bottom=0.044, collision=False)
         return pieces
 
-    def usd_path(self):
+    @cached_property
+    def terrain_partition(self) -> tuple[list[Piece], dict[str, list[Piece]]]:
+        """Separate fixed track pieces from the sections with variable relief."""
+        fixed = []
+        sections = {name: [] for name in TERRAIN_SECTIONS}
+        for part in self.pieces:
+            sections.get(part.name.split("_", 1)[0], fixed).append(part)
+        return fixed, {name: parts for name, parts in sections.items() if parts}
+
+    def scaled_section(self, name: str, scale: float) -> list[Piece]:
+        """Scale relief above the track surface without changing the horizontal geometry."""
+        pieces = []
+        for part in self.terrain_partition[1][name]:
+            vertices = part.vertices.copy()
+            vertices[:, 2] = self.surface_height + (vertices[:, 2] - self.surface_height) * scale
+            pieces.append(replace(part, vertices=vertices))
+        return pieces
+
+    def usd_path(self, pieces: list[Piece] | None = None):
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
+        if pieces is None:
+            pieces = self.pieces
         stage = Usd.Stage.CreateInMemory()
         root = UsdGeom.Xform.Define(stage, "/RaceTrack")
         stage.SetDefaultPrim(root.GetPrim())
@@ -265,7 +309,7 @@ class RaceTrack:
             binding.Bind(materials[material])
             return mesh, binding
 
-        for part in self.pieces:
+        for part in pieces:
             if part.collision:
                 mesh, binding = make_mesh(part.name, part.vertices, np.asarray(FACES), part.material)
                 mesh.CreatePurposeAttr(UsdGeom.Tokens.guide)
@@ -276,7 +320,7 @@ class RaceTrack:
                     # MuJoCo chooses the greater friction when geom priorities are equal.
                     mesh.GetPrim().CreateAttribute("mjc:priority", Sdf.ValueTypeNames.Int).Set(1)
         for material in materials:
-            vertices = [part.vertices for part in self.pieces if part.material == material]
+            vertices = [part.vertices for part in pieces if part.material == material]
             if vertices:
                 indices = np.asarray(FACES)[None, :, :] + 8 * np.arange(len(vertices))[:, None, None]
                 make_mesh("Visual_" + material, np.concatenate(vertices), indices.reshape(-1, 3), material)

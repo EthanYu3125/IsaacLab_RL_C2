@@ -1,7 +1,19 @@
-"""Compute policy heights from the ground sensor and the cloned track mesh."""
+"""Compute policy heights from the ground sensor and the shared nominal track mesh."""
 
+import numpy as np
 import torch
 import warp as wp
+
+from isaaclab.utils.warp import convert_to_warp_mesh
+
+from Miislab_humanoid_gait_RL.assets.race_track import FACES, Piece
+
+
+def track_scan_mesh(pieces: list[Piece], device: str) -> wp.Mesh:
+    """Build the shared mesh from the track's nominal collision geometry."""
+    colliders = [part.vertices for part in pieces if part.collision]
+    faces = np.asarray(FACES)[None, :, :] + 8 * np.arange(len(colliders))[:, None, None]
+    return convert_to_warp_mesh(np.concatenate(colliders), faces.reshape(-1, 3), device)
 
 
 @wp.kernel

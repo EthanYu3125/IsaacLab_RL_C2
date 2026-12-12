@@ -7,11 +7,13 @@ import torch
 
 
 class RaceProgress:
-    def __init__(self, track, count, device, speed=0.0):
+    def __init__(self, track, count, device, speed=0.0, *, randomize_speed=False):
         if not math.isfinite(speed) or speed < 0:
             raise ValueError("forward_speed must be finite and nonnegative")
         self.track = track
         self.closed = track.level.value != "LEVEL1"
+        self._level3 = track.level.value == "LEVEL3"
+        self._randomize_speed = randomize_speed and self._level3
         self.center = torch.as_tensor(track.center[:-1].copy(), device=device, dtype=torch.float32)
         self.ds = track.stations[1]
         self.previous = torch.zeros((count, 2), device=device)
@@ -35,6 +37,21 @@ class RaceProgress:
             clockwise_yaw = math.pi - yaw if track.level.value == "LEVEL2" else yaw + math.pi
             clockwise_quat = self.center.new_tensor([0, 0, math.sin(clockwise_yaw / 2), math.cos(clockwise_yaw / 2)])
             self.spawn_quat = torch.stack([spawn_quat, clockwise_quat])[self._route]
+        if self._level3:
+            first = track.pillar_starts[0]
+            last = track.pillar_starts[-1] + track.pillar_depth
+            self._pillar_entry = self.center.new_tensor([first, track.length - last])
+            self._pillar_exit = self.center.new_tensor([last, track.length - first])
+            entry_index = self._pillar_entry / self.ds
+            lower = entry_index.floor().long()
+            route = torch.arange(2, device=device)
+            self._pillar_entry_speed = torch.lerp(
+                self._route_speeds[route, lower % len(self.center)],
+                self._route_speeds[route, (lower + 1) % len(self.center)],
+                entry_index - lower,
+            )
+            self.speed_scale = self.center.new_ones(count)
+            self.pillar_slow_zone = torch.zeros(count, dtype=torch.bool, device=device)
 
     def _speed_profile(self, speed):
         track = self.track
@@ -66,6 +83,8 @@ class RaceProgress:
             profile *= np.where(on_bend, 0.75, 1.25)
         elif track.level.value == "LEVEL3":
             profile *= np.where(pillars, 0.50, np.where(curvature >= 0.15, 0.75, 1.0))
+            profile *= 0.60
+            profile *= np.where(pillars | (curvature < 0.15), 1.20, 1.0)
         return self.center.new_tensor(profile)
 
     def _prepare_lap_routes(self, gates):
@@ -114,6 +133,10 @@ class RaceProgress:
         if self.closed:
             self._on_course[ids] = True
             self.course_tangent[ids] = self._segment_tangent[self._route[ids], 0]
+        if self._level3:
+            self.pillar_slow_zone[ids] = False
+            if self._randomize_speed:
+                self.speed_scale[ids] = self.speed_scale.new_empty(len(ids)).uniform_(0.6, 1.4)
 
     def _record_progress(self, station, eligible):
         station = torch.where(station.isfinite(), station.clamp(0.0, self.track.length), self.farthest_progress)
@@ -162,11 +185,32 @@ class RaceProgress:
             delta = self._route_centers[self._route, lookahead] - xy
             target_yaw = torch.atan2(delta[:, 1], delta[:, 0])
             speed = self._route_speeds[self._route, nearest]
+            if self._level3:
+                speed = self._pillar_speed_command(xy, nearest, speed)
         error = target_yaw - yaw
         error = torch.atan2(error.sin(), error.cos())
         cmd[:, 0] = speed * (error.abs() < 1.0)
         cmd[:, 2] = (2 * error).clamp(-1, 1)
         return cmd
+
+    def _pillar_speed_command(self, xy, nearest, speed):
+        # Project on the two segments next to the closest station to measure distance in metres.
+        segments = torch.stack((nearest - 1, nearest), dim=1) % len(self.center)
+        indices = self._route[:, None], segments
+        offset = xy[:, None, :] - self._route_centers[indices]
+        tangent = self._segment_tangent[indices]
+        fraction = ((offset * tangent).sum(dim=-1) * self._segment_inverse_length[indices]).clamp(0.0, 1.0)
+        distance_sq = (offset - fraction[..., None] * self._segment_delta[indices]).square().sum(dim=-1)
+        closest = distance_sq.argmin(dim=1, keepdim=True)
+        station = ((segments + fraction).gather(1, closest).squeeze(1) * self.ds) % self.track.length
+        entry = self._pillar_entry[self._route]
+        remaining = entry - station
+        approach_distance = 3.0
+        self.pillar_slow_zone[:] = (remaining <= approach_distance) & (station <= self._pillar_exit[self._route])
+        approach = self.pillar_slow_zone & (remaining > 0.0)
+        blend = (1.0 - remaining / approach_distance).clamp(0.0, 1.0)
+        ramp_speed = torch.lerp(speed, self._pillar_entry_speed[self._route], blend)
+        return torch.where(approach, torch.minimum(speed, ramp_speed), speed) * self.speed_scale
 
     def update(self, xy, failed=None):
         gate = self._route, self.gate
