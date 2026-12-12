@@ -170,6 +170,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self.max_episode_length
+        if self.track.level == RaceLevel.LEVEL3:
+            # Record a finish once per episode without ending the practice run.
+            self._finished |= self.race.update(self._position())
+            return torch.zeros_like(time_out), time_out
         if self.track.level == RaceLevel.LEVEL1:
             data = self._robot.data
             points = (
