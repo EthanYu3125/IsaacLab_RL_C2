@@ -52,7 +52,14 @@ class RewardsCfg:
     pillar_proximity = 0.0
     level3_forward_speed = 0.0
 
+    round_hip_motion = 0.75
+    round_hip_phase = 0.25
+
     # term parameters
+    round_hip_pitch_radius = 0.24  # [rad]
+    round_hip_roll_radius = 0.10  # [rad]
+    round_hip_left_frequency = 1.0  # [Hz]
+    round_hip_right_frequency = 1.0  # [Hz]
     pillar_clearance_m = 0.55  # [m], root-to-pillar margin
     tracking_std = 0.5  # velocity error at which the tracking rewards drop to exp(-1)
     feet_air_time_max = 0.4  # [s], single-stance time rewarded per step
@@ -116,6 +123,33 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
     feet_vel = data.body_lin_vel_w.torch[:, env._feet_body_ids, :2]
     feet_slide = torch.sum(feet_vel.norm(dim=-1) * feet_contact, dim=1)
 
+    round_hip_motion = torch.zeros_like(lin_vel_error)
+    round_hip_phase = torch.zeros_like(lin_vel_error)
+    if (cfg.round_hip_motion or cfg.round_hip_phase) and env.track.level.name == "LEVEL1":
+        hip_ids = env._round_hip_joint_ids
+        # Mirror the right roll axis so positive roll has the same meaning on either leg.
+        scale = joint_pos.new_tensor(
+            [
+                [cfg.round_hip_pitch_radius, cfg.round_hip_roll_radius],
+                [cfg.round_hip_pitch_radius, -cfg.round_hip_roll_radius],
+            ]
+        )
+        angular_rate = 2.0 * torch.pi * joint_pos.new_tensor(
+            [cfg.round_hip_left_frequency, cfg.round_hip_right_frequency]
+        )
+        offset = (joint_pos[:, hip_ids] - default_joint_pos[:, hip_ids]).reshape(-1, 2, 2) / scale
+        velocity = data.joint_vel.torch[:, hip_ids].reshape(-1, 2, 2) / scale
+        radius = offset.norm(dim=-1)
+        direction = offset / radius.clamp_min(0.25).unsqueeze(-1)
+        tangent = torch.stack((-direction[..., 1], direction[..., 0]), dim=-1)
+        speed_error = (velocity / angular_rate[:, None] - tangent).square().sum(dim=-1)
+        radius_score = torch.exp(-4.0 * (radius - 1.0).square())
+        upright = (-data.projected_gravity_b.torch[:, 2] - 0.5).clamp(0.0, 0.5) * 2.0
+        active = upright * moving * ~env._failed
+        round_hip_motion = (radius_score * torch.exp(-speed_error)).mean(dim=1) * active
+        phase_dot = (direction[:, 0] * direction[:, 1]).sum(dim=-1).clamp(-1.0, 1.0)
+        round_hip_phase = (-phase_dot).clamp_min(0.0) * radius_score.prod(dim=1) * active
+
     # Level 1 runs along world +X. Cap the speed incentive above the target.
     sprint_progress = torch.zeros_like(lin_vel_error)
     sprint_finish = torch.zeros_like(lin_vel_error)
@@ -159,5 +193,7 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         "sprint_finish": sprint_finish,
         "pillar_proximity": pillar_proximity,
         "level3_forward_speed": level3_forward_speed,
+        "round_hip_motion": round_hip_motion,
+        "round_hip_phase": round_hip_phase,
     }
     # ==================== TODO: END ====================

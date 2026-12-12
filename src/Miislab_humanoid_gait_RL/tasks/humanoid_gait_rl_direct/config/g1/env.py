@@ -60,6 +60,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._leg_acc_joint_ids, _ = self._robot.find_joints([".*_hip_.*", ".*_knee_joint"])
         self._ankle_joint_ids, _ = self._robot.find_joints([".*_ankle_pitch_joint", ".*_ankle_roll_joint"])
         self._hip_joint_ids, _ = self._robot.find_joints([".*_hip_yaw_joint", ".*_hip_roll_joint"])
+        round_hip_names = ("left_hip_pitch_joint", "left_hip_roll_joint", "right_hip_pitch_joint", "right_hip_roll_joint")
+        round_hip_ids, matched_names = self._robot.find_joints(list(round_hip_names))
+        hip_id_by_name = dict(zip(matched_names, round_hip_ids, strict=True))
+        self._round_hip_joint_ids = [hip_id_by_name[name] for name in round_hip_names]
         self._arm_joint_ids, _ = self._robot.find_joints(
             [
                 ".*_shoulder_pitch_joint",
