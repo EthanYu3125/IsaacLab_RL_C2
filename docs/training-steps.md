@@ -8,19 +8,19 @@
 
 在共用伺服器使用自己的 clone 或 worktree。每輪先確認分支乾淨，再用 `git pull --ff-only` 同步並記錄 `git rev-parse HEAD`。推送只用該階段分支，遇分歧先整合隊友提交。
 
-## 本輪｜LEVEL3 手臂偏移短對照
+## 本輪｜先提高 LEVEL3 到達柱林率
 
-長訓的模型在柱林前就出現跌倒，事件檔也有非有限值。從避障 −2.0 的短訓回放 checkpoint 重開，沿用避障權重及正式 40 秒回合。兩組各續訓 2,000 次，只改手臂偏移懲罰。記下 Git SHA 和起始 checkpoint SHA-256。
+兩組從避障 −2.0 短訓的同一份回放 checkpoint 開始，各續訓 2,000 次。固定避障 −2.0、手臂 −0.1、原速度命令與 40 秒回合。只比較直立前進項 0.0 與 0.5。
 
 ```bash
 task=Miislab-Humanoid-Gait-Rl-G1-Direct-v1
 checkpoint=/path/to/pillar-minus2-short-checkpoint.pt
-for arm_weight in -0.1 0.0; do
+for speed_weight in 0.0 0.5; do
   uv run isaaclab train --rl_library skrl --task "$task" --viz none \
     --checkpoint "$checkpoint" --num_envs 512 --seed 42 --max_iterations 2000 \
     env.race_level=LEVEL3 env.rewards.pillar_proximity=-2.0 \
-    env.rewards.joint_deviation_arms="$arm_weight" || break
+    env.rewards.joint_deviation_arms=-0.1 env.rewards.level3_forward_speed="$speed_weight" || break
 done
 ```
 
-訓練時查看 reward、policy loss、policy standard deviation，若出現 NaN 或 Inf，保留第一筆異常的步數與完整終端紀錄，停止該組並檢查。各回放 20 回合，記到達柱林、通過第二排、通過整段柱林數。跌倒時再記有無撐地、站起及恢復前進。
+核對 `params/env.yaml`，並確認候選的 `Episode_Reward/level3_forward_speed` 有正值。每組回放 20 回合，記下到達柱林數、抵達的模擬時間、柱林前跌倒數與通過第二排數。候選要更早或更常抵達，且維持柱林前穩定性。若 TensorBoard 出現 NaN 或 Inf，保留首次異常的步數與終端紀錄。

@@ -50,6 +50,7 @@ class RewardsCfg:
     sprint_progress = 0.0
     sprint_finish = 0.0
     pillar_proximity = 0.0
+    level3_forward_speed = 0.0
 
     # term parameters
     pillar_clearance_m = 0.55  # [m], root-to-pillar margin
@@ -125,6 +126,13 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         # Rewards are integrated over step_dt in the environment. Pay once at crossing.
         sprint_finish = env._finished.float() / env.step_dt
 
+    level3_forward_speed = torch.zeros_like(lin_vel_error)
+    if cfg.level3_forward_speed and env.track.level.name == "LEVEL3":
+        forward_command = commands[:, 0]
+        speed_ratio = vel_yaw[:, 0] / forward_command.clamp_min(0.1)
+        upright = (-data.projected_gravity_b.torch[:, 2] - 0.5).clamp(0.0, 0.5) * 2.0
+        level3_forward_speed = speed_ratio.clamp(0.0, 1.0) * upright * (forward_command > 0.1)
+
     pillar_proximity = torch.zeros_like(lin_vel_error)
     if cfg.pillar_proximity and env.race.pillar_bounds is not None:
         clearance = env.race.pillar_clearance(env._position(), data.root_lin_vel_w.torch[:, :2])
@@ -150,5 +158,6 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         "sprint_progress": sprint_progress,
         "sprint_finish": sprint_finish,
         "pillar_proximity": pillar_proximity,
+        "level3_forward_speed": level3_forward_speed,
     }
     # ==================== TODO: END ====================
