@@ -47,6 +47,7 @@ class Piece:
 
 class RaceTrack:
     surface_height = 0.04
+    pillar_depth = 0.32
 
     def __init__(self, level=RaceLevel.LEVEL1, width=2.5, sprint_length=10.0, oval_length=50.0):
         self.level = RaceLevel(level)
@@ -101,6 +102,8 @@ class RaceTrack:
             points = CubicSpline(t, anchors, axis=0, bc_type="periodic")(np.linspace(0, t[-1], 3001))
         distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
         self.length = float(oval_length if self.level == RaceLevel.LEVEL2 else distance[-1])
+        if self.level == RaceLevel.LEVEL3:
+            self.pillar_starts = 0.28 * self.length + 0.95 * np.arange(3)
         self.stations = np.linspace(0, self.length, math.ceil(self.length / 0.20) + 1)
         self.center = np.column_stack(
             [np.interp(self.stations * distance[-1] / self.length, distance, axis) for axis in points.T]
@@ -210,11 +213,10 @@ class RaceTrack:
                     collision=False,
                 )
         if complex_track:
-            for row, offsets in enumerate(((-0.55, 0.55), (0,), (-0.55, 0.55))):
+            for s, offsets in zip(self.pillar_starts, ((-0.55, 0.55), (0,), (-0.55, 0.55)), strict=True):
                 for y in offsets:
-                    s = 0.28 * self.length + row * 0.95
                     y *= half
-                    add("Pillar", s, s + 0.32, y - 0.16, y + 0.16, 1.14, "obstacle", bottom=0.04)
+                    add("Pillar", s, s + self.pillar_depth, y - 0.16, y + 0.16, 1.14, "obstacle", bottom=0.04)
         finish = self.length if self.level == RaceLevel.LEVEL1 else 0.0
         for i in range(2):
             for j in range(10):

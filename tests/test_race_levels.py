@@ -45,8 +45,10 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
 def test_play_mode_shows_all_environments_and_enables_outcome_report():
     cfg = HumanoidGaitRlEnvCfg()
     cfg.scene.num_envs = 128
+    assert cfg.level3_speed_randomization
     assert cfg.sim.default_visualizer_cfg.max_visible_envs == 1
     cfg.play_mode()
+    assert not cfg.level3_speed_randomization
     assert cfg.scene.num_envs == 128
     assert cfg.sim.default_visualizer_cfg.max_visible_envs is None
     assert cfg.report_play_outcomes
@@ -93,8 +95,11 @@ def test_level3_scales_previous_speed_at_the_same_world_stations_in_both_directi
     expected = previous * np.where(pillars, 0.50, np.where(bends, 0.75, 1.0))
     np.testing.assert_allclose(race.speed.numpy(), expected, rtol=1e-6)
 
-    pillar = np.flatnonzero(pillars)[0]
-    bend = np.flatnonzero(bends & ~pillars)[0]
+    first, last = track.pillar_starts[0], track.pillar_starts[-1] + track.pillar_depth
+    stations = track.stations[:-1]
+    pillar = np.flatnonzero((stations > first) & (stations < last))[0]
+    outside_approach = (stations < first - 3.0) | (stations > last + 3.0)
+    bend = np.flatnonzero(bends & ~pillars & outside_approach)[0]
     straight = np.flatnonzero(~bends & ~pillars)[1]
     for index in (pillar, bend, straight):
         fraction = station_fraction[index]
@@ -102,6 +107,80 @@ def test_level3_scales_previous_speed_at_the_same_world_stations_in_both_directi
         xy = torch.as_tensor(track.center[index], dtype=torch.float32).expand(2, -1)
         yaw = torch.tensor([angle[index], angle[index] + math.pi], dtype=torch.float32)
         torch.testing.assert_close(race.commands(xy, yaw)[:, 0], race.speed[index].expand(2))
+
+
+def test_level3_reduces_commanded_speed_three_metres_before_both_pillar_entrances():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 2, "cpu")
+    first, last = track.pillar_starts[0], track.pillar_starts[-1] + track.pillar_depth
+
+    def command_at(distance):
+        stations = [first - distance, last + distance]
+        travel = torch.tensor([stations[0], track.length - stations[1]])
+        race.gate[:] = (travel / track.length * len(race.gates)).floor().long()
+        points, normals = zip(*(track.frame(station) for station in stations), strict=True)
+        xy = torch.as_tensor(np.stack(points), dtype=torch.float32)
+        yaw = torch.as_tensor([math.atan2(-n[0], n[1]) for n in normals], dtype=torch.float32)
+        yaw[1] += math.pi
+        indices = torch.tensor([round(station / race.ds) for station in stations])
+        return race.commands(xy, yaw)[:, 0], race.speed[indices]
+
+    outside, original = command_at(3.01)
+    torch.testing.assert_close(outside, original)
+    just_inside, original = command_at(2.99)
+    assert (just_inside < original).all()
+    near_entry, _ = command_at(0.01)
+    assert (near_entry < just_inside).all()
+    after_exit, original = command_at(-(last - first) - 0.05)
+    torch.testing.assert_close(after_exit, original)
+
+
+def test_level3_speed_is_sampled_per_world_at_reset_and_fixed_for_the_episode():
+    count = 8
+    track = RaceTrack(RaceLevel.LEVEL3)
+    nominal = RaceProgress(track, count, "cpu")
+    randomized = RaceProgress(track, count, "cpu", randomize_speed=True)
+    ids = torch.arange(count)
+    xy = torch.zeros(count, 2)
+    yaw = 2 * torch.atan2(nominal.spawn_quat[:, 2], nominal.spawn_quat[:, 3])
+    expected = nominal.commands(xy, yaw)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        randomized.reset(ids)
+        first = randomized.commands(xy, yaw)
+        nominal.reset(ids)
+        torch.testing.assert_close(nominal.commands(xy, yaw), expected)
+        torch.testing.assert_close(randomized.commands(xy, yaw), first)
+        ratio = first[:, 0] / expected[:, 0]
+        assert ((ratio >= 0.6) & (ratio <= 1.4)).all()
+        assert ratio.unique().numel() == count
+        torch.testing.assert_close(first[:, 1:], expected[:, 1:])
+
+        # Both route directions use the same sampled factor on the pillar approach.
+        first_pillar, last_pillar = track.pillar_starts[[0, -1]]
+        ccw_station = first_pillar - 1.5
+        cw_station = last_pillar + track.pillar_depth + 1.5
+        half = count // 2
+        stations = [ccw_station] * half + [cw_station] * half
+        travel = torch.tensor(stations[:half] + [track.length - cw_station] * half)
+        gates = (travel / track.length * len(nominal.gates)).floor().long()
+        nominal.gate.copy_(gates)
+        randomized.gate.copy_(gates)
+        points, normals = zip(*(track.frame(station) for station in stations), strict=True)
+        approach_xy = torch.as_tensor(np.stack(points), dtype=torch.float32)
+        approach_yaw = torch.tensor([math.atan2(-n[0], n[1]) for n in normals])
+        approach_yaw[half:] += math.pi
+        approach = nominal.commands(approach_xy, approach_yaw)
+        sampled_approach = randomized.commands(approach_xy, approach_yaw)
+        assert (approach[:, 0] > 0).all()
+        torch.testing.assert_close(sampled_approach[:, 0], approach[:, 0] * ratio)
+        torch.testing.assert_close(sampled_approach[:, 1:], approach[:, 1:])
+
+        randomized.gate.zero_()
+        randomized.reset(ids[:1])
+        next_command = randomized.commands(xy, yaw)
+        assert next_command[0, 0] != first[0, 0]
+        torch.testing.assert_close(next_command[1:], first[1:])
 
 
 def test_sprint_commands_steer_to_centerline_and_keep_pointing_forward_after_finish():
@@ -297,6 +376,8 @@ def test_obstacles_and_friction_are_in_collision_asset():
     cfg = HumanoidGaitRlEnvCfg()
     cfg.configure_race(track)
     assert cfg.episode_length_s == 80
+    assert cfg.scene.pillar_contact.filter_shape_prim_expr == ["{ENV_REGEX_NS}/RaceTrack/Pillar_.*"]
+    assert cfg.scene.pillar_contact.prim_path == cfg.scene.fence_contact.prim_path
     stage = Usd.Stage.Open(track.usd_path())
     parts = {p.name.split("_")[0] for p in track.pieces if p.collision}
     assert {"Pillar", "Box", "Stair", "Rough", "Wave", "Hill", "Fence"} <= parts

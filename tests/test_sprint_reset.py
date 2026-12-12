@@ -24,6 +24,7 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     env.scene = SimpleNamespace(num_envs=3)
     env.track = RaceTrack(level)
     env.race = RaceProgress(env.track, 3, "cpu")
+    env._fallen_steps = torch.full((3,), 49, dtype=torch.long)
     env.extras = {}
     env._episode_sums = {}
     env.episode_length_buf = torch.ones(3)
@@ -32,6 +33,7 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     env._failed = torch.zeros(3, dtype=torch.bool)
     env._failure_active = torch.ones(3, dtype=torch.bool)
     env._fence_contact_active = torch.ones(3, dtype=torch.bool)
+    env._pillar_contact_active = torch.ones(3, dtype=torch.bool)
     env._finished = torch.zeros(3, dtype=torch.bool)
     env._error_vel_xy_sum = torch.zeros(3)
     env._error_vel_yaw_sum = torch.zeros(3)
@@ -100,3 +102,6 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     assert env._touchdowns.double_support_steps.tolist() == [0, 11, 0]
     assert env._failure_active.tolist() == [False, True, False]
     assert env._fence_contact_active.tolist() == [False, True, False]
+    assert env._pillar_contact_active.tolist() == [False, True, False]
+    if level == RaceLevel.LEVEL3:
+        assert env._fallen_steps.tolist() == [0, 49, 0]
