@@ -167,12 +167,13 @@ def test_level3_speed_is_sampled_per_world_at_reset_and_fixed_for_the_episode():
         nominal.gate.copy_(gates)
         randomized.gate.copy_(gates)
         points, normals = zip(*(track.frame(station) for station in stations), strict=True)
-        approach_xy = torch.as_tensor(np.stack(points), dtype=torch.float32)
+        approach_xy = torch.as_tensor(np.stack(points) + 0.4 * np.stack(normals), dtype=torch.float32)
         approach_yaw = torch.tensor([math.atan2(-n[0], n[1]) for n in normals])
         approach_yaw[half:] += math.pi
         approach = nominal.commands(approach_xy, approach_yaw)
         sampled_approach = randomized.commands(approach_xy, approach_yaw)
         assert (approach[:, 0] > 0).all()
+        assert (approach[:, 1].abs() > 0.1).all()
         torch.testing.assert_close(sampled_approach[:, 0], approach[:, 0] * ratio)
         torch.testing.assert_close(sampled_approach[:, 1:], approach[:, 1:])
 
@@ -186,22 +187,23 @@ def test_level3_speed_is_sampled_per_world_at_reset_and_fixed_for_the_episode():
 def test_sprint_commands_steer_to_centerline_and_keep_pointing_forward_after_finish():
     track = RaceTrack(sprint_length=12.0)
     xy = torch.tensor(
-        [[4.0, 0.0], [4.0, 0.6], [4.0, -0.6], [4.0, 0.0], [4.0, 0.0], [11.5, 0.1], [12.0, 0.0], [12.2, 0.6]]
+        [[4.0, 0.0], [4.0, 0.8], [4.0, -0.6], [4.0, 0.4], [4.0, 0.0], [11.5, 0.1], [12.0, 0.0], [12.2, 0.6]]
     )
     yaw = torch.tensor([0.0, 0.0, 0.0, 3.0, math.tau - 0.25, 0.0, 0.0, 0.0])
     race = RaceProgress(track, len(xy), "cpu", speed=0.8)
     commands = race.commands(xy, yaw)
 
-    correction = 2 * math.atan2(0.6, 1.5)
+    left_correction = 2 * math.atan2(0.8, 1.5)
+    right_correction = 2 * math.atan2(0.6, 1.5)
     end_correction = 2 * math.atan2(0.1, 0.5)
     torch.testing.assert_close(
         commands,
         torch.tensor(
             [
                 [0.8, 0.0, 0.0],
-                [0.8, 0.0, -correction],
-                [0.8, 0.0, correction],
-                [0.0, 0.0, -1.0],
+                [0.8, -0.4, -left_correction],
+                [0.8, 0.4, right_correction],
+                [0.0, 0.0, 1.0],
                 [0.8, 0.0, 0.5],
                 [0.8, 0.0, -end_correction],
                 [0.8, 0.0, 0.0],
@@ -228,12 +230,39 @@ def test_sprint_environment_refreshes_commands_from_each_worlds_local_pose():
     env._position = lambda: HumanoidGaitRlEnv._position(env)
     HumanoidGaitRlEnv._update_commands(env)
     turn = 2 * math.atan2(0.4, 1.5)
-    torch.testing.assert_close(env._commands, torch.tensor([[0.8, 0.0, -turn], [0.8, 0.0, turn]]))
+    torch.testing.assert_close(env._commands, torch.tensor([[0.8, -0.24, -turn], [0.8, 0.24, turn]]))
+
+    data.heading_w.torch[0] = 0.2
+    HumanoidGaitRlEnv._update_commands(env)
+    torch.testing.assert_close(env._commands[0], torch.tensor([0.8, -0.24 * math.cos(0.2), -turn - 0.4]))
 
     data.root_pos_w.torch[0] = origins[0] + torch.tensor([0.0, 0.0, 0.8])
+    data.heading_w.torch[0] = 0.0
     data.heading_w.torch[1] = -1.0
     HumanoidGaitRlEnv._update_commands(env)
     torch.testing.assert_close(env._commands, torch.tensor([[0.8, 0.0, 0.0], [0.0, 0.0, 1.0]]))
+
+
+@pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
+def test_lap_sideways_commands_follow_the_centerline_in_both_directions(level):
+    track = RaceTrack(level)
+    race = RaceProgress(track, 2, "cpu")
+    point, normal = track.frame(0.8)
+    if level == RaceLevel.LEVEL2:
+        mirror = np.array([-1.0, 1.0])
+        opposite_point = point * mirror
+        opposite_normal = -(normal * mirror)
+    else:
+        opposite_point, opposite_normal = track.frame(-0.8)
+        opposite_normal = -opposite_normal
+    centers = torch.as_tensor(np.stack((point, opposite_point)), dtype=torch.float32)
+    left = torch.as_tensor(np.stack((normal, opposite_normal)), dtype=torch.float32)
+    yaw = torch.atan2(-left[:, 0], left[:, 1])
+
+    for offset, expected in ((0.06, 0.0), (0.45, -0.28), (-0.45, 0.28)):
+        commands = race.commands(centers + offset * left, yaw)
+        assert (commands[:, 0] > 0.0).all()
+        torch.testing.assert_close(commands[:, 1], torch.full((2,), expected), atol=0.01, rtol=0.0)
 
 
 @pytest.mark.parametrize(("count", "counterclockwise"), [(1, 1), (4, 2), (5, 3)])

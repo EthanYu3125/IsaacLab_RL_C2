@@ -35,17 +35,17 @@ class RewardsCfg:
 
     # ==================== TODO: EDIT BELOW (reward weights and parameters) ====================
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
-    termination = -200.0
+    termination = -250.0
     track_lin_vel_x_exp = 5.0
-    track_lin_vel_y_exp = 6.0
+    track_lin_vel_y_exp = 1.0
     track_ang_vel_z_exp = 7.5
     sideways_command_error = -0.2
     turning_command_error = -0.2
-    ang_vel_xy_l2 = -0.5
-    flat_orientation_l2 = -3
+    ang_vel_xy_l2 = -1.0
+    flat_orientation_l2 = -3.5
     torso_backward_lean_l2 = -2.0
-    torso_heading_error_l2 = -1.5
-    torso_lateral_lean_l2 = -2.0
+    torso_heading_error_l2 = -2.0
+    torso_lateral_lean_l2 = -3.0
     dof_torques_l2 = -1.5e-7
     dof_acc_l2 = -1.25e-7
     action_rate_l2 = -0.01
@@ -55,13 +55,13 @@ class RewardsCfg:
     joint_deviation_fingers = -0.05
     joint_deviation_torso = -0.1
     feet_air_time = 0.25
-    feet_slide = -0.1
+    feet_slide = -0.5
     feet_toe_out_l2 = -0.5
     feet_toe_first_l2 = -1.0
 
     # Weights for progress per meter, event bonuses, and penalties per second.
     forward_progress = 6
-    finish_bonus = 100.0
+    finish_bonus = 150.0
     both_feet_airborne = -0.1
     prolonged_double_support = -0.5
     double_support_grace_steps = 10
@@ -70,7 +70,7 @@ class RewardsCfg:
     alternating_touchdown = 0.2
     swing_foot_forward = 0.1
     stance_foot_backward = 0.05
-    swing_foot_forward_relative = 0.05
+    swing_foot_forward_relative = 0.1
     swing_foot_speed_cap = 1.0  # m/s projected along the translation command
     relative_foot_speed_cap = 1.0  # m/s along the torso's forward axis
     touchdown_min_forward_speed = 0.3  # m/s along the course

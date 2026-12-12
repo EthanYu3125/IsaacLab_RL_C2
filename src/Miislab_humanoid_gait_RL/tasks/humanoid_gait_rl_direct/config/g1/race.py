@@ -168,9 +168,12 @@ class RaceProgress:
         cmd = xy.new_zeros(len(xy), 3)
         if not self.closed:
             x, y = xy.unbind(dim=1)
+            before_finish = x < self.track.length
             target_x = (x + 1.5).clamp(0.0, self.track.length)
-            target_yaw = torch.where(x < self.track.length, torch.atan2(-y, target_x - x), 0.0)
+            target_yaw = torch.where(before_finish, torch.atan2(-y, target_x - x), 0.0)
             speed = self.speed[0]
+            lateral_error = torch.where(before_finish, -y, 0.0)
+            lateral_projection = yaw.cos()
         else:
             # Search only near the next ordered gate to avoid switching to an adjacent lane.
             candidates = self._nearby_indices[self.gate]
@@ -179,6 +182,11 @@ class RaceProgress:
             lookahead = (nearest + round(1.5 / self.ds)) % len(self.center)
             delta = self._route_centers[self._route, lookahead] - xy
             target_yaw = torch.atan2(delta[:, 1], delta[:, 0])
+            center_dx, center_dy = (self._route_centers[self._route, nearest] - xy).unbind(dim=1)
+            tangent_x, tangent_y = self._segment_tangent[self._route, nearest].unbind(dim=1)
+            lateral_error = tangent_x * center_dy - tangent_y * center_dx
+            # Project the course normal onto the robot's left axis, in the yaw frame.
+            lateral_projection = tangent_x * yaw.cos() + tangent_y * yaw.sin()
             speed = self._route_speeds[self._route, nearest]
             if self._level3:
                 speed = self._pillar_approach_speed(xy, nearest, speed)
@@ -186,7 +194,11 @@ class RaceProgress:
             speed = speed * self.speed_scale
         error = target_yaw - yaw
         error = torch.atan2(error.sin(), error.cos())
-        cmd[:, 0] = speed * (error.abs() < 1.0)
+        aligned = error.abs() < 1.0
+        cmd[:, 0] = speed * aligned
+        # Correct lateral drift outside a 0.10 m deadband, capped at 0.40 m/s.
+        lateral_speed = 0.8 * (lateral_error.abs() - 0.10).clamp_min(0.0)
+        cmd[:, 1] = lateral_speed.clamp_max(0.40) * lateral_error.sign() * lateral_projection * aligned
         cmd[:, 2] = (2 * error).clamp(-1, 1)
         return cmd
 
