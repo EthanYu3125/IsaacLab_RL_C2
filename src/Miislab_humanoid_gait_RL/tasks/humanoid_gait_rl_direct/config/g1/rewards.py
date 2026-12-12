@@ -36,8 +36,11 @@ class RewardsCfg:
     # ==================== TODO: EDIT BELOW (reward weights and parameters) ====================
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
     termination = -200.0
-    track_lin_vel_xy_exp = 5
+    track_lin_vel_x_exp = 5.0
+    track_lin_vel_y_exp = 6.0
     track_ang_vel_z_exp = 7.5
+    sideways_command_error = -0.2
+    turning_command_error = -0.2
     ang_vel_xy_l2 = -0.5
     flat_orientation_l2 = -3
     torso_backward_lean_l2 = -2.0
@@ -82,6 +85,8 @@ class RewardsCfg:
     torso_lateral_lean_free_angle = math.radians(5.0)  # rad
     torso_corner_lean_extra_max = math.radians(5.0)  # rad
     tracking_std = 0.5  # velocity error at which the tracking rewards drop to exp(-1)
+    sideways_error_tolerance = 0.15  # m/s
+    turning_error_tolerance = 0.15  # rad/s
     feet_air_time_max = 0.4  # [s], single-stance time rewarded per step
     feet_contact_force_threshold = 1.0  # [N], a foot pushing harder than this counts as touching the ground
     # ==================== TODO: END ====================
@@ -107,7 +112,8 @@ def compute_rewards(
     """
     # ==================== TODO: EDIT BELOW (reward terms) ====================
     lin_delta, yaw_delta = velocity_command_errors(env) if command_errors is None else command_errors
-    lin_vel_error = lin_delta.square().sum(dim=1)
+    planar_squared_error = lin_delta.square()
+    forward_error, sideways_error = planar_squared_error.unbind(dim=1)
     yaw_rate_error = yaw_delta.square()
     data = env._robot.data
     joint_pos = data.joint_pos.torch
@@ -143,6 +149,14 @@ def compute_rewards(
     commands = env._commands
     command_speed = torch.linalg.norm(commands[:, :2], dim=1)
     moving = command_speed > 0.1
+
+    def command_penalty(target, error, tolerance):
+        actual = target - error
+        opposite = (target.abs() > tolerance) & (target.sign() * actual < -tolerance)
+        return (error.abs() > tolerance).float() + 2.0 * opposite
+
+    sideways_penalty = command_penalty(commands[:, 1], lin_delta[:, 1], cfg.sideways_error_tolerance)
+    turning_penalty = command_penalty(commands[:, 2], yaw_delta, cfg.turning_error_tolerance)
 
     ang_vel_xy = torch.sum(torch.square(data.root_ang_vel_b.torch[:, :2]), dim=1)
     flat_orientation = torch.sum(torch.square(data.projected_gravity_b.torch[:, :2]), dim=1)
@@ -189,8 +203,11 @@ def compute_rewards(
 
     rewards = {
         "termination": env._failed.float(),
-        "track_lin_vel_xy_exp": torch.exp(-lin_vel_error / cfg.tracking_std**2),
+        "track_lin_vel_x_exp": torch.exp(-forward_error / cfg.tracking_std**2),
+        "track_lin_vel_y_exp": torch.exp(-sideways_error / cfg.tracking_std**2),
         "track_ang_vel_z_exp": torch.exp(-yaw_rate_error / cfg.tracking_std**2),
+        "sideways_command_error": sideways_penalty,
+        "turning_command_error": turning_penalty,
         "ang_vel_xy_l2": ang_vel_xy,
         "flat_orientation_l2": flat_orientation,
         "torso_backward_lean_l2": backward_lean,
@@ -204,7 +221,10 @@ def compute_rewards(
         "feet_air_time": feet_air_time,
         "feet_slide": feet_slide,
     }
-    tracking_error = lin_vel_error / cfg.sprint_tracking_std_xy**2 + yaw_rate_error / cfg.sprint_tracking_std_yaw**2
+    tracking_error = (
+        planar_squared_error.sum(dim=1) / cfg.sprint_tracking_std_xy**2
+        + yaw_rate_error / cfg.sprint_tracking_std_yaw**2
+    )
     match = (-tracking_error).exp().nan_to_num(nan=0.0)
     # Distance and finish are event amounts. Undo the aggregate time-step multiplier.
     rewards["forward_progress"] = env.race.forward_progress * match / env.step_dt

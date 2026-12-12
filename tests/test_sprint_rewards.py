@@ -18,8 +18,11 @@ pytestmark = pytest.mark.unit
 
 GAIT_TERMS = {
     "termination",
-    "track_lin_vel_xy_exp",
+    "track_lin_vel_x_exp",
+    "track_lin_vel_y_exp",
     "track_ang_vel_z_exp",
+    "sideways_command_error",
+    "turning_command_error",
     "ang_vel_xy_l2",
     "flat_orientation_l2",
     "torso_backward_lean_l2",
@@ -156,6 +159,51 @@ def test_progress_reward_multiplies_distance_by_command_match():
         assert set(circuit_terms) == set(terms)
         for name, value in circuit_terms.items():
             torch.testing.assert_close(value, terms[name])
+
+
+def test_command_tracking_scores_each_axis_and_grades_sideways_and_turning_errors():
+    commands = torch.tensor([[1.0, 0.0, 0.0]] * 4 + [[1.0, 0.5, -0.5]] * 3 + [[1.0, -0.5, 0.5]])
+    actual = torch.tensor(
+        [
+            [1.0, 0.0, 0.0],  # All commands matched.
+            [0.5, 0.0, 0.0],  # Forward error only.
+            [1.0, 0.2, 0.0],  # Lateral drift with a zero sideways command.
+            [1.0, 0.0, -0.2],  # Yaw drift with a zero turning command.
+            [1.0, 0.4, -0.4],  # Both errors within tolerance.
+            [1.0, 0.2, 0.0],  # Undertracking without a strong opposite motion.
+            [1.0, -0.2, 0.2],
+            [1.0, 0.2, -0.2],
+        ]
+    )
+    count = len(commands)
+    track = RaceTrack()
+    inactive = torch.zeros(count, dtype=torch.bool)
+    env = SimpleNamespace(
+        track=track,
+        race=RaceProgress(track, count, "cpu"),
+        step_dt=0.02,
+        _robot=SimpleNamespace(
+            data=SimpleNamespace(
+                root_lin_vel_w=SimpleNamespace(torch=torch.column_stack((actual[:, :2], torch.zeros(count)))),
+                root_ang_vel_w=SimpleNamespace(torch=torch.column_stack((torch.zeros(count, 2), actual[:, 2]))),
+            )
+        ),
+        _commands=commands,
+        _finished=inactive,
+        _failed=inactive,
+    )
+    add_neutral_gait_state(env, torch.zeros(count, 1, 3, 3))
+    cfg = RewardsCfg()
+    terms = compute_rewards(env, cfg)
+
+    assert cfg.track_lin_vel_y_exp > cfg.track_lin_vel_x_exp
+    assert cfg.track_ang_vel_z_exp > cfg.track_lin_vel_x_exp
+    expected = torch.exp(-((commands - actual) / cfg.tracking_std).square())
+    torch.testing.assert_close(terms["track_lin_vel_x_exp"], expected[:, 0])
+    torch.testing.assert_close(terms["track_lin_vel_y_exp"], expected[:, 1])
+    torch.testing.assert_close(terms["track_ang_vel_z_exp"], expected[:, 2])
+    torch.testing.assert_close(terms["sideways_command_error"], torch.tensor([0.0, 0, 1, 0, 0, 1, 3, 3]))
+    torch.testing.assert_close(terms["turning_command_error"], torch.tensor([0.0, 0, 0, 1, 0, 1, 3, 3]))
 
 
 @pytest.mark.parametrize("level", list(RaceLevel))
@@ -562,7 +610,9 @@ def test_sprint_pays_time_scaled_finish_once_and_prioritizes_failures(finish_tim
     assert truncated.tolist() == [False, False, finish_time == track.timeout, True, True]
     reward = HumanoidGaitRlEnv._get_rewards(env)
     finish_bonus = cfg.rewards.finish_bonus * finish_multiplier
-    tracking = step_dt * (cfg.rewards.track_lin_vel_xy_exp + cfg.rewards.track_ang_vel_z_exp)
+    tracking = step_dt * (
+        cfg.rewards.track_lin_vel_x_exp + cfg.rewards.track_lin_vel_y_exp + cfg.rewards.track_ang_vel_z_exp
+    )
     torch.testing.assert_close(reward, torch.tensor([finish_bonus, -4.0, -4.0, 0.0, 0.0]) + tracking)
     torch.testing.assert_close(env._episode_sums["termination"], torch.tensor([0.0, -4.0, -4.0, 0.0, 0.0]))
     data.projected_gravity_b.torch[4, 2] = -0.4
