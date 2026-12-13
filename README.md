@@ -35,6 +35,12 @@ uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct
 uv run tensorboard --logdir logs/skrl/humanoid_gait_rl_g1
 ```
 
+Windows 使用 Kit 回放時，可從專案目錄執行下列命令。啟動腳本會在 Isaac Lab 匯入 USD 前選用 Isaac Sim 內附的函式庫，避免 Kit 啟動時混用兩套 OpenUSD 而出現 `0xc0000139` 或 `omni.usd.get_context` 錯誤。
+
+```powershell
+uv run python scripts/play_kit_windows.py --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 --num_envs 24 --checkpoint "path/to/best_agent.pt" env.race_level=LEVEL3
+```
+
 LEVEL1 每次重設時，機體以直立姿勢面向跑道，37 個關節使用固定預設角度。三個關卡共用 30 項獎勵及同一套權重。前進距離沿各關卡中心線計算，完賽獎勵為 `finish_bonus` × 該關時限 ÷ 完賽秒數。碰欄與撞柱共用同一項扣分，持續接觸只在開始時扣一次，回合可以繼續。
 
 全程沿賽道方向的實際速度比前進命令快超過 0.5 m/s 時，計算 `overspeed_l2`。行進中加入支撐腳外八和腳尖先著地的懲罰。交替著地時機體前進速度須至少 0.3 m/s，首次任一腳可得分，之後須換腳且間隔至少 18 個策略步。
