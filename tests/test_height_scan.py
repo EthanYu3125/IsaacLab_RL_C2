@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 import torch
+import warp as wp
 
 from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
 
@@ -30,3 +31,20 @@ def test_track_height_scan_matches_raycast_reference():
 
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(actual[0], torch.tensor([-0.1, -0.3, 0.2, -1.0]), atol=2e-6, rtol=0)
+
+
+@pytest.mark.unit
+def test_track_scan_uses_world_lane_width():
+    vertices = np.array([[0, -1, 0.3], [2, -1, 0.3], [2, 1, 0.3], [0, 1, 0.3]], dtype=np.float32)
+    faces = np.array([[0, 1, 2], [0, 2, 3]])
+    narrow = convert_to_warp_mesh(vertices, faces, "cpu")
+    vertices[:, 1] *= 1.5
+    wide = convert_to_warp_mesh(vertices, faces, "cpu")
+    origins = torch.zeros(2, 3)
+    starts = torch.tensor([[[0.5, 1.25, 20.0]]] * 2)
+    directions = torch.tensor([[[0.0, 0.0, -1.0]]] * 2)
+    ground = torch.zeros_like(starts)
+    scanner = torch.tensor([[0.0, 0.0, 0.7]] * 2)
+    mesh_ids = wp.array([narrow.id, wide.id], dtype=wp.uint64, device="cpu")
+    actual = compute_track_heights(narrow, ground, starts, directions, scanner, origins, world_mesh_ids=mesh_ids)
+    torch.testing.assert_close(actual, torch.tensor([[0.2], [-0.1]]))

@@ -86,7 +86,10 @@ def test_level3_scales_previous_speed_at_the_same_world_stations_in_both_directi
     cap = 0.88 / np.maximum(curvature, 0.001)
     station_fraction = track.stations[:-1] / track.length
     pillars = (station_fraction > 0.275) & (station_fraction < 0.32)
-    bends = curvature >= 0.15
+    entries, exits = track.surface_bends.T
+    stations = track.stations[:-1]
+    surface_bends = ((stations[:, None] >= entries) & (stations[:, None] < exits)).any(1)
+    bends = (curvature >= 0.15) | surface_bends
     factor = np.where(pillars, 0.65, 1.0)
     cruise = track.length / 36.0
     while np.sum(race.ds / np.minimum(cruise * factor, cap)) > 36.0:
@@ -96,9 +99,9 @@ def test_level3_scales_previous_speed_at_the_same_world_stations_in_both_directi
     np.testing.assert_allclose(race.speed.numpy(), expected, rtol=1e-6)
 
     first, last = track.pillar_starts[0], track.pillar_starts[-1] + track.pillar_depth
-    stations = track.stations[:-1]
     pillar = np.flatnonzero((stations > first) & (stations < last))[0]
     outside_approach = (stations < first - 3.0) | (stations > last + 3.0)
+    outside_approach &= ((stations[:, None] < entries - 3.0) | (stations[:, None] > exits + 3.0)).all(1)
     bend = np.flatnonzero(bends & ~pillars & outside_approach)[0]
     straight = np.flatnonzero(~bends & ~pillars)[1]
     for index in (pillar, bend, straight):
@@ -132,7 +135,91 @@ def test_level3_reduces_commanded_speed_three_metres_before_both_pillar_entrance
     near_entry, _ = command_at(0.01)
     assert (near_entry < just_inside).all()
     after_exit, original = command_at(-(last - first) - 0.05)
-    torch.testing.assert_close(after_exit, original)
+    # In CCW, the right-bend approach already covers the pillar exit.
+    assert after_exit[0] <= original[0]
+    torch.testing.assert_close(after_exit[1], original[1])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bend", [0, 1])
+def test_level3_bend_approach_uses_entry_for_each_direction(bend):
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 2, "cpu", speed=1.0)
+    entry, exit = track.surface_bends[bend]
+
+    def command_at(distance):
+        stations = np.array([entry - distance, exit + distance])
+        travel = np.array([stations[0], track.length - stations[1]])
+        race.gate[:] = torch.as_tensor(travel / track.length * len(race.gates)).floor().long()
+        frames = [track.frame(station) for station in stations]
+        xy = torch.as_tensor(np.stack([p for p, _ in frames]), dtype=torch.float32)
+        yaw = torch.tensor([math.atan2(-n[0], n[1]) for _, n in frames], dtype=torch.float32)
+        yaw[1] += math.pi
+        speed = race.speed[np.rint(stations / race.ds).astype(int)]
+        return race.commands(xy, yaw)[:, 0], speed
+
+    # Disable the pillar contribution in this test to isolate each bend's approach.
+    race._section_entry_speeds[:, 0] = 10.0
+    outside, base = command_at(3.01)
+    torch.testing.assert_close(outside, base)
+    halfway, base = command_at(1.5)
+    target = race._section_entry_speeds[:, bend + 1]
+    torch.testing.assert_close(halfway, torch.minimum(base, 0.5 * (base + target)), atol=2e-4, rtol=0)
+    at_entry, _ = command_at(0.0)
+    assert (at_entry <= target + 2e-4).all()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("count", [1, 4, 5])
+def test_level3_assigns_alternating_bend_material_layouts(count):
+    track = RaceTrack(RaceLevel.LEVEL3)
+    cfg = HumanoidGaitRlEnvCfg()
+    cfg.scene.num_envs = count
+    cfg.track_width_randomization = False
+    cfg.track_friction_randomization = False
+    cfg.configure_race(track)
+    assert cfg.sim.physics.solver_cfg.use_mujoco_contacts
+    spawn = cfg.scene.race_track.spawn
+    if count == 1:
+        assert spawn.usd_path == track.usd_path()
+        return
+    assert [asset.usd_path for asset in spawn.assets_cfg] == [
+        track.usd_path(),
+        track.usd_path(swap_bend_materials=True),
+    ]
+    layout = cfg.scene.clone_cfg.clone_strategy(np.ones(2), count)
+    np.testing.assert_array_equal(layout, np.arange(count) % 2)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("level", list(RaceLevel))
+def test_width_variants_preserve_centerline_and_geometry_names(level):
+    track = RaceTrack(level)
+    narrow, wide = (track.with_lane_width(width) for width in (2.0, 3.0))
+    assert narrow.center is wide.center is track.center
+    assert narrow.length == wide.length == track.length
+    assert [part.name for part in narrow.pieces] == [part.name for part in wide.pieces]
+    for variant, expected_width in ((narrow, 2.0), (wide, 3.0)):
+        panel = next(part for part in variant.pieces if part.name.startswith("Surface_"))
+        assert np.linalg.norm(panel.vertices[0] - panel.vertices[3]) == pytest.approx(expected_width)
+
+
+@pytest.mark.unit
+def test_sprint_progress_uses_width_of_each_lane():
+    race = RaceProgress(RaceTrack(), 2, "cpu", lane_widths=[2.0, 3.0])
+    race.record_sprint_progress(torch.tensor([[1.0, 1.25], [1.0, 1.25]]), torch.tensor([False, False]))
+    torch.testing.assert_close(race.forward_progress, torch.tensor([0.0, 1.0]))
+
+
+@pytest.mark.unit
+def test_lap_gate_uses_width_of_each_lane():
+    race = RaceProgress(RaceTrack(RaceLevel.LEVEL2), 2, "cpu", lane_widths=[2.0, 3.0])
+    gate = race._route, race.gate
+    center = race._route_gates[gate] + 1.25 * race._route_normals[gate]
+    tangent = race._route_tangents[gate]
+    race.previous.copy_(center - 0.1 * tangent)
+    race.update(center + 0.1 * tangent)
+    assert race.gate.tolist() == [0, 1]
 
 
 def test_level3_speed_is_sampled_per_world_at_reset_and_fixed_for_the_episode():
@@ -411,10 +498,19 @@ def test_obstacles_and_friction_are_in_collision_asset():
     parts = {p.name.split("_")[0] for p in track.pieces if p.collision}
     assert {"Pillar", "Box", "Stair", "Rough", "Wave", "Hill", "Fence"} <= parts
     assert sum(p.name.startswith("Pillar") for p in track.pieces) == 5
-    for material, friction in (("mud", 0.24), ("road", 1.0)):
+    swapped = Usd.Stage.Open(track.usd_path(swap_bend_materials=True))
+    for material, friction, other in (("mud", 0.5, 1.5), ("dirt", 1.5, 0.5), ("road", 1.0, 1.0)):
         part = next(p for p in track.pieces if p.material == material and p.collision)
-        prim = stage.GetPrimAtPath("/RaceTrack/" + part.name)
-        assert prim.HasAPI(UsdPhysics.CollisionAPI)
-        assert len(UsdGeom.Mesh(prim).GetPointsAttr().Get()) == 8
-        bound, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial("physics")
-        assert UsdPhysics.MaterialAPI(bound.GetPrim()).GetDynamicFrictionAttr().Get() == pytest.approx(friction)
+        path = "/RaceTrack/" + part.name
+        points = UsdGeom.Mesh(stage.GetPrimAtPath(path)).GetPointsAttr().Get()
+        assert len(points) == 8
+        for layout, expected in ((stage, friction), (swapped, other)):
+            prim = layout.GetPrimAtPath(path)
+            assert prim.HasAPI(UsdPhysics.CollisionAPI)
+            assert UsdGeom.Mesh(prim).GetPointsAttr().Get() == points
+            bound, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial("physics")
+            physics = UsdPhysics.MaterialAPI(bound.GetPrim())
+            assert physics.GetStaticFrictionAttr().Get() == pytest.approx(expected)
+            assert physics.GetDynamicFrictionAttr().Get() == pytest.approx(expected)
+            if material != "road":
+                assert prim.GetAttribute("mjc:priority").Get() == 1

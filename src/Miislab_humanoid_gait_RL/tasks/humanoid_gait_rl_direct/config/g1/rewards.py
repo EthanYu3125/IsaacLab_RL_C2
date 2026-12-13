@@ -35,9 +35,9 @@ class RewardsCfg:
 
     # ==================== TODO: EDIT BELOW (reward weights and parameters) ====================
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
-    termination = -250.0
+    termination = -300.0
     track_lin_vel_x_exp = 5.0
-    track_lin_vel_y_exp = 1.0
+    track_lin_vel_y_exp = 2.5
     track_ang_vel_z_exp = 7.5
     sideways_command_error = -0.2
     turning_command_error = -0.2
@@ -45,10 +45,10 @@ class RewardsCfg:
     flat_orientation_l2 = -3.5
     torso_backward_lean_l2 = -2.0
     torso_heading_error_l2 = -2.0
-    torso_lateral_lean_l2 = -3.0
+    torso_lateral_lean_l2 = -4.5
     dof_torques_l2 = -1.5e-7
     dof_acc_l2 = -1.25e-7
-    action_rate_l2 = -0.01
+    action_rate_l2 = -0.001
     dof_pos_limits = -1.0
     joint_deviation_hip = -0.1
     joint_deviation_arms = -0.1

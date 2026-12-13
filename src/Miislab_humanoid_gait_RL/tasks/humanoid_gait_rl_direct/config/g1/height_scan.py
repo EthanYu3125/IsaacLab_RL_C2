@@ -7,6 +7,7 @@ import warp as wp
 @wp.kernel
 def _track_height_kernel(
     mesh: wp.uint64,
+    world_mesh_ids: wp.array(dtype=wp.uint64),
     ground_hits: wp.array2d(dtype=wp.vec3),
     ray_starts: wp.array2d(dtype=wp.vec3),
     ray_directions: wp.array2d(dtype=wp.vec3),
@@ -15,6 +16,8 @@ def _track_height_kernel(
     heights: wp.array2d(dtype=wp.float32),
 ):
     env_id, ray_id = wp.tid()
+    if world_mesh_ids:
+        mesh = world_mesh_ids[env_id]
     origin = env_origins[env_id]
     start = ray_starts[env_id, ray_id] - origin
     direction = ray_directions[env_id, ray_id]
@@ -36,6 +39,8 @@ def compute_track_heights(
     ray_directions: torch.Tensor,
     scanner_positions: torch.Tensor,
     env_origins: torch.Tensor,
+    *,
+    world_mesh_ids: wp.array | None = None,
 ) -> torch.Tensor:
     """Enqueue the scan with device-side ordering between the sensor and policy streams."""
     shape = ray_starts.shape[:2]
@@ -54,6 +59,7 @@ def compute_track_heights(
         dim=shape,
         inputs=[
             mesh.id,
+            world_mesh_ids,
             wp.from_torch(ground_hits, dtype=wp.vec3),
             wp.from_torch(ray_starts, dtype=wp.vec3),
             wp.from_torch(ray_directions, dtype=wp.vec3),

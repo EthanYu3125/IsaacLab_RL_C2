@@ -11,13 +11,15 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 import warp as wp
+from newton import ModelFlags
 
+from isaaclab.cloner.clone_plan import ClonePlan
 from isaaclab.envs import DirectRLEnv
 from isaaclab.utils import index_fill_
 from isaaclab.utils.math import quat_apply
 from isaaclab.utils.warp import convert_to_warp_mesh
 
-from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel, RaceTrack
+from Miislab_humanoid_gait_RL.assets.race_track import FACES, TRACK_VARIATION, RaceLevel, RaceTrack, track_material
 
 from .height_scan import compute_track_heights
 from .race import RaceProgress, finish_vertices
@@ -28,6 +30,26 @@ if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
 
 
+def world_track_layouts(
+    plan: ClonePlan,
+    layouts: dict[str, tuple[RaceTrack, bool]],
+) -> list[tuple[RaceTrack, bool]]:
+    """Select the same track assets as the physics cloner, in environment order."""
+    assets = {}
+    for index, cfg in enumerate(plan.asset_cfgs):
+        spawn = getattr(cfg, "spawn", None)
+        choices = getattr(spawn, "assets_cfg", ())
+        path = getattr(choices[0] if choices else spawn, "usd_path", None)
+        if isinstance(path, str) and path in layouts:
+            assets[index] = layouts[path]
+    topology = plan.topology
+    selected = {}
+    for prototype in np.unique(topology.world_prototype_layout):
+        start, end = topology.world_prototype_starts[prototype + 1 : prototype + 3]
+        (selected[prototype],) = (assets[i] for i in topology.world_prototypes[start:end] if i in assets)
+    return [selected[prototype] for prototype in topology.world_prototype_layout]
+
+
 class HumanoidGaitRlEnv(DirectRLEnv):
     """Unitree G1 learning to follow commands on three race courses."""
 
@@ -35,8 +57,15 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
     def __init__(self, cfg: HumanoidGaitRlEnvCfg, render_mode: str | None = None, **kwargs):
         self.track = RaceTrack(cfg.race_level, cfg.track_width, cfg.sprint_length, cfg.oval_length)
-        cfg.configure_race(self.track)
+        layouts = cfg.configure_race(self.track)
         super().__init__(cfg, render_mode, **kwargs)
+        world_layouts = (
+            [next(iter(layouts.values()))] * self.num_envs
+            if len(layouts) == 1
+            else world_track_layouts(self.scene.clone_plan, layouts)
+        )
+        if cfg.track_friction_randomization:
+            self._randomize_track_friction(world_layouts)
 
         self._robot, self._contact_sensor, self._height_scanner, self._terrain = [
             self.scene[name] for name in ("robot", "contact_forces", "height_scanner", "terrain")
@@ -49,7 +78,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # Commands are refreshed for the next action in _get_observations.
         self._commands = torch.zeros(self.num_envs, 3, device=self.device)
         self.race = RaceProgress(
-            self.track, self.num_envs, self.device, cfg.forward_speed, randomize_speed=cfg.level3_speed_randomization
+            self.track,
+            self.num_envs,
+            self.device,
+            cfg.forward_speed,
+            randomize_speed=cfg.level3_speed_randomization,
+            lane_widths=[track.width for track, _ in world_layouts],
         )
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._failure_active = self._failed.clone()
@@ -66,9 +100,18 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         if self.track.level == RaceLevel.LEVEL1:
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
             self._previous_finish_xy = torch.zeros(self.num_envs, len(self._finish_bodies), 2, device=self.device)
-        colliders = [p.vertices for p in self.track.pieces if p.collision]
-        faces = np.asarray(FACES)[None, :, :] + 8 * np.arange(len(colliders))[:, None, None]
-        self._track_mesh = convert_to_warp_mesh(np.concatenate(colliders), faces.reshape(-1, 3), self.device)
+        meshes = {}
+        for track, _ in world_layouts:
+            if track not in meshes:
+                colliders = [p.vertices for p in track.pieces if p.collision]
+                faces = np.asarray(FACES)[None, :, :] + 8 * np.arange(len(colliders))[:, None, None]
+                meshes[track] = convert_to_warp_mesh(np.concatenate(colliders), faces.reshape(-1, 3), self.device)
+        self._track_meshes = tuple(meshes.values())
+        self._track_mesh_ids = (
+            wp.array([meshes[track].id for track, _ in world_layouts], dtype=wp.uint64, device=self.device)
+            if len(meshes) > 1
+            else None
+        )
         # joint groups used by the rewards
         self._leg_torque_joint_ids, _ = self._robot.find_joints([".*_hip_.*", ".*_knee_joint", ".*_ankle_.*"])
         self._leg_acc_joint_ids, _ = self._robot.find_joints([".*_hip_.*", ".*_knee_joint"])
@@ -100,6 +143,34 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # per-episode velocity tracking error, summed over steps and averaged at reset
         self._error_vel_xy_sum = torch.zeros(self.num_envs, device=self.device)
         self._error_vel_yaw_sum = torch.zeros(self.num_envs, device=self.device)
+
+    def _randomize_track_friction(self, world_layouts: list[tuple[RaceTrack, bool]]) -> None:
+        manager = self.sim.physics_manager
+        model = manager.get_model()
+        parts = {p.name: p.material for p in world_layouts[0][0].pieces if p.collision}
+        materials = {name: i for i, name in enumerate(sorted(set(parts.values())))}
+        material_ids = {
+            name: [materials[track_material(material, swap)] for swap in (False, self.track.level == RaceLevel.LEVEL3)]
+            for name, material in parts.items()
+        }
+        shape_ids, codes = [], []
+        swaps = np.array([swap for _, swap in world_layouts], dtype=np.intp)
+        worlds = model.shape_world.numpy()
+        for index, label in enumerate(model.shape_label):
+            if worlds[index] < 0 or "/RaceTrack/" not in label:
+                continue
+            if (ids := material_ids.get(label.rsplit("/", 1)[-1])) is not None:
+                shape_ids.append(index)
+                codes.append(ids[swaps[worlds[index]]])
+        if len(shape_ids) != self.num_envs * len(parts):
+            raise RuntimeError("Friction randomization did not find every cloned race track collider")
+        scale = np.random.uniform(1 - TRACK_VARIATION, 1 + TRACK_VARIATION, (self.num_envs, len(materials)))
+        friction = wp.to_torch(model.shape_material_mu)
+        indices = torch.as_tensor(shape_ids, device=friction.device)
+        friction[indices] *= torch.as_tensor(
+            scale[worlds[shape_ids], codes], device=friction.device, dtype=friction.dtype
+        )
+        manager.add_model_change(ModelFlags.SHAPE_PROPERTIES)
 
     def _setup_scene(self) -> None:
         """Place the initial preview camera relative to the first race environment."""
@@ -134,12 +205,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         scanner = self._height_scanner
         scan_data = scanner.data
         height_scan = compute_track_heights(
-            self._track_mesh,
+            self._track_meshes[0],
             scan_data.ray_hits_w.torch,
             scanner.ray_starts_w.torch,
             scanner.ray_directions_w.torch,
             scan_data.pos_w.torch,
             self._terrain.env_origins,
+            world_mesh_ids=self._track_mesh_ids,
         )
         obs = torch.cat(
             (
@@ -222,7 +294,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             crossed = (
                 (previous[..., 0] < self.track.length)
                 & (points[..., 0] >= self.track.length)
-                & (crossing_y.abs() <= self.track.width / 2)
+                & (crossing_y.abs() <= self.race.half_widths[:, None])
             ).any(1)
             previous.copy_(points[..., :2])
             self.race.record_sprint_progress(position, failure)

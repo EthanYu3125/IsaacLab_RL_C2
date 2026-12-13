@@ -6,8 +6,12 @@
 
 from __future__ import annotations
 
+import numpy as np
+from newton import ShapeFlags
+
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
+from isaaclab.cloner.cloner_strategies import sequential
 from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.physics import PhysxAutoCfg
 from isaaclab.scene import InteractiveSceneCfg
@@ -31,9 +35,44 @@ from isaaclab_tasks.utils import PresetCfg
 from isaaclab_assets import G1_MINIMAL_CFG
 
 from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
-from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
+from Miislab_humanoid_gait_RL.assets.race_track import WIDTH_MULTIPLIERS, RaceLevel, RaceTrack
 
 from .rewards import RewardsCfg
+
+
+def _alternate_bend_layouts(weights: np.ndarray, count: int) -> np.ndarray:
+    """Alternate the road layout by environment ID, independently of race direction."""
+    return np.arange(count) % len(weights)
+
+
+def _sample_width_layouts(weights: np.ndarray, count: int) -> np.ndarray:
+    return np.random.randint(len(weights), size=count)
+
+
+def _sample_width_and_bend_layouts(weights: np.ndarray, count: int) -> np.ndarray:
+    return 2 * np.random.randint(len(weights) // 2, size=count) + np.arange(count) % 2
+
+
+@configclass
+class RaceCollisionPipelineCfg(NewtonCollisionPipelineCfg):
+    """Reserve broad-phase capacity for pairs involving a moving body."""
+
+    def to_pipeline_args(self) -> dict:
+        from isaaclab_newton.physics.newton_manager import NewtonManager
+
+        args = super().to_pipeline_args()
+        model = NewtonManager.get_model()
+        if model is not None and self.broad_phase == "sap":
+            collidable = (model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0
+            worlds = model.shape_world.numpy()[collidable] + 1
+            attached = model.shape_body.numpy()[collidable] >= 0
+            shapes = np.bincount(worlds, minlength=model.world_count + 1)
+            moving = np.bincount(worlds[attached], minlength=len(shapes))
+            shapes[1:] += shapes[0]
+            moving[1:] += moving[0]
+            pairs = moving[1:] * (shapes[1:] - moving[1:]) + moving[1:] * (moving[1:] - 1) // 2
+            args["shape_pairs_max"] = max(1, int(pairs.sum()))
+        return args
 
 
 @configclass
@@ -133,6 +172,8 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     # Zero selects a speed derived from the configured length and time budget.
     forward_speed = 0.0
     level3_speed_randomization: bool = True
+    track_width_randomization: bool = True
+    track_friction_randomization: bool = True
     torso_contact_threshold = 1.0
     rewards: RewardsCfg = RewardsCfg()
     report_play_outcomes: bool = False
@@ -146,15 +187,49 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             self.sim.default_visualizer_cfg.max_visible_envs = None
         self.report_play_outcomes = True
         self.level3_speed_randomization = False
+        self.track_width_randomization = False
+        self.track_friction_randomization = False
 
-    def configure_race(self, track: RaceTrack):
+    def configure_race(self, track: RaceTrack) -> dict[str, tuple[RaceTrack, bool]]:
         """Apply the final CLI overrides before the scene is constructed."""
         self.episode_length_s = track.timeout
-        self.scene.env_spacing = track.spacing
-        self.scene.terrain.env_spacing = track.spacing
-        self.scene.race_track = AssetBaseCfg(
-            prim_path="{ENV_REGEX_NS}/RaceTrack", spawn=sim_utils.UsdFileCfg(usd_path=track.usd_path())
+        widths = (
+            [track.with_lane_width(track.width * scale) for scale in WIDTH_MULTIPLIERS]
+            if self.track_width_randomization
+            else [track]
         )
+        swap_options = (False, True) if track.level == RaceLevel.LEVEL3 and self.scene.num_envs > 1 else (False,)
+        layouts = {
+            variant.usd_path(swap_bend_materials=swap, prioritize_friction=self.track_friction_randomization): (
+                variant,
+                swap,
+            )
+            for variant in widths
+            for swap in swap_options
+        }
+        self.scene.env_spacing = max(variant.spacing for variant in widths)
+        self.scene.terrain.env_spacing = self.scene.env_spacing
+        spawns = [sim_utils.UsdFileCfg(usd_path=path) for path in layouts]
+        if len(spawns) > 1:
+            race_track_spawn = sim_utils.MultiAssetSpawnerCfg(
+                assets_cfg=spawns,
+                random_choice=False,
+            )
+            if not self.track_width_randomization:
+                self.scene.clone_cfg.clone_strategy = _alternate_bend_layouts
+            elif len(swap_options) == 2:
+                self.scene.clone_cfg.clone_strategy = _sample_width_and_bend_layouts
+            else:
+                self.scene.clone_cfg.clone_strategy = _sample_width_layouts
+        else:
+            race_track_spawn = spawns[0]
+        if len(spawns) == 1 and self.scene.clone_cfg.clone_strategy in (
+            _alternate_bend_layouts,
+            _sample_width_layouts,
+            _sample_width_and_bend_layouts,
+        ):
+            self.scene.clone_cfg.clone_strategy = sequential
+        self.scene.race_track = AssetBaseCfg(prim_path="{ENV_REGEX_NS}/RaceTrack", spawn=race_track_spawn)
         physics = self.sim.physics
         if isinstance(physics, HumanoidGaitRlPhysicsCfg):
             physics = physics.default
@@ -163,8 +238,18 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
         self.sim.physics = replace(
             physics,
             class_type=None,
-            collision_cfg=None,
-            solver_cfg=replace(physics.solver_cfg, use_mujoco_contacts=True),
+            # Native CCD shares convex mesh vertices across worlds. Newton uses each world's mesh.
+            collision_decimation=1 if self.track_width_randomization else physics.collision_decimation,
+            collision_cfg=(
+                RaceCollisionPipelineCfg(
+                    broad_phase="sap",
+                    rigid_contact_max=self.scene.num_envs * (physics.solver_cfg.nconmax or 300),
+                    max_triangle_pairs=2_500_000,
+                )
+                if self.track_width_randomization
+                else None
+            ),
+            solver_cfg=replace(physics.solver_cfg, use_mujoco_contacts=not self.track_width_randomization),
         )
         self.scene.fence_contact = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Robot/.*",
@@ -177,3 +262,4 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
                 filter_shape_prim_expr=["{ENV_REGEX_NS}/RaceTrack/Pillar_.*"],
                 history_length=self.scene.contact_forces.history_length,
             )
+        return layouts

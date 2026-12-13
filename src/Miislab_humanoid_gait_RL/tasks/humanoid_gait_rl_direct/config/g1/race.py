@@ -7,7 +7,7 @@ import torch
 
 
 class RaceProgress:
-    def __init__(self, track, count, device, speed=0.0, *, randomize_speed=False):
+    def __init__(self, track, count, device, speed=0.0, *, randomize_speed=False, lane_widths=None):
         if not math.isfinite(speed) or speed < 0:
             raise ValueError("forward_speed must be finite and nonnegative")
         self.track = track
@@ -17,6 +17,11 @@ class RaceProgress:
         self.center = torch.as_tensor(track.center[:-1].copy(), device=device, dtype=torch.float32)
         self.ds = track.stations[1]
         self.previous = torch.zeros((count, 2), device=device)
+        self.half_widths = (
+            self.previous.new_full((count,), track.width / 2)
+            if lane_widths is None
+            else self.previous.new_tensor(lane_widths) / 2
+        )
         self.gate = torch.zeros(count, device=device, dtype=torch.long)
         self.farthest_progress = self.previous.new_zeros(count)
         self.forward_progress = torch.zeros_like(self.farthest_progress)
@@ -40,17 +45,22 @@ class RaceProgress:
             clockwise_quat = self.center.new_tensor([0, 0, math.sin(clockwise_yaw / 2), math.cos(clockwise_yaw / 2)])
             self.spawn_quat = torch.stack([spawn_quat, clockwise_quat])[self._route]
         if self._level3:
-            first = track.pillar_starts[0]
-            last = track.pillar_starts[-1] + track.pillar_depth
-            self._pillar_entry = self.center.new_tensor([first, track.length - last])
-            entry_index = self._pillar_entry / self.ds
+            pillars = [track.pillar_starts[0], track.pillar_starts[-1] + track.pillar_depth]
+            sections = np.vstack([pillars, track.surface_bends])
+            self._section_entries = self.center.new_tensor(np.stack([sections[:, 0], track.length - sections[:, 1]]))
+            entry_index = self._section_entries / self.ds
             lower = entry_index.floor().long()
-            route = torch.arange(2, device=device)
-            self._pillar_entry_speed = torch.lerp(
+            route = torch.arange(2, device=device)[:, None]
+            entry_speed = torch.lerp(
                 self._route_speeds[route, lower % len(self.center)],
                 self._route_speeds[route, (lower + 1) % len(self.center)],
                 entry_index - lower,
             )
+            # Bend boundaries follow the physical panels. Take their target speed
+            # from the first sample inside, so a preceding straight cannot raise it.
+            entry_speed[:, 1:] = self._route_speeds[route, entry_index[:, 1:].ceil().long() % len(self.center)]
+            self._section_entry_speeds = entry_speed
+            self._entry_margin = self.center.new_tensor([0.0, self.ds / 2, self.ds / 2])
 
     def _speed_profile(self, speed):
         track = self.track
@@ -81,7 +91,9 @@ class RaceProgress:
             on_bend = np.abs(track.center[:-1, 0]) > track.oval_radius
             profile *= np.where(on_bend, 0.75, 1.25)
         elif track.level.value == "LEVEL3":
-            profile *= np.where(pillars, 0.50, np.where(curvature >= 0.15, 0.75, 1.0))
+            entries, exits = track.surface_bends.T
+            surfaced_bend = ((stations[:, None] >= entries) & (stations[:, None] < exits)).any(axis=1)
+            profile *= np.where(pillars, 0.50, np.where((curvature >= 0.15) | surfaced_bend, 0.75, 1.0))
         return self.center.new_tensor(profile)
 
     def _prepare_lap_routes(self, gates):
@@ -143,7 +155,7 @@ class RaceProgress:
     def record_sprint_progress(self, xy, failed):
         """Credit new forward distance only while the robot stays inside the lane."""
         x, y = xy.unbind(dim=1)
-        inside = (y.abs() <= self.track.width / 2) & (self.previous[:, 1].abs() <= self.track.width / 2)
+        inside = (y.abs() <= self.half_widths) & (self.previous[:, 1].abs() <= self.half_widths)
         self._record_progress(x, inside & ~failed)
         self.previous.copy_(xy)
 
@@ -156,7 +168,7 @@ class RaceProgress:
         closest = distance_sq.argmin(dim=1, keepdim=True)
         segment = self._nearby_segments[self.gate].gather(1, closest).squeeze(1)
         station = (segment + fraction.gather(1, closest).squeeze(1)) * self.ds
-        inside = distance_sq.gather(1, closest).squeeze(1) <= (self.track.width / 2) ** 2
+        inside = distance_sq.gather(1, closest).squeeze(1) <= self.half_widths.square()
         eligible = inside & self._on_course
         if failed is not None:
             eligible &= ~failed
@@ -189,7 +201,7 @@ class RaceProgress:
             lateral_projection = tangent_x * yaw.cos() + tangent_y * yaw.sin()
             speed = self._route_speeds[self._route, nearest]
             if self._level3:
-                speed = self._pillar_approach_speed(xy, nearest, speed)
+                speed = self._section_approach_speed(xy, nearest, speed)
         if self._randomize_speed:
             speed = speed * self.speed_scale
         error = target_yaw - yaw
@@ -202,7 +214,7 @@ class RaceProgress:
         cmd[:, 2] = (2 * error).clamp(-1, 1)
         return cmd
 
-    def _pillar_approach_speed(self, xy, nearest, speed):
+    def _section_approach_speed(self, xy, nearest, speed):
         # Project on the segments adjoining the nearest station in the assigned direction.
         segments = torch.stack((nearest - 1, nearest), dim=1) % len(self.center)
         indices = self._route[:, None], segments
@@ -212,11 +224,14 @@ class RaceProgress:
         distance_sq = (offset - fraction[..., None] * self._segment_delta[indices]).square().sum(dim=-1)
         closest = distance_sq.argmin(dim=1, keepdim=True)
         station = ((segments + fraction).gather(1, closest).squeeze(1) * self.ds) % self.track.length
-        remaining = self._pillar_entry[self._route] - station
+        remaining = self._section_entries[self._route] - station[:, None]
         approach_distance = 3.0
         blend = (1.0 - remaining / approach_distance).clamp(0.0, 1.0)
-        ramp = torch.lerp(speed, self._pillar_entry_speed[self._route], blend)
-        return torch.where(remaining > 0.0, torch.minimum(speed, ramp), speed)
+        speed = speed[:, None]
+        ramp = torch.lerp(speed, self._section_entry_speeds[self._route], blend)
+        # Keep the bend cap at entry even when the nearest sample is still outside.
+        limits = torch.where(remaining > -self._entry_margin, torch.minimum(speed, ramp), speed)
+        return limits.amin(dim=1)
 
     def update(self, xy, failed=None):
         gate = self._route, self.gate
@@ -226,7 +241,7 @@ class RaceProgress:
         after = ((xy - point) * tangent).sum(1)
         alpha = (-before / (after - before).clamp_min(1.0e-8)).clamp(0, 1)
         crossing = self.previous + alpha[:, None] * (xy - self.previous)
-        inside = ((crossing - point) * self._route_normals[gate]).sum(1).abs() <= self.track.width / 2
+        inside = ((crossing - point) * self._route_normals[gate]).sum(1).abs() <= self.half_widths
         passed = (before < 0) & (after >= 0) & inside
         done = passed & (self.gate == len(self.gates) - 1)
         self._record_lap_progress(xy, failed)

@@ -6,6 +6,7 @@ import hashlib
 import math
 import os
 import tempfile
+from copy import copy
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cached_property
@@ -34,7 +35,18 @@ COLORS = dict(
     black=(0.025, 0.03, 0.035),
     obstacle=(0.69, 0.69, 0.68),
     mud=(0.33, 0.21, 0.12),
+    dirt=(0.18, 0.09, 0.04),
 )
+BEND_MATERIALS = ("mud", "dirt")
+BEND_FRICTION = {"mud": 0.5, "dirt": 1.5}
+TRACK_VARIATION = 0.20
+WIDTH_MULTIPLIERS = (0.8, 0.9, 1.0, 1.1, 1.2)
+
+
+def track_material(material: str, swap_bend_materials: bool) -> str:
+    if swap_bend_materials and material in BEND_MATERIALS:
+        return "dirt" if material == "mud" else "mud"
+    return material
 
 
 @dataclass(frozen=True)
@@ -99,7 +111,8 @@ class RaceTrack:
                 * width
             )
             t = np.r_[0, np.cumsum(np.linalg.norm(np.diff(anchors, axis=0), axis=1))]
-            points = CubicSpline(t, anchors, axis=0, bc_type="periodic")(np.linspace(0, t[-1], 3001))
+            samples = np.linspace(0, t[-1], 3001)
+            points = CubicSpline(t, anchors, axis=0, bc_type="periodic")(samples)
         distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
         self.length = float(oval_length if self.level == RaceLevel.LEVEL2 else distance[-1])
         if self.level == RaceLevel.LEVEL3:
@@ -109,6 +122,16 @@ class RaceTrack:
             [np.interp(self.stations * distance[-1] / self.length, distance, axis) for axis in points.T]
         )
         self.spacing = float(np.ptp(self.center, axis=0).max() + width + 8)
+        start, end = (-1.0, self.length + 1.0) if self.level == RaceLevel.LEVEL1 else (0.0, self.length)
+        # Reuse end cross-sections for watertight joints between neighboring lane panels.
+        self._panel_breaks = np.linspace(start, end, math.ceil((end - start) / 1.0) + 1)
+        if self.level == RaceLevel.LEVEL3:
+            # Keep the original mud panels on the left. The right hairpin lies between
+            # the anchors at (14, 0) and (14, 4.15) in the course layout above.
+            right = np.interp(t[[3, 8]], samples, distance)
+            midpoints = (self._panel_breaks[:-1] + self._panel_breaks[1:]) / 2
+            bounds = np.array([[0.80 * self.length, 0.94 * self.length], right])
+            self.surface_bends = self._panel_breaks[np.searchsorted(midpoints, bounds)]
 
     def frame(self, s):
         if self.level == RaceLevel.LEVEL1:
@@ -119,6 +142,18 @@ class RaceTrack:
 
         tangent = point(s + 0.08) - point(s - 0.08)
         return point(s), np.array([-tangent[1], tangent[0]]) / np.linalg.norm(tangent)
+
+    def with_lane_width(self, width: float) -> RaceTrack:
+        """Change lane geometry without changing the centerline or race distance."""
+        if not math.isfinite(width) or width <= 0:
+            raise ValueError("Lane width must be finite and positive")
+        if self.level == RaceLevel.LEVEL2 and self.oval_radius <= width / 2 + 0.25:
+            raise ValueError("Oval inner radius is too small for the randomized lane width")
+        track = copy(self)
+        track.width = width
+        track.spacing += width - self.width
+        track.__dict__.pop("pieces", None)
+        return track
 
     def strip(self, name, a, b, lo, hi, top, material, bottom=0.0, collision=True):
         pa, na = self.frame(a)
@@ -137,22 +172,24 @@ class RaceTrack:
         pieces = []
         half = self.width / 2
         complex_track = self.level == RaceLevel.LEVEL3
-        start, end = (-1.0, self.length + 1.0) if self.level == RaceLevel.LEVEL1 else (0.0, self.length)
 
         def add(prefix, *args, **kwargs):
             pieces.append(self.strip(f"{prefix}_{len(pieces)}", *args, **kwargs))
 
-        # Reuse end cross-sections for watertight joints between neighboring lane panels.
-        breaks = np.linspace(start, end, math.ceil((end - start) / 1.0) + 1)
         rng = np.random.default_rng(42)
-        for a, b in zip(breaks[:-1], breaks[1:], strict=False):
+        for a, b in zip(self._panel_breaks[:-1], self._panel_breaks[1:], strict=True):
             f = (a + b) / (2 * self.length)
 
             def region(low, high, fraction=f):
                 return complex_track and low <= fraction < high
 
-            mud = region(0.80, 0.94)
-            add("Surface", a, b, -half, half, self.surface_height, "mud" if mud else "road", bottom=0.005)
+            material = "road"
+            if complex_track:
+                for (entry, exit), bend_material in zip(self.surface_bends, BEND_MATERIALS, strict=True):
+                    if entry <= (a + b) / 2 < exit:
+                        material = bend_material
+                        break
+            add("Surface", a, b, -half, half, self.surface_height, material, bottom=0.005)
             if region(0.08, 0.13) or region(0.16, 0.22):
                 slope = f < 0.15
                 low, high = (0.08, 0.13) if slope else (0.16, 0.22)
@@ -208,7 +245,7 @@ class RaceTrack:
                     edge - 0.06,
                     edge + 0.06,
                     0.043,
-                    "white" if not mud or len(pieces) % 2 else "road",
+                    "white" if material != "mud" or len(pieces) % 2 else "road",
                     bottom=0.041,
                     collision=False,
                 )
@@ -235,7 +272,7 @@ class RaceTrack:
             add("Start", -0.10, 0.0, -half, half, 0.046, "white", bottom=0.044, collision=False)
         return pieces
 
-    def usd_path(self):
+    def usd_path(self, *, swap_bend_materials: bool = False, prioritize_friction: bool = False):
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
         stage = Usd.Stage.CreateInMemory()
@@ -253,7 +290,7 @@ class RaceTrack:
             mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
             phys = UsdPhysics.MaterialAPI.Apply(mat.GetPrim())
             for attr in (phys.CreateStaticFrictionAttr(), phys.CreateDynamicFrictionAttr()):
-                attr.Set(0.24 if name == "mud" else 1.0)
+                attr.Set(BEND_FRICTION.get(name, 1.0))
             materials[name] = mat
 
         def make_mesh(name, vertices, indices, material):
@@ -267,18 +304,21 @@ class RaceTrack:
             binding.Bind(materials[material])
             return mesh, binding
 
+        visuals = {name: [] for name in materials}
         for part in self.pieces:
+            material = track_material(part.material, swap_bend_materials)
+            visuals[material].append(part.vertices)
             if part.collision:
-                mesh, binding = make_mesh(part.name, part.vertices, np.asarray(FACES), part.material)
+                mesh, binding = make_mesh(part.name, part.vertices, np.asarray(FACES), material)
                 mesh.CreatePurposeAttr(UsdGeom.Tokens.guide)
                 UsdPhysics.CollisionAPI.Apply(mesh.GetPrim())
                 UsdPhysics.MeshCollisionAPI.Apply(mesh.GetPrim()).CreateApproximationAttr("convexHull")
-                binding.Bind(materials[part.material], materialPurpose="physics")
-                if part.material == "mud":
-                    # MuJoCo chooses the greater friction when geom priorities are equal.
+                binding.Bind(materials[material], materialPurpose="physics")
+                if prioritize_friction or material in BEND_MATERIALS:
+                    # Both layouts retain the same priority at each collider. MuJoCo takes
+                    # friction from the higher-priority geom when a foot touches the road.
                     mesh.GetPrim().CreateAttribute("mjc:priority", Sdf.ValueTypeNames.Int).Set(1)
-        for material in materials:
-            vertices = [part.vertices for part in self.pieces if part.material == material]
+        for material, vertices in visuals.items():
             if vertices:
                 indices = np.asarray(FACES)[None, :, :] + 8 * np.arange(len(vertices))[:, None, None]
                 make_mesh("Visual_" + material, np.concatenate(vertices), indices.reshape(-1, 3), material)
