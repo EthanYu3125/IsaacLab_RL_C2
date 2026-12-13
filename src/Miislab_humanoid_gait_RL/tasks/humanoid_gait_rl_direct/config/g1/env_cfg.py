@@ -174,6 +174,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     level3_speed_randomization: bool = True
     track_width_randomization: bool = True
     track_friction_randomization: bool = True
+    flat_ground_pushes: bool = True
     torso_contact_threshold = 1.0
     rewards: RewardsCfg = RewardsCfg()
     report_play_outcomes: bool = False
@@ -189,6 +190,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
         self.level3_speed_randomization = False
         self.track_width_randomization = False
         self.track_friction_randomization = False
+        self.flat_ground_pushes = False
 
     def configure_race(self, track: RaceTrack) -> dict[str, tuple[RaceTrack, bool]]:
         """Apply the final CLI overrides before the scene is constructed."""

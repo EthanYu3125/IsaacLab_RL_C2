@@ -31,6 +31,10 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     env.reset_time_outs = torch.zeros(3, dtype=torch.bool)
     env.reset_terminated = torch.zeros(3, dtype=torch.bool)
     env._failed = torch.zeros(3, dtype=torch.bool)
+    env._new_fall = torch.ones(3, dtype=torch.bool)
+    env._new_obstacle_collision = torch.ones(3, dtype=torch.bool)
+    env._centerline_deviation = torch.ones(3)
+    env._push_force_w = torch.ones(3, 1, 3)
     env._failure_active = torch.ones(3, dtype=torch.bool)
     env._fence_contact_active = torch.ones(3, dtype=torch.bool)
     env._pillar_contact_active = torch.ones(3, dtype=torch.bool)
@@ -103,5 +107,6 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     assert env._failure_active.tolist() == [False, True, False]
     assert env._fence_contact_active.tolist() == [False, True, False]
     assert env._pillar_contact_active.tolist() == [False, True, False]
+    assert env._push_force_w.bool().any(dim=(1, 2)).tolist() == [False, True, False]
     if level == RaceLevel.LEVEL3:
         assert env._fallen_steps.tolist() == [0, 49, 0]

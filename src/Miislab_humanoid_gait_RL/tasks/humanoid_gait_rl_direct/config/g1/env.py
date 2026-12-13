@@ -19,7 +19,7 @@ from isaaclab.utils import index_fill_
 from isaaclab.utils.math import quat_apply
 from isaaclab.utils.warp import convert_to_warp_mesh
 
-from Miislab_humanoid_gait_RL.assets.race_track import FACES, TRACK_VARIATION, RaceLevel, RaceTrack, track_material
+from Miislab_humanoid_gait_RL.assets.race_track import TRACK_VARIATION, RaceLevel, RaceTrack, track_material
 
 from .height_scan import compute_track_heights
 from .race import RaceProgress, finish_vertices
@@ -28,6 +28,9 @@ from .touchdown import AlternatingTouchdowns
 
 if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
+
+
+PUSH_INTERVAL_STEPS = 50
 
 
 def world_track_layouts(
@@ -86,15 +89,20 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             lane_widths=[track.width for track, _ in world_layouts],
         )
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        self._new_fall = self._failed.clone()
+        self._new_obstacle_collision = self._failed.clone()
+        self._centerline_deviation = self._commands.new_zeros(self.num_envs)
         self._failure_active = self._failed.clone()
         self._fence_contact_active = self._failed.clone()
         self._pillar_contact_active = self._failed.clone()
         self._finished = self._failed.clone()
         self._play_outcomes = (
-            torch.zeros(3, dtype=torch.int64, device=self.device) if cfg.report_play_outcomes else None
+            torch.zeros(4, dtype=torch.int64, device=self.device) if cfg.report_play_outcomes else None
         )
         self._touchdowns = AlternatingTouchdowns(self.num_envs, self.device)
         (self._torso_body_id,), _ = self._robot.find_bodies("torso_link")
+        self._push_force_w = self._commands.new_zeros((self.num_envs, 1, 3)) if cfg.flat_ground_pushes else None
+        self._push_duration_steps = max(1, round(0.10 / self.step_dt))
         if self.track.level == RaceLevel.LEVEL3:
             self._fallen_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         if self.track.level == RaceLevel.LEVEL1:
@@ -103,9 +111,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         meshes = {}
         for track, _ in world_layouts:
             if track not in meshes:
-                colliders = [p.vertices for p in track.pieces if p.collision]
-                faces = np.asarray(FACES)[None, :, :] + 8 * np.arange(len(colliders))[:, None, None]
-                meshes[track] = convert_to_warp_mesh(np.concatenate(colliders), faces.reshape(-1, 3), self.device)
+                colliders = [p for p in track.pieces if p.collision]
+                vertices = np.concatenate([p.vertices for p in colliders])
+                faces = np.concatenate([p.faces + 8 * i for i, p in enumerate(colliders)])
+                meshes[track] = convert_to_warp_mesh(vertices, faces, self.device)
         self._track_meshes = tuple(meshes.values())
         self._track_mesh_ids = (
             wp.array([meshes[track].id for track, _ in world_layouts], dtype=wp.uint64, device=self.device)
@@ -189,12 +198,47 @@ class HumanoidGaitRlEnv(DirectRLEnv):
     def _update_commands(self):
         self._commands[:] = self.race.commands(self._position(), self._robot.data.heading_w.torch)
 
+    def step(self, action: torch.Tensor):
+        result = super().step(action)
+        if self._play_outcomes is not None and not self.sim.is_running():
+            # The playback loop handles Ctrl+C and closes the environment on that path.
+            raise KeyboardInterrupt
+        return result
+
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._actions = actions.clone()
         self._processed_actions = self.cfg.action_scale * self._actions + self._robot.data.default_joint_pos.torch
+        if self._push_force_w is not None:
+            phase = (self.common_step_counter + 1) % PUSH_INTERVAL_STEPS
+            self._update_flat_ground_push(phase)
+
+    def _update_flat_ground_push(self, phase: int) -> None:
+        if phase >= self._push_duration_steps:
+            if phase == self._push_duration_steps:
+                self._push_force_w.zero_()
+            return
+        upright_on_road = self.race.on_flat_road() & ~self._failure_active
+        if phase != 0:
+            # Leaving the road or falling ends this push, including if the robot re-enters.
+            self._push_force_w.mul_(upright_on_road[:, None, None])
+            return
+        velocity = self._robot.data.root_lin_vel_w.torch[:, :2]
+        moving = (self._commands[:, :2].square().sum(dim=1) > 0.10**2) & (velocity.square().sum(dim=1) >= 0.15**2)
+        draws = torch.rand_like(self._push_force_w[:, 0])
+        selected = upright_on_road & moving & self._touchdowns.support.any(dim=1) & (draws[:, 0] < 0.20)
+        angle = draws[:, 1] * (2 * np.pi)
+        magnitude = (100.0 + 100.0 * draws[:, 2]) * selected
+        self._push_force_w[:, 0, 0] = angle.cos() * magnitude
+        self._push_force_w[:, 0, 1] = angle.sin() * magnitude
 
     def _apply_action(self) -> None:
         self._robot.set_joint_position_target_index(target=self._processed_actions)
+        if self._push_force_w is not None:
+            phase = (self.common_step_counter + 1) % PUSH_INTERVAL_STEPS
+            if phase < self._push_duration_steps:
+                self._robot.instantaneous_wrench_composer.add_forces_and_torques_index(
+                    forces=self._push_force_w, body_ids=[self._torso_body_id], is_global=True
+                )
 
     def _get_observations(self) -> dict:
         self._previous_actions = self._actions.clone()
@@ -275,6 +319,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         else:
             new_fall = reset_for_fall = fallen
         self._failed[:] = new_fall | new_collision
+        self._new_fall.copy_(new_fall)
+        self._new_obstacle_collision.copy_(new_collision)
         self._failure_active.copy_(fallen)
         self._fence_contact_active.copy_(fence_contact)
         position = self._position()
@@ -300,17 +346,27 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self.race.record_sprint_progress(position, failure)
             forward_speed = planar_velocity[:, 0]
         else:
-            crossed = self.race.update(position, failure)
+            crossed = self.race.update(position, failure, fallen=fallen)
             forward_speed = (planar_velocity * self.race.course_tangent).sum(dim=1)
+        rewards_cfg = self.cfg.rewards
+        self._centerline_deviation.copy_(
+            self.race.centerline_penalty(
+                self.step_dt,
+                rewards_cfg.centerline_deadband,
+                rewards_cfg.centerline_integral_gain,
+                rewards_cfg.centerline_integral_limit,
+            )
+        )
         foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
-        self._touchdowns.update(foot_forces_z, self.episode_length_buf, forward_speed, failure, self.cfg.rewards)
+        self._touchdowns.update(foot_forces_z, self.episode_length_buf, forward_speed, failure, rewards_cfg)
         self._finished[:] = crossed & ~fallen
         terminated = self._finished | reset_for_fall
         truncated = time_out & ~terminated
         outcomes = getattr(self, "_play_outcomes", None)
         if outcomes is not None:
             completed = self._finished.sum()
-            outcomes.add_(torch.stack((completed, terminated.sum() - completed, truncated.sum())))
+            finish_steps = (self.episode_length_buf * self._finished).sum()
+            outcomes.add_(torch.stack((completed, terminated.sum() - completed, truncated.sum(), finish_steps)))
         return terminated, truncated
 
     def _reset_idx(self, env_ids: torch.Tensor | None):
@@ -319,6 +375,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # Save the actual episode length before clearing its buffers.
         episode_steps = self.episode_length_buf[env_ids].float().clamp_min(1.0)
         self._robot.reset(env_ids)
+        if self._push_force_w is not None:
+            self._push_force_w[env_ids] = 0.0
         super()._reset_idx(env_ids)
         index_fill_(self._actions, env_ids, 0.0)
         index_fill_(self._previous_actions, env_ids, 0.0)
@@ -352,6 +410,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         extras["Episode_Termination/failed"] = (self.reset_terminated[env_ids] & ~self._finished[env_ids]).sum()
         extras["Episode_Termination/finished"] = self._finished[env_ids].sum()
         self._failed[env_ids] = False
+        self._new_fall[env_ids] = False
+        self._new_obstacle_collision[env_ids] = False
+        self._centerline_deviation[env_ids] = 0.0
         self._failure_active[env_ids] = False
         self._fence_contact_active[env_ids] = False
         self._pillar_contact_active[env_ids] = False
@@ -368,14 +429,19 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         try:
             outcomes = getattr(self, "_play_outcomes", None)
             if outcomes is not None:
-                self._play_outcomes = None
-                counts = outcomes.tolist()
+                completed, failed, timed_out, finish_steps = outcomes.tolist()
+                counts = (completed, failed, timed_out)
                 total = sum(counts)
                 labels = ("成功完賽", "失敗", "超時 (timeout)")
                 rows = [
                     f"  {label}  {count} 回合（{count / (total or 1):.2%}）"
                     for label, count in zip(labels, counts, strict=True)
                 ]
+                mean_finish_time = (
+                    f"{finish_steps * self.step_dt / completed:.2f} 秒" if completed else "無成功完賽回合"
+                )
+                rows.append(f"  平均完賽時間  {mean_finish_time}")
                 print("\n".join([f"[G1 Play] 已結束回合共 {total} 個", *rows]), flush=True)
+                self._play_outcomes = None
         finally:
             super().close()

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.interpolate import CubicSpline
+from scipy.spatial import ConvexHull
 
 
 class RaceLevel(StrEnum):
@@ -39,6 +40,13 @@ COLORS = dict(
 )
 BEND_MATERIALS = ("mud", "dirt")
 BEND_FRICTION = {"mud": 0.5, "dirt": 1.5}
+RAISED_TERRAIN_FRACTIONS = {
+    "Hill": (0.08, 0.13),
+    "Wave": (0.16, 0.22),
+    "Rough": (0.56, 0.59),
+    "Stair": (0.62, 0.66),
+    "Box": (0.68, 0.71),
+}
 TRACK_VARIATION = 0.20
 WIDTH_MULTIPLIERS = (0.8, 0.9, 1.0, 1.1, 1.2)
 
@@ -56,15 +64,30 @@ class Piece:
     material: str
     collision: bool = True
 
+    @cached_property
+    def faces(self) -> np.ndarray:
+        # A sloping top can be nonplanar when the two cross-sections fan out.
+        # Use the same convex surface for the visible mesh and the height scanner.
+        if self.vertices[0, 2] == self.vertices[1, 2]:
+            return np.asarray(FACES)
+        vertices = self.vertices.astype(np.float32)
+        hull = ConvexHull(vertices)
+        faces = hull.simplices.copy()
+        a, b, c = vertices[faces].transpose(1, 0, 2)
+        inward = (np.cross(b - a, c - a) * hull.equations[:, :3]).sum(axis=1) < 0.0
+        faces[inward] = faces[inward][:, [0, 2, 1]]
+        return faces
+
 
 class RaceTrack:
     surface_height = 0.04
     pillar_depth = 0.32
+    pillar_rows = ((-0.55, 0.55), (0,), (-0.75, 0, 0.75), (-0.55, 0.55), (0,))
 
     def __init__(self, level=RaceLevel.LEVEL1, width=2.5, sprint_length=10.0, oval_length=50.0):
         self.level = RaceLevel(level)
         self.width = width
-        self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 50, RaceLevel.LEVEL3: 80}[self.level]
+        self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 50, RaceLevel.LEVEL3: 150}[self.level]
         if not all(math.isfinite(v) and v > 0 for v in (width, sprint_length, oval_length)):
             raise ValueError("Track dimensions must be finite and positive")
         if self.level == RaceLevel.LEVEL1:
@@ -116,7 +139,23 @@ class RaceTrack:
         distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
         self.length = float(oval_length if self.level == RaceLevel.LEVEL2 else distance[-1])
         if self.level == RaceLevel.LEVEL3:
-            self.pillar_starts = 0.28 * self.length + 0.95 * np.arange(3)
+            row_spacing = 0.85 * width / 2.5
+            self.pillar_starts = 0.28 * self.length + row_spacing * np.arange(len(self.pillar_rows))
+            self.pillar_bounds = (self.pillar_starts[0], self.pillar_starts[-1] + self.pillar_depth)
+            two_then_one = ((-0.55, 0.55), (0,))
+            # Red boxes in the overview: the straight after the start and the
+            # opposite straight between the hairpin and the rough terrain.
+            added_rows = [
+                (
+                    fraction * self.length - (row_spacing + self.pillar_depth) / 2 + row_spacing * np.arange(2),
+                    two_then_one,
+                )
+                for fraction in (0.036, 0.518)
+            ]
+            self.pillar_sections = [(self.pillar_starts, self.pillar_rows), *added_rows]
+            self.pillar_section_bounds = np.array(
+                [(starts[0], starts[-1] + self.pillar_depth) for starts, _ in self.pillar_sections]
+            )
         self.stations = np.linspace(0, self.length, math.ceil(self.length / 0.20) + 1)
         self.center = np.column_stack(
             [np.interp(self.stations * distance[-1] / self.length, distance, axis) for axis in points.T]
@@ -132,6 +171,10 @@ class RaceTrack:
             midpoints = (self._panel_breaks[:-1] + self._panel_breaks[1:]) / 2
             bounds = np.array([[0.80 * self.length, 0.94 * self.length], right])
             self.surface_bends = self._panel_breaks[np.searchsorted(midpoints, bounds)]
+            self.raised_sections = {
+                name: self._panel_breaks[np.searchsorted(midpoints, self.length * np.asarray(fractions))]
+                for name, fractions in RAISED_TERRAIN_FRACTIONS.items()
+            }
 
     def frame(self, s):
         if self.level == RaceLevel.LEVEL1:
@@ -176,32 +219,29 @@ class RaceTrack:
         def add(prefix, *args, **kwargs):
             pieces.append(self.strip(f"{prefix}_{len(pieces)}", *args, **kwargs))
 
-        rng = np.random.default_rng(42)
-        for a, b in zip(self._panel_breaks[:-1], self._panel_breaks[1:], strict=True):
-            f = (a + b) / (2 * self.length)
-
-            def region(low, high, fraction=f):
-                return complex_track and low <= fraction < high
-
+        for panel, (a, b) in enumerate(zip(self._panel_breaks[:-1], self._panel_breaks[1:], strict=True)):
             material = "road"
+            terrain = None
             if complex_track:
+                midpoint = (a + b) / 2
                 for (entry, exit), bend_material in zip(self.surface_bends, BEND_MATERIALS, strict=True):
-                    if entry <= (a + b) / 2 < exit:
+                    if entry <= midpoint < exit:
                         material = bend_material
                         break
+                terrain = next((name for name, (lo, hi) in self.raised_sections.items() if lo <= midpoint < hi), None)
             add("Surface", a, b, -half, half, self.surface_height, material, bottom=0.005)
-            if region(0.08, 0.13) or region(0.16, 0.22):
-                slope = f < 0.15
-                low, high = (0.08, 0.13) if slope else (0.16, 0.22)
+            if terrain in ("Hill", "Wave"):
+                slope = terrain == "Hill"
+                low, high = RAISED_TERRAIN_FRACTIONS[terrain]
                 edges = np.linspace(a, b, 7)
 
                 def height(s, low=low, high=high, slope=slope):
                     u = np.clip((s / self.length - low) / (high - low), 0, 1)
-                    return 0.042 + (0.24 * min(1, 3 * u, 3 * (1 - u)) if slope else 0.14 * np.sin(3 * np.pi * u) ** 2)
+                    return 0.042 + (0.300 * min(1, 3 * u, 3 * (1 - u)) if slope else 0.175 * np.sin(3 * np.pi * u) ** 2)
 
                 for left_s, right_s in zip(edges[:-1], edges[1:], strict=False):
                     add(
-                        "Hill" if slope else "Wave",
+                        terrain,
                         left_s,
                         right_s,
                         -half,
@@ -210,25 +250,31 @@ class RaceTrack:
                         "obstacle",
                         bottom=0.04,
                     )
-            if region(0.56, 0.59) or region(0.68, 0.71):
-                rough = f < 0.62
+            if terrain in ("Rough", "Box"):
+                rough = terrain == "Rough"
                 xs = np.linspace(a, b, 7 if rough else 4)
                 ys = np.linspace(-half, half, 14 if rough else 7)
-                for left_s, right_s in zip(xs[:-1], xs[1:], strict=False):
-                    for y, z in zip(ys[:-1], ys[1:], strict=False):
-                        heights = rng.uniform(0.055, 0.16, 2) if rough else rng.choice([0.06, 0.12, 0.20])
-                        add("Rough" if rough else "Box", left_s, right_s, y, z, heights, "obstacle", bottom=0.04)
-            if region(0.62, 0.66):
+                for row, (left_s, right_s) in enumerate(zip(xs[:-1], xs[1:], strict=True)):
+                    for col, (y, z) in enumerate(zip(ys[:-1], ys[1:], strict=True)):
+                        index = panel * (len(xs) - 1) + row + 2 * col
+                        if rough:
+                            relief = (0.125, 0.375, 0.625, 1.0)
+                            heights = tuple(self.surface_height + 0.150 * relief[i % 4] for i in (index, index + 1))
+                        else:
+                            heights = self.surface_height + 0.200 * (0.125, 0.5, 1.0)[index % 3]
+                        add(terrain, left_s, right_s, y, z, heights, "obstacle", bottom=0.04)
+            if terrain == "Stair":
                 steps = np.linspace(a, b, 4)
+                low, high = RAISED_TERRAIN_FRACTIONS[terrain]
                 for left_s, right_s in zip(steps[:-1], steps[1:], strict=False):
-                    u = np.clip(((left_s + right_s) / (2 * self.length) - 0.62) / 0.04, 0, 1)
+                    u = np.clip(((left_s + right_s) / (2 * self.length) - low) / (high - low), 0, 1)
                     add(
                         "Stair",
                         left_s,
                         right_s,
                         -half,
                         half,
-                        0.045 + 0.065 * min(4, int(min(u, 1 - u) * 12)),
+                        0.045 + 0.08125 * min(4, int(min(u, 1 - u) * 12)),
                         "obstacle",
                         bottom=0.04,
                     )
@@ -250,10 +296,13 @@ class RaceTrack:
                     collision=False,
                 )
         if complex_track:
-            for s, offsets in zip(self.pillar_starts, ((-0.55, 0.55), (0,), (-0.55, 0.55)), strict=True):
-                for y in offsets:
-                    y *= half
-                    add("Pillar", s, s + self.pillar_depth, y - 0.16, y + 0.16, 1.14, "obstacle", bottom=0.04)
+            for starts, rows in self.pillar_sections:
+                for s, offsets in zip(starts, rows, strict=True):
+                    size = 0.20 if len(offsets) == 3 else self.pillar_depth
+                    start = s + (self.pillar_depth - size) / 2
+                    for y in offsets:
+                        y *= half
+                        add("Pillar", start, start + size, y - size / 2, y + size / 2, 1.14, "obstacle", bottom=0.04)
         finish = self.length if self.level == RaceLevel.LEVEL1 else 0.0
         for i in range(2):
             for j in range(10):
@@ -307,9 +356,9 @@ class RaceTrack:
         visuals = {name: [] for name in materials}
         for part in self.pieces:
             material = track_material(part.material, swap_bend_materials)
-            visuals[material].append(part.vertices)
+            visuals[material].append(part)
             if part.collision:
-                mesh, binding = make_mesh(part.name, part.vertices, np.asarray(FACES), material)
+                mesh, binding = make_mesh(part.name, part.vertices, part.faces, material)
                 mesh.CreatePurposeAttr(UsdGeom.Tokens.guide)
                 UsdPhysics.CollisionAPI.Apply(mesh.GetPrim())
                 UsdPhysics.MeshCollisionAPI.Apply(mesh.GetPrim()).CreateApproximationAttr("convexHull")
@@ -318,10 +367,10 @@ class RaceTrack:
                     # Both layouts retain the same priority at each collider. MuJoCo takes
                     # friction from the higher-priority geom when a foot touches the road.
                     mesh.GetPrim().CreateAttribute("mjc:priority", Sdf.ValueTypeNames.Int).Set(1)
-        for material, vertices in visuals.items():
-            if vertices:
-                indices = np.asarray(FACES)[None, :, :] + 8 * np.arange(len(vertices))[:, None, None]
-                make_mesh("Visual_" + material, np.concatenate(vertices), indices.reshape(-1, 3), material)
+        for material, parts in visuals.items():
+            if parts:
+                indices = np.concatenate([part.faces + 8 * i for i, part in enumerate(parts)])
+                make_mesh("Visual_" + material, np.concatenate([part.vertices for part in parts]), indices, material)
         content = stage.GetRootLayer().ExportToString().encode()
         cache = Path(tempfile.gettempdir()) / "miislab_race_tracks"
         cache.mkdir(exist_ok=True)

@@ -14,7 +14,7 @@ from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race impor
 
 @pytest.mark.parametrize(
     ("level", "length", "timeout"),
-    [(RaceLevel.LEVEL1, 12.0, 15), (RaceLevel.LEVEL2, 63.0, 50), (RaceLevel.LEVEL3, 110.655, 80)],
+    [(RaceLevel.LEVEL1, 12.0, 15), (RaceLevel.LEVEL2, 63.0, 50), (RaceLevel.LEVEL3, 110.655, 150)],
 )
 def test_track_geometry_and_speed_budget(level, length, timeout):
     track = RaceTrack(level, sprint_length=12, oval_length=63)
@@ -46,9 +46,11 @@ def test_play_mode_shows_all_environments_and_enables_outcome_report():
     cfg = HumanoidGaitRlEnvCfg()
     cfg.scene.num_envs = 128
     assert cfg.level3_speed_randomization
+    assert cfg.flat_ground_pushes
     assert cfg.sim.default_visualizer_cfg.max_visible_envs == 1
     cfg.play_mode()
     assert not cfg.level3_speed_randomization
+    assert not cfg.flat_ground_pushes
     assert cfg.scene.num_envs == 128
     assert cfg.sim.default_visualizer_cfg.max_visible_envs is None
     assert cfg.report_play_outcomes
@@ -85,9 +87,11 @@ def test_level3_scales_previous_speed_at_the_same_world_stations_in_both_directi
     curvature = np.abs(np.gradient(angle, race.ds))[:-1]
     cap = 0.88 / np.maximum(curvature, 0.001)
     station_fraction = track.stations[:-1] / track.length
-    pillars = (station_fraction > 0.275) & (station_fraction < 0.32)
     entries, exits = track.surface_bends.T
     stations = track.stations[:-1]
+    first, last = track.pillar_bounds
+    pillar_entries, pillar_exits = track.pillar_section_bounds.T
+    pillars = ((stations[:, None] >= pillar_entries) & (stations[:, None] <= pillar_exits)).any(1)
     surface_bends = ((stations[:, None] >= entries) & (stations[:, None] < exits)).any(1)
     bends = (curvature >= 0.15) | surface_bends
     factor = np.where(pillars, 0.65, 1.0)
@@ -98,12 +102,11 @@ def test_level3_scales_previous_speed_at_the_same_world_stations_in_both_directi
     expected = previous * np.where(pillars, 0.50, np.where(bends, 0.75, 1.0))
     np.testing.assert_allclose(race.speed.numpy(), expected, rtol=1e-6)
 
-    first, last = track.pillar_starts[0], track.pillar_starts[-1] + track.pillar_depth
     pillar = np.flatnonzero((stations > first) & (stations < last))[0]
-    outside_approach = (stations < first - 3.0) | (stations > last + 3.0)
+    outside_approach = ((stations[:, None] < pillar_entries - 3.0) | (stations[:, None] > pillar_exits + 3.0)).all(1)
     outside_approach &= ((stations[:, None] < entries - 3.0) | (stations[:, None] > exits + 3.0)).all(1)
     bend = np.flatnonzero(bends & ~pillars & outside_approach)[0]
-    straight = np.flatnonzero(~bends & ~pillars)[1]
+    straight = np.flatnonzero(~bends & ~pillars & outside_approach)[1]
     for index in (pillar, bend, straight):
         fraction = station_fraction[index]
         race.gate[:] = torch.tensor([math.ceil(s * len(race.gates)) - 1 for s in (fraction, 1 - fraction)])
@@ -112,10 +115,14 @@ def test_level3_scales_previous_speed_at_the_same_world_stations_in_both_directi
         torch.testing.assert_close(race.commands(xy, yaw)[:, 0], race.speed[index].expand(2))
 
 
-def test_level3_reduces_commanded_speed_three_metres_before_both_pillar_entrances():
+@pytest.mark.parametrize("section", [0, 1, 2])
+def test_level3_reduces_commanded_speed_three_metres_before_both_pillar_entrances(section):
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 2, "cpu")
-    first, last = track.pillar_starts[0], track.pillar_starts[-1] + track.pillar_depth
+    first, last = track.pillar_section_bounds[section]
+    target = race._section_entry_speeds[:, section].clone()
+    race._section_entry_speeds.fill_(1.0e4)
+    race._section_entry_speeds[:, section] = target
 
     def command_at(distance):
         stations = [first - distance, last + distance]
@@ -135,9 +142,137 @@ def test_level3_reduces_commanded_speed_three_metres_before_both_pillar_entrance
     near_entry, _ = command_at(0.01)
     assert (near_entry < just_inside).all()
     after_exit, original = command_at(-(last - first) - 0.05)
-    # In CCW, the right-bend approach already covers the pillar exit.
-    assert after_exit[0] <= original[0]
-    torch.testing.assert_close(after_exit[1], original[1])
+    torch.testing.assert_close(after_exit, original)
+
+
+@pytest.mark.unit
+def test_centerline_penalty_accumulates_caps_and_resets_per_world():
+    race = RaceProgress(RaceTrack(), 2, "cpu")
+    xy = torch.tensor([[2.0, 0.6], [2.0, -1.1]])
+    race.record_sprint_progress(xy, torch.zeros(2, dtype=torch.bool))
+    torch.testing.assert_close(race.centerline_penalty(1.0, 0.10, 0.5, 1.5), torch.tensor([0.75, 1.5]))
+    torch.testing.assert_close(race.centerline_penalty(4.0, 0.10, 0.5, 1.5), torch.tensor([1.25, 1.75]))
+    xy[0, 1] = 0.08
+    race.record_sprint_progress(xy, torch.zeros(2, dtype=torch.bool))
+    torch.testing.assert_close(race.centerline_penalty(1.0, 0.10, 0.5, 1.5), torch.tensor([0.0, 1.75]))
+    race.reset(torch.tensor([1]))
+    assert not race._centerline_integral.any()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("section", [0, 1, 2])
+def test_pillar_exemption_uses_the_same_physical_range_for_both_directions(section):
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 2, "cpu")
+    first, last = track.pillar_section_bounds[section]
+
+    def sample(stations):
+        travel = torch.tensor([stations[0], track.length - stations[1]])
+        race.gate[:] = (travel / track.length * len(race.gates)).floor().long()
+        positions = [point + 0.5 * normal for point, normal in (track.frame(s) for s in stations)]
+        race.update(torch.as_tensor(np.stack(positions), dtype=torch.float32))
+        return race.centerline_penalty(0.5, 0.10, 0.5, 1.5)
+
+    torch.testing.assert_close(sample([first - 0.20, last + 0.20]), torch.full((2,), 0.5), atol=2e-3, rtol=0)
+    assert not sample([first + 0.20, last - 0.20]).any()
+    torch.testing.assert_close(sample([last + 0.20, first - 0.20]), torch.full((2,), 0.5), atol=2e-3, rtol=0)
+
+
+@pytest.mark.unit
+def test_level3_awards_all_ten_sections_on_both_lap_routes():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 2, "cpu")
+    payouts = torch.zeros(2, 2, dtype=torch.long)
+    for station in np.linspace(0.0, track.length, 520):
+        xy = np.stack([track.frame(station)[0], track.frame(-station)[0]])
+        race.update(torch.as_tensor(xy, dtype=torch.float32))
+        payouts += torch.stack((race.terrain_passes, race.pillar_passed))
+    assert payouts.tolist() == [[7, 7], [3, 3]]
+    assert race._terrain_paid.all()
+    race.reset(torch.tensor([0]))
+    assert not race._terrain_paid[0].any()
+    assert race._terrain_paid[1].all()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("interruption", ["skip", "start_inside", "off_course", "fall", "reverse", "collision"])
+def test_level3_terrain_pass_requires_continuous_traversal_and_pays_once(interruption):
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 1, "cpu")
+    entry, exit = track.raised_sections["Hill"]
+
+    def sample(station, *, collision=False, fallen=False, offset=0.0):
+        race.gate[:] = math.floor(station / track.length * len(race.gates))
+        point, normal = track.frame(station)
+        race.update(
+            torch.as_tensor((point + offset * normal)[None], dtype=torch.float32),
+            torch.tensor([collision or fallen]),
+            fallen=torch.tensor([fallen]),
+        )
+        return race.terrain_passes.item()
+
+    if interruption == "reverse":
+        for station in (exit + 0.3, exit - 0.2, entry + 0.2, entry - 0.3):
+            assert sample(station) == 0
+    else:
+        if interruption != "start_inside":
+            assert sample(entry - 0.3) == 0
+        if interruption != "skip":
+            first_sample = (entry + exit) / 2 if interruption == "start_inside" else entry + 0.2
+            assert sample(first_sample) == 0
+            interrupted = sample(
+                (entry + exit) / 2,
+                offset=2.0 if interruption == "off_course" else 0.0,
+                fallen=interruption == "fall",
+                collision=interruption == "collision",
+            )
+            assert interrupted == 0
+            assert sample(exit - 0.2) == 0
+        assert sample(exit + 0.3, collision=interruption == "collision") == int(interruption == "collision")
+
+    def complete_section():
+        assert sample(entry - 0.3) == 0
+        assert sample(entry + 0.2) == 0
+        assert sample(exit - 0.2) == 0
+        return sample(exit + 0.3)
+
+    assert complete_section() == int(interruption != "collision")
+    assert complete_section() == 0
+    race.reset(torch.tensor([0]))
+    assert complete_section() == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("width", [2.0, 2.5, 3.0])
+def test_pillar_rows_and_fixed_terrain_heights(width):
+    track = RaceTrack(RaceLevel.LEVEL3).with_lane_width(width)
+    pillars = [p for p in track.pieces if p.name.startswith("Pillar")]
+    sizes = [np.linalg.norm(p.vertices[0] - p.vertices[3]) for p in pillars]
+    np.testing.assert_allclose(sizes, [0.32] * 3 + [0.20] * 3 + [0.32] * 9)
+    for left, right in zip(pillars[3:5], pillars[4:6], strict=True):
+        assert np.linalg.norm(left.vertices[3] - right.vertices[0]) == pytest.approx(0.375 * width - 0.20)
+
+    _, lower, upper = track.pillar_section_bounds
+    assert 0.0 < lower[0] < lower[1] < track.raised_sections["Hill"][0]
+    assert track.surface_bends[1, 1] < upper[0] < upper[1] < track.raised_sections["Rough"][0]
+    for group, (rows, offsets) in enumerate(track.pillar_sections[1:]):
+        assert tuple(map(len, offsets)) == (2, 1)
+        left, right, center = pillars[9 + group * 3 : 12 + group * 3]
+        assert np.linalg.norm(left.vertices[3] - right.vertices[0]) == pytest.approx(0.55 * width - 0.32)
+        sections = zip((left, right, center), (rows[0], rows[0], rows[1]), (-0.55, 0.55, 0), strict=True)
+        for box, station, fraction in sections:
+            point, normal = track.frame(station)
+            np.testing.assert_allclose(box.vertices[[0, 3], :2].mean(axis=0), point + normal * fraction * width / 2)
+
+    tops = {
+        kind: sorted({round(float(z), 6) for p in track.pieces if p.name.startswith(kind) for z in p.vertices[:4, 2]})
+        for kind in ("Hill", "Wave", "Rough", "Stair", "Box")
+    }
+    assert tops["Hill"][-1] == pytest.approx(0.342)
+    assert tops["Wave"][-1] == pytest.approx(0.217, abs=1e-3)
+    assert tops["Rough"] == pytest.approx([0.05875, 0.09625, 0.13375, 0.190])
+    assert tops["Stair"][-1] == pytest.approx(0.370)
+    assert tops["Box"] == pytest.approx([0.065, 0.140, 0.240])
 
 
 @pytest.mark.unit
@@ -159,11 +294,12 @@ def test_level3_bend_approach_uses_entry_for_each_direction(bend):
         return race.commands(xy, yaw)[:, 0], speed
 
     # Disable the pillar contribution in this test to isolate each bend's approach.
-    race._section_entry_speeds[:, 0] = 10.0
+    count = len(track.pillar_section_bounds)
+    race._section_entry_speeds[:, :count] = 10.0
     outside, base = command_at(3.01)
     torch.testing.assert_close(outside, base)
     halfway, base = command_at(1.5)
-    target = race._section_entry_speeds[:, bend + 1]
+    target = race._section_entry_speeds[:, bend + count]
     torch.testing.assert_close(halfway, torch.minimum(base, 0.5 * (base + target)), atol=2e-4, rtol=0)
     at_entry, _ = command_at(0.0)
     assert (at_entry <= target + 2e-4).all()
@@ -491,13 +627,13 @@ def test_obstacles_and_friction_are_in_collision_asset():
     track = RaceTrack(RaceLevel.LEVEL3)
     cfg = HumanoidGaitRlEnvCfg()
     cfg.configure_race(track)
-    assert cfg.episode_length_s == 80
+    assert cfg.episode_length_s == 150
     assert cfg.scene.pillar_contact.filter_shape_prim_expr == ["{ENV_REGEX_NS}/RaceTrack/Pillar_.*"]
     assert cfg.scene.pillar_contact.prim_path == cfg.scene.fence_contact.prim_path
     stage = Usd.Stage.Open(track.usd_path())
     parts = {p.name.split("_")[0] for p in track.pieces if p.collision}
     assert {"Pillar", "Box", "Stair", "Rough", "Wave", "Hill", "Fence"} <= parts
-    assert sum(p.name.startswith("Pillar") for p in track.pieces) == 5
+    assert sum(p.name.startswith("Pillar") for p in track.pieces) == 15
     swapped = Usd.Stage.Open(track.usd_path(swap_bend_materials=True))
     for material, friction, other in (("mud", 0.5, 1.5), ("dirt", 1.5, 0.5), ("road", 1.0, 1.0)):
         part = next(p for p in track.pieces if p.material == material and p.collision)

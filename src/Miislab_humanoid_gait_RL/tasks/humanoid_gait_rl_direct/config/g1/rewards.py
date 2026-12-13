@@ -36,16 +36,18 @@ class RewardsCfg:
     # ==================== TODO: EDIT BELOW (reward weights and parameters) ====================
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
     termination = -300.0
+    obstacle_collision = -15.0
+    centerline_deviation = -1.0
     track_lin_vel_x_exp = 5.0
     track_lin_vel_y_exp = 2.5
     track_ang_vel_z_exp = 7.5
-    sideways_command_error = -0.2
-    turning_command_error = -0.2
-    ang_vel_xy_l2 = -1.0
-    flat_orientation_l2 = -3.5
-    torso_backward_lean_l2 = -2.0
-    torso_heading_error_l2 = -2.0
-    torso_lateral_lean_l2 = -4.5
+    sideways_command_error = -0.5
+    turning_command_error = -0.4
+    ang_vel_xy_l2 = -0.5
+    flat_orientation_l2 = -2.5
+    torso_backward_lean_l2 = -1.0
+    torso_heading_error_l2 = -3.0
+    torso_lateral_lean_l2 = -6.0
     dof_torques_l2 = -1.5e-7
     dof_acc_l2 = -1.25e-7
     action_rate_l2 = -0.001
@@ -56,12 +58,14 @@ class RewardsCfg:
     joint_deviation_torso = -0.1
     feet_air_time = 0.25
     feet_slide = -0.5
-    feet_toe_out_l2 = -0.5
+    feet_toe_out_l2 = -0.1
     feet_toe_first_l2 = -1.0
 
     # Weights for progress per meter, event bonuses, and penalties per second.
     forward_progress = 6
     finish_bonus = 150.0
+    terrain_pass_bonus = 10.0
+    pillar_pass_bonus = 25.0
     both_feet_airborne = -0.1
     prolonged_double_support = -0.5
     double_support_grace_steps = 10
@@ -80,6 +84,9 @@ class RewardsCfg:
     sprint_tracking_std_yaw = 0.5  # rad/s
 
     # term parameters
+    centerline_deadband = 0.10  # m
+    centerline_integral_gain = 0.5  # 1/s
+    centerline_integral_limit = 1.5  # m*s
     torso_backward_lean_free_angle = math.radians(10.0)  # rad
     torso_heading_free_angle = math.radians(10.0)  # rad
     torso_lateral_lean_free_angle = math.radians(5.0)  # rad
@@ -202,7 +209,9 @@ def compute_rewards(
     feet_slide = torch.sum(feet_vel_w[..., :2].norm(dim=-1) * feet_contact, dim=1)
 
     rewards = {
-        "termination": env._failed.float(),
+        "termination": env._new_fall.float(),
+        "obstacle_collision": env._new_obstacle_collision.float() / env.step_dt,
+        "centerline_deviation": env._centerline_deviation,
         "track_lin_vel_x_exp": torch.exp(-forward_error / cfg.tracking_std**2),
         "track_lin_vel_y_exp": torch.exp(-sideways_error / cfg.tracking_std**2),
         "track_ang_vel_z_exp": torch.exp(-yaw_rate_error / cfg.tracking_std**2),
@@ -230,6 +239,8 @@ def compute_rewards(
     rewards["forward_progress"] = env.race.forward_progress * match / env.step_dt
     elapsed_time = env.episode_length_buf.clamp_min(1) * env.step_dt
     rewards["finish_bonus"] = env._finished.float() * (env.track.timeout / elapsed_time) / env.step_dt
+    rewards["terrain_pass_bonus"] = env.race.terrain_passes.float() / env.step_dt
+    rewards["pillar_pass_bonus"] = env.race.pillar_passed.float() / env.step_dt
     support = env._touchdowns.support
     rewards["both_feet_airborne"] = (~support.any(dim=1)).float()
     support_steps = env._touchdowns.double_support_steps
