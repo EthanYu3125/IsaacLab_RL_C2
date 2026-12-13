@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import numpy as np
-from newton import ShapeFlags
 
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
@@ -58,6 +57,9 @@ class RaceCollisionPipelineCfg(NewtonCollisionPipelineCfg):
     """Reserve broad-phase capacity for pairs involving a moving body."""
 
     def to_pipeline_args(self) -> dict:
+        # Let Kit load its USD libraries before importing Newton.
+        from newton import ShapeFlags
+
         from isaaclab_newton.physics.newton_manager import NewtonManager
 
         args = super().to_pipeline_args()
