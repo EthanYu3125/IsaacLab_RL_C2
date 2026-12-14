@@ -10,7 +10,11 @@
 |---|---:|---:|---|
 | LEVEL1（預設） | 10 m | 10 s | 從跑道頭置中直走，任一身體部位正向越線即完賽。碰欄、跌倒重設。 |
 | LEVEL2 | 50 m | 25 s | 操場環線，依序通過檢查點並正向通過終點。跌倒、碰欄可繼續。 |
-| LEVEL3 | 約 110.66 m | 40 s | 依參考圖與 2.5 m 淨寬定標，含坡丘、波浪、交錯柱、粗糙地、階梯、箱格和低摩擦彎道。規則同 LEVEL2。 |
+| LEVEL3 | 約 110.66 m | 180 s | 依參考圖與 2.5 m 淨寬定標，含坡丘、波浪、交錯柱、粗糙地、階梯、箱格和低摩擦彎道。規則同 LEVEL2。 |
+
+LEVEL3 的前進基準速度為直線及五種起伏地形 1.8 m/s、柱林 0.7 m/s、左側泥地彎和其他大彎 0.8 m/s、右側平地彎 1.2 m/s。兩側彎道和柱林提前 1.5 m 減速，偏離中心線超過 0.5 m 才加入回中線的側移與轉向。訓練時每組環境在回合重設時抽取 0.6～1.4 倍的前進速度，Play 使用基準值。
+
+Play 結束時，終端顯示完賽、失敗與超時回合的數量、比率，以及成功回合的平均完賽時間。
 
 ```bash
 uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 
@@ -20,7 +24,7 @@ uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct
 --num_envs 1 --visualizer newton_gl --checkpoint logs/skrl/humanoid_gait_rl_g1/ env.race_level=LEVEL1
 ```
 
-可覆寫 `env.track_width`（共用淨寬）、`env.sprint_length`（直道長度）、`env.oval_length`（操場圈長）及 `env.forward_speed`（m/s，預設 0 表示依時限與路徑自動估算）。Level 2、3 使用前方 1.5 m 的中心線目標，轉向命令上限為 1 rad/s。截圖腳本會載入選定的訓練場景與 G1，在 `artifacts/scene_acceptance/` 輸出俯視、起點與細節三張 PNG。
+可覆寫 `env.track_width`（共用淨寬）、`env.sprint_length`（直道長度）和 `env.oval_length`（操場圈長）。LEVEL1 和 LEVEL2 可設定 `env.forward_speed`（m/s，預設 0 表示依時限與路徑自動估算）。Level 2、3 使用前方 1.5 m 的中心線目標，轉向命令上限為 1 rad/s。截圖腳本會載入選定的訓練場景與 G1，在 `artifacts/scene_acceptance/` 輸出俯視、起點與細節三張 PNG。
 
 ## 1. 開始修改前
 

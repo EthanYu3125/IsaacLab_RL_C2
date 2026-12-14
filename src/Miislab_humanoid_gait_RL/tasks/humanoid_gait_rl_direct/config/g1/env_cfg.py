@@ -129,8 +129,15 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     oval_length = 50.0
     # Zero selects a speed derived from the configured length and time budget.
     forward_speed = 0.0
+    level3_speed_randomization: bool = True
     torso_contact_threshold = 1.0
     rewards: RewardsCfg = RewardsCfg()
+    report_play_outcomes: bool = False
+
+    def play_mode(self):
+        super().play_mode()
+        self.report_play_outcomes = True
+        self.level3_speed_randomization = False
 
     def configure_race(self, track: RaceTrack):
         """Apply the final CLI overrides before the scene is constructed."""

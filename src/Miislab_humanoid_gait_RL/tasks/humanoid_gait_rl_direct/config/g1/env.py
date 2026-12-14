@@ -46,9 +46,14 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
         # commands: [lin_vel_x, lin_vel_y, ang_vel_z]; ang_vel_z is derived from the heading error every step
         self._commands = torch.zeros(self.num_envs, 3, device=self.device)
-        self.race = RaceProgress(self.track, self.num_envs, self.device, cfg.forward_speed)
+        self.race = RaceProgress(
+            self.track, self.num_envs, self.device, cfg.forward_speed, randomize_speed=cfg.level3_speed_randomization
+        )
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._finished = self._failed.clone()
+        self._play_outcomes = (
+            torch.zeros(4, dtype=torch.int64, device=self.device) if cfg.report_play_outcomes else None
+        )
         if self.track.level == RaceLevel.LEVEL1:
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
             self._previous_finish_xy = torch.zeros(self.num_envs, len(self._finish_bodies), 2, device=self.device)
@@ -88,6 +93,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
     def _update_commands(self):
         self._commands[:] = self.race.commands(self._position(), self._robot.data.heading_w.torch)
+
+    def step(self, action: torch.Tensor):
+        result = super().step(action)
+        if self._play_outcomes is not None and not self.sim.is_running():
+            # The playback loop treats window closure like Ctrl+C and closes the environment.
+            raise KeyboardInterrupt
+        return result
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._actions = actions.clone()
@@ -172,7 +184,14 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         else:
             self._finished[:] = self.race.update(self._position())
         terminated = self._failed | self._finished
-        return terminated, time_out & ~terminated
+        truncated = time_out & ~terminated
+        if self._play_outcomes is not None:
+            completed = self._finished.sum()
+            finish_steps = (self.episode_length_buf * self._finished).sum()
+            self._play_outcomes.add_(
+                torch.stack((completed, terminated.sum() - completed, truncated.sum(), finish_steps))
+            )
+        return terminated, truncated
 
     def _reset_idx(self, env_ids: torch.Tensor | None):
         if env_ids is None or len(env_ids) == self.num_envs:
@@ -218,3 +237,25 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         index_fill_(self._error_vel_xy_sum, env_ids, 0.0)
         index_fill_(self._error_vel_yaw_sum, env_ids, 0.0)
         self.extras["log"] = extras
+
+    def close(self):
+        """Print the accumulated play outcomes once, before releasing the simulator."""
+        try:
+            outcomes = getattr(self, "_play_outcomes", None)
+            if outcomes is not None:
+                completed, failed, timed_out, finish_steps = outcomes.tolist()
+                counts = (completed, failed, timed_out)
+                total = sum(counts)
+                labels = ("成功完賽", "失敗", "超時 (timeout)")
+                rows = [
+                    f"  {label}  {count} 回合（{count / (total or 1):.2%}）"
+                    for label, count in zip(labels, counts, strict=True)
+                ]
+                mean_finish_time = (
+                    f"{finish_steps * self.step_dt / completed:.2f} 秒" if completed else "無成功完賽回合"
+                )
+                rows.append(f"  平均完賽時間  {mean_finish_time}")
+                print("\n".join([f"[G1 Play] 已結束回合共 {total} 個", *rows]), flush=True)
+                self._play_outcomes = None
+        finally:
+            super().close()

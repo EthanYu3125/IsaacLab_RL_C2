@@ -46,10 +46,13 @@ class Piece:
 
 
 class RaceTrack:
+    pillar_depth = 0.32
+    pillar_rows = ((-0.55, 0.55), (0,), (-0.55, 0.55))
+
     def __init__(self, level=RaceLevel.LEVEL1, width=2.5, sprint_length=10.0, oval_length=50.0):
         self.level = RaceLevel(level)
         self.width = width
-        self.timeout = {RaceLevel.LEVEL1: 10, RaceLevel.LEVEL2: 25, RaceLevel.LEVEL3: 40}[self.level]
+        self.timeout = {RaceLevel.LEVEL1: 10, RaceLevel.LEVEL2: 25, RaceLevel.LEVEL3: 180}[self.level]
         if not all(math.isfinite(v) and v > 0 for v in (width, sprint_length, oval_length)):
             raise ValueError("Track dimensions must be finite and positive")
         if self.level == RaceLevel.LEVEL1:
@@ -95,7 +98,8 @@ class RaceTrack:
                 * width
             )
             t = np.r_[0, np.cumsum(np.linalg.norm(np.diff(anchors, axis=0), axis=1))]
-            points = CubicSpline(t, anchors, axis=0, bc_type="periodic")(np.linspace(0, t[-1], 3001))
+            samples = np.linspace(0, t[-1], 3001)
+            points = CubicSpline(t, anchors, axis=0, bc_type="periodic")(samples)
         distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
         self.length = float(oval_length if self.level == RaceLevel.LEVEL2 else distance[-1])
         self.stations = np.linspace(0, self.length, math.ceil(self.length / 0.20) + 1)
@@ -103,6 +107,17 @@ class RaceTrack:
             [np.interp(self.stations * distance[-1] / self.length, distance, axis) for axis in points.T]
         )
         self.spacing = float(np.ptp(self.center, axis=0).max() + width + 8)
+        start, end = (-1.0, self.length + 1.0) if self.level == RaceLevel.LEVEL1 else (0.0, self.length)
+        # Reuse end cross-sections for watertight joints between neighboring lane panels.
+        self._panel_breaks = np.linspace(start, end, math.ceil((end - start) / 1.0) + 1)
+        if self.level == RaceLevel.LEVEL3:
+            self.pillar_starts = 0.28 * self.length + 0.95 * np.arange(len(self.pillar_rows))
+            self.pillar_bounds = (self.pillar_starts[0], self.pillar_starts[-1] + self.pillar_depth)
+            # Match the mud panels on the left and the paved hairpin on the right.
+            right = np.interp(t[[3, 8]], samples, distance)
+            midpoints = (self._panel_breaks[:-1] + self._panel_breaks[1:]) / 2
+            bounds = np.array([[0.80 * self.length, 0.94 * self.length], right])
+            self.bend_speed_bounds = self._panel_breaks[np.searchsorted(midpoints, bounds)]
 
     def frame(self, s):
         if self.level == RaceLevel.LEVEL1:
@@ -131,21 +146,18 @@ class RaceTrack:
         pieces = []
         half = self.width / 2
         complex_track = self.level == RaceLevel.LEVEL3
-        start, end = (-1.0, self.length + 1.0) if self.level == RaceLevel.LEVEL1 else (0.0, self.length)
 
         def add(prefix, *args, **kwargs):
             pieces.append(self.strip(f"{prefix}_{len(pieces)}", *args, **kwargs))
 
-        # Reuse end cross-sections for watertight joints between neighboring lane panels.
-        breaks = np.linspace(start, end, math.ceil((end - start) / 1.0) + 1)
         rng = np.random.default_rng(42)
-        for a, b in zip(breaks[:-1], breaks[1:], strict=False):
+        for a, b in zip(self._panel_breaks[:-1], self._panel_breaks[1:], strict=True):
             f = (a + b) / (2 * self.length)
 
             def region(low, high, fraction=f):
                 return complex_track and low <= fraction < high
 
-            mud = region(0.80, 0.94)
+            mud = complex_track and self.bend_speed_bounds[0, 0] <= a < self.bend_speed_bounds[0, 1]
             add("Surface", a, b, -half, half, 0.04, "mud" if mud else "road", bottom=0.005)
             if region(0.08, 0.13) or region(0.16, 0.22):
                 slope = f < 0.15
@@ -207,11 +219,10 @@ class RaceTrack:
                     collision=False,
                 )
         if complex_track:
-            for row, offsets in enumerate(((-0.55, 0.55), (0,), (-0.55, 0.55))):
+            for s, offsets in zip(self.pillar_starts, self.pillar_rows, strict=True):
                 for y in offsets:
-                    s = 0.28 * self.length + row * 0.95
                     y *= half
-                    add("Pillar", s, s + 0.32, y - 0.16, y + 0.16, 1.14, "obstacle", bottom=0.04)
+                    add("Pillar", s, s + self.pillar_depth, y - 0.16, y + 0.16, 1.14, "obstacle", bottom=0.04)
         finish = self.length if self.level == RaceLevel.LEVEL1 else 0.0
         for i in range(2):
             for j in range(10):

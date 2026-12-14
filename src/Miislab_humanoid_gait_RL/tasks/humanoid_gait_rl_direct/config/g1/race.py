@@ -7,11 +7,12 @@ import torch
 
 
 class RaceProgress:
-    def __init__(self, track, count, device, speed=0.0):
+    def __init__(self, track, count, device, speed=0.0, *, randomize_speed=False):
         if not math.isfinite(speed) or speed < 0:
             raise ValueError("forward_speed must be finite and nonnegative")
         self.track = track
         self.closed = track.level.value != "LEVEL1"
+        self._level3 = track.level.value == "LEVEL3"
         self.center = torch.as_tensor(track.center[:-1].copy(), device=device, dtype=torch.float32)
         self.ds = track.stations[1]
         self.previous = torch.zeros((count, 2), device=device)
@@ -24,24 +25,46 @@ class RaceProgress:
         _, n = track.frame(0)
         yaw = math.atan2(-n[0], n[1])
         self.spawn_quat = self.center.new_tensor([0, 0, math.sin(yaw / 2), math.cos(yaw / 2)])
-        # Curvature caps leave margin under the yaw-rate limit. Scale straight speed
-        # until the ideal travel time leaves 10% of the episode for startup.
+        self.speed = self._speed_profile(speed)
+        self.speed_scale = self.center.new_ones(count) if self._level3 and randomize_speed else None
+        if self._level3:
+            self._segment_delta = self.center.roll(-1, dims=0) - self.center
+            segment_length = self._segment_delta.norm(dim=1, keepdim=True)
+            self._segment_tangent = self._segment_delta / segment_length
+            self._segment_inverse_length = segment_length.squeeze(1).reciprocal()
+            self._section_entries = self.center.new_tensor([track.pillar_bounds[0], *track.bend_speed_bounds[:, 0]])
+            entry_indices = (self._section_entries / self.ds).ceil().long()
+            self._section_entry_speeds = self.speed[entry_indices % len(self.center)]
+
+    def _speed_profile(self, speed):
+        track = self.track
         tangent = np.gradient(track.center, axis=0)
         angle = np.unwrap(np.arctan2(tangent[:, 1], tangent[:, 0]))
-        cap = 0.88 / np.maximum(np.abs(np.gradient(angle, self.ds))[:-1], 0.001)
-        factor = np.ones_like(cap)
-        if track.level.value == "LEVEL3":
-            factor[(track.stations[:-1] > 0.275 * track.length) & (track.stations[:-1] < 0.32 * track.length)] = 0.65
+        curvature = np.abs(np.gradient(angle, self.ds))[:-1]
+        if self._level3:
+            stations = track.stations[:-1]
+            profile = np.where(curvature >= 0.15, 0.8, 1.8)
+            for (entry, exit), bend_speed in zip(track.bend_speed_bounds, (0.8, 1.2), strict=True):
+                profile[(stations >= entry) & (stations < exit)] = bend_speed
+            entry, exit = track.pillar_bounds
+            profile[(stations >= entry) & (stations <= exit)] = 0.7
+            return self.center.new_tensor(profile)
+
+        # Curvature caps leave margin under the yaw-rate limit. Scale straight speed
+        # until the ideal travel time leaves 10% of the episode for startup.
+        cap = 0.88 / np.maximum(curvature, 0.001)
         cruise = track.length / (0.9 * track.timeout)
         for _ in range(120):
-            if np.sum(self.ds / np.minimum(cruise * factor, cap)) <= 0.9 * track.timeout:
+            if np.sum(self.ds / np.minimum(cruise, cap)) <= 0.9 * track.timeout:
                 break
             cruise *= 1.04
-        self.speed = self.center.new_tensor(np.minimum((speed or cruise) * factor, cap))
+        return self.center.new_tensor(np.minimum(speed or cruise, cap))
 
     def reset(self, ids):
         self.previous[ids] = 0
         self.gate[ids] = 0
+        if self.speed_scale is not None:
+            self.speed_scale[ids] = self.speed_scale.new_empty(len(ids)).uniform_(0.6, 1.4)
 
     def commands(self, xy, yaw):
         cmd = xy.new_zeros(len(xy), 3)
@@ -54,12 +77,43 @@ class RaceProgress:
         candidates = (gate_end[:, None] + offsets) % len(self.center)
         i = (self.center[candidates] - xy[:, None, :]).square().sum(-1).argmin(1)
         nearest = candidates.gather(1, i[:, None]).flatten()
-        delta = self.center[(nearest + round(1.5 / self.ds)) % len(self.center)] - xy
+        lookahead = self.center[(nearest + round(1.5 / self.ds)) % len(self.center)]
+        delta = lookahead - xy
+        speed = self.speed[nearest]
+        if self._level3:
+            center = self.center[nearest]
+            tangent_x, tangent_y = self._segment_tangent[nearest].unbind(dim=1)
+            center_dx, center_dy = (center - xy).unbind(dim=1)
+            lateral_error = tangent_x * center_dy - tangent_y * center_dx
+            correction = (lateral_error.abs() - 0.50).clamp_min(0.0) * lateral_error.sign()
+            normal = torch.stack((-tangent_y, tangent_x), dim=1)
+            delta = lookahead - center + correction[:, None] * normal
+            speed = self._section_approach_speed(xy, nearest, speed)
+            if self.speed_scale is not None:
+                speed = speed * self.speed_scale
         error = torch.atan2(delta[:, 1], delta[:, 0]) - yaw
         error = torch.atan2(error.sin(), error.cos())
-        cmd[:, 0] = self.speed[nearest] * (error.abs() < 1.0)
+        aligned = error.abs() < 1.0
+        cmd[:, 0] = speed * aligned
+        if self._level3:
+            lateral_projection = tangent_x * yaw.cos() + tangent_y * yaw.sin()
+            cmd[:, 1] = (0.8 * correction).clamp(-0.40, 0.40) * lateral_projection * aligned
         cmd[:, 2] = (2 * error).clamp(-1, 1)
         return cmd
+
+    def _section_approach_speed(self, xy, nearest, speed):
+        sections = torch.stack((nearest - 1, nearest), dim=1) % len(self.center)
+        offsets = xy[:, None, :] - self.center[sections]
+        tangent = self._segment_tangent[sections]
+        fraction = ((offsets * tangent).sum(dim=-1) * self._segment_inverse_length[sections]).clamp(0.0, 1.0)
+        distance_sq = (offsets - fraction[..., None] * self._segment_delta[sections]).square().sum(dim=-1)
+        closest = distance_sq.argmin(dim=1, keepdim=True)
+        station = ((sections + fraction).gather(1, closest).squeeze(1) * self.ds) % self.track.length
+        remaining = self._section_entries - station[:, None]
+        blend = (1.0 - remaining / 1.5).clamp(0.0, 1.0)
+        speed = speed[:, None]
+        ramp = torch.lerp(speed, self._section_entry_speeds, blend)
+        return torch.where(remaining > -self.ds / 2, torch.minimum(speed, ramp), speed).amin(dim=1)
 
     def update(self, xy):
         point = self.gates[self.gate]
