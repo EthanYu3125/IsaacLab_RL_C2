@@ -60,6 +60,8 @@ def add_neutral_gait_state(env, forces):
         data.body_quat_w.torch = data.body_quat_w.torch.expand(-1, 3, -1).clone()
     if not hasattr(env, "episode_length_buf"):
         env.episode_length_buf = torch.ones(count, dtype=torch.long)
+    if hasattr(env, "max_episode_length"):
+        env._episode_step_limits = torch.full_like(env.episode_length_buf, env.max_episode_length)
     if isinstance(env.race, SimpleNamespace):
         env.race.terrain_passes = torch.zeros(count, dtype=torch.long)
         env.race.pillar_passed = torch.zeros(count, dtype=torch.bool)
@@ -792,6 +794,45 @@ def test_sprint_pays_fixed_finish_once_and_prioritizes_failures(finish_time):
     contact[3, 3, 2] = 2.0
     HumanoidGaitRlEnv._get_dones(env)
     assert env._knee_on_ground[3] and not env._touchdowns.support[3].any()
+
+
+def test_mixed_worlds_truncate_at_their_own_time_limits():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    fence = torch.zeros(2, 3, 3, 1, 3)
+    env = SimpleNamespace(
+        track=track,
+        race=RaceProgress(track, 2, "cpu"),
+        cfg=SimpleNamespace(torso_contact_threshold=1.0, rewards=RewardsCfg()),
+        step_dt=0.02,
+        episode_length_buf=torch.full((2,), 9000),
+        max_episode_length=18000,
+        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(2, 3)))),
+        _position=lambda: torch.zeros(2, 2),
+        _commands=torch.zeros(2, 3),
+        _finished=torch.zeros(2, dtype=torch.bool),
+        _failed=torch.zeros(2, dtype=torch.bool),
+        _fallen_steps=torch.zeros(2, dtype=torch.long),
+        _torso_sensor_ids=[0],
+        _fence_torso_sensor_ids=[0],
+        _pillar_torso_sensor_ids=[1],
+        scene={
+            "fence_contact": SimpleNamespace(
+                data=SimpleNamespace(normal_force_matrix_w_history=SimpleNamespace(torch=fence))
+            ),
+            "pillar_contact": SimpleNamespace(
+                data=SimpleNamespace(normal_force_matrix_w_history=SimpleNamespace(torch=torch.zeros(2, 3, 4, 1, 3)))
+            ),
+        },
+    )
+    add_neutral_gait_state(env, torch.zeros(2, 3, 3, 3))
+    env._episode_step_limits = torch.tensor([9000, 18000])
+    terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
+    assert terminated.tolist() == [False, False]
+    assert truncated.tolist() == [True, False]
+    env.episode_length_buf[:] = torch.tensor([1, 18000])
+    terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
+    assert terminated.tolist() == [False, False]
+    assert truncated.tolist() == [False, True]
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])

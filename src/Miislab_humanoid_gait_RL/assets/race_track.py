@@ -31,6 +31,7 @@ class PillarShape(StrEnum):
 
 
 FENCE_INNER_OVERHANG_M = 0.005
+ALL_PILLAR_SIZE_M = 0.20
 
 
 # Counterclockwise top polygon, followed by its lower four vertices.
@@ -106,6 +107,7 @@ class RaceTrack:
         self.level = RaceLevel(level)
         self.width = width
         self.pillar_shape = PillarShape.SQUARE
+        self.all_pillars = False
         self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 50, RaceLevel.LEVEL3: 180}[self.level]
         if not all(math.isfinite(v) and v > 0 for v in (width, sprint_length, oval_length)):
             raise ValueError("Track dimensions must be finite and positive")
@@ -278,7 +280,7 @@ class RaceTrack:
         for panel, (a, b) in enumerate(zip(self._panel_breaks[:-1], self._panel_breaks[1:], strict=True)):
             material = "road"
             terrain = None
-            if complex_track:
+            if complex_track and not self.all_pillars:
                 midpoint = (a + b) / 2
                 for (entry, exit), bend_material in zip(self.surface_bends, BEND_MATERIALS, strict=True):
                     if entry <= midpoint < exit:
@@ -351,7 +353,12 @@ class RaceTrack:
                     bottom=0.041,
                     collision=False,
                 )
-        if complex_track:
+        if self.all_pillars:
+            for stations, rows in self.pillar_sections:
+                for station, offsets in zip(stations, rows, strict=True):
+                    for offset in offsets:
+                        pieces.append(self._pillar(f"Pillar_{len(pieces)}", station, offset, ALL_PILLAR_SIZE_M))
+        elif complex_track:
             for starts, rows in self.pillar_sections:
                 for s, offsets in zip(starts, rows, strict=True):
                     size = min(0.20 if len(offsets) == 3 else self.pillar_depth, self.width * 0.16)
@@ -385,7 +392,13 @@ class RaceTrack:
             add("Start", -0.10, 0.0, -half, half, 0.046, "white", bottom=0.044, collision=False)
         return pieces
 
-    def usd_path(self, *, swap_bend_materials: bool = False, prioritize_friction: bool = False):
+    def usd_path(
+        self,
+        *,
+        swap_bend_materials: bool = False,
+        prioritize_friction: bool = False,
+        collision_shape_count: int | None = None,
+    ):
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
         stage = Usd.Stage.CreateInMemory()
@@ -432,9 +445,25 @@ class RaceTrack:
                     # friction from the higher-priority geom when a foot touches the road.
                     mesh.GetPrim().CreateAttribute("mjc:priority", Sdf.ValueTypeNames.Int).Set(1)
         for material, parts in visuals.items():
-            if parts:
-                vertices, indices = combine_piece_meshes(parts)
-                make_mesh("Visual_" + material, vertices, indices, material)
+            # Preserve the visual shape count when the two bend materials become ordinary road.
+            batches = [parts[slot::3] for slot in range(3)] if self.all_pillars and material == "road" else [parts]
+            for slot, batch in enumerate(batches):
+                if batch:
+                    vertices, indices = combine_piece_meshes(batch)
+                    suffix = f"_{slot}" if slot else ""
+                    make_mesh("Visual_" + material + suffix, vertices, indices, material)
+
+        if collision_shape_count is not None:
+            padding = collision_shape_count - sum(part.collision for part in self.pieces)
+            if padding < 0:
+                raise ValueError("The all-pillar prototype exceeds the original collision shape count")
+            pad_vertices = self.strip("Padding", 0.0, 0.01, -0.005, 0.005, 0.01, "road").vertices
+            for index in range(padding):
+                # Newton's batched articulation view needs a uniform shape stride.
+                slot, _ = make_mesh(f"PhysicsPadding_{index}", pad_vertices, np.asarray(FACES), "road")
+                slot.CreatePurposeAttr(UsdGeom.Tokens.guide)
+                slot.MakeInvisible()
+                UsdPhysics.CollisionAPI.Apply(slot.GetPrim()).CreateCollisionEnabledAttr(False)
         content = stage.GetRootLayer().ExportToString().encode()
         cache = Path(tempfile.gettempdir()) / "miislab_race_tracks"
         cache.mkdir(exist_ok=True)

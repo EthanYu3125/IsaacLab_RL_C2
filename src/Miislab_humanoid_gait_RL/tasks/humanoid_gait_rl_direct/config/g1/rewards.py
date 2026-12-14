@@ -59,9 +59,9 @@ class RewardsCfg:
     feet_air_time = 0.25
     feet_slide = -0.3
     feet_toe_out_l2 = -0.05
-    feet_toe_first_l2 = -7.5
-    upright_height = 3.0
-    knee_ground_contact = -8.0
+    feet_toe_first_l2 = -25
+    upright_height = 10.0
+    knee_ground_contact = -20.0
 
     # Weights for progress per meter, event bonuses, and penalties per second.
     forward_progress = 6
