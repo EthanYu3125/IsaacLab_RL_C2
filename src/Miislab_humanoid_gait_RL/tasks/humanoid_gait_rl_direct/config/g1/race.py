@@ -64,7 +64,6 @@ class RaceProgress:
         prototypes = {track: index for index, track in enumerate(dict.fromkeys(world_tracks))}
         self._world_ids = torch.arange(len(world_tracks), device=self.center.device)
         layout_ids = self._world_ids.new_tensor([prototypes[track] for track in world_tracks])
-        max_approaches = max(len(track.pillar_section_bounds) + len(track.surface_bends) for track in prototypes)
         bounds_by_layout, pillars_by_layout, approaches_by_layout, profiles = [], [], [], []
         reverse = (-torch.arange(len(self.center), device=self.center.device)) % len(self.center)
         for track in prototypes:
@@ -73,11 +72,7 @@ class RaceProgress:
             bounds_by_layout.append(np.stack([bounds, track.length - bounds[:, ::-1]]))
             pillars_by_layout.append(np.arange(len(bounds)) >= len(ordinary))
             approaches = np.vstack([track.pillar_section_bounds, track.surface_bends])
-            entries = np.stack([approaches[:, 0], track.length - approaches[:, 1]])
-            # Padding lies outside the approach window in both directions.
-            approaches_by_layout.append(
-                np.pad(entries, ((0, 0), (0, max_approaches - len(approaches))), constant_values=-track.length)
-            )
+            approaches_by_layout.append(np.stack([approaches[:, 0], track.length - approaches[:, 1]]))
             profile = self._speed_profile(speed, track)
             profiles.append(torch.stack([profile, profile[reverse]]))
 

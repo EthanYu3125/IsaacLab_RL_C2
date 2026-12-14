@@ -62,12 +62,6 @@ TRACK_VARIATION = 0.20
 WIDTH_MULTIPLIERS = (0.8, 0.9, 1.0, 1.1, 1.2)
 
 
-def track_material(material: str, swap_bend_materials: bool) -> str:
-    if swap_bend_materials and material in BEND_MATERIALS:
-        return "dirt" if material == "mud" else "mud"
-    return material
-
-
 @dataclass(frozen=True)
 class Piece:
     name: str
@@ -395,7 +389,6 @@ class RaceTrack:
     def usd_path(
         self,
         *,
-        swap_bend_materials: bool = False,
         prioritize_friction: bool = False,
         collision_shape_count: int | None = None,
     ):
@@ -432,7 +425,7 @@ class RaceTrack:
 
         visuals = {name: [] for name in materials}
         for part in self.pieces:
-            material = track_material(part.material, swap_bend_materials)
+            material = part.material
             visuals[material].append(part)
             if part.collision:
                 mesh, binding = make_mesh(part.name, part.vertices, part.faces, material)
@@ -441,29 +434,25 @@ class RaceTrack:
                 UsdPhysics.MeshCollisionAPI.Apply(mesh.GetPrim()).CreateApproximationAttr("convexHull")
                 binding.Bind(materials[material], materialPurpose="physics")
                 if prioritize_friction or material in BEND_MATERIALS:
-                    # Both layouts retain the same priority at each collider. MuJoCo takes
-                    # friction from the higher-priority geom when a foot touches the road.
+                    # MuJoCo takes friction from the higher-priority geom in a contact pair.
                     mesh.GetPrim().CreateAttribute("mjc:priority", Sdf.ValueTypeNames.Int).Set(1)
         for material, parts in visuals.items():
-            # Preserve the visual shape count when the two bend materials become ordinary road.
-            batches = [parts[slot::3] for slot in range(3)] if self.all_pillars and material == "road" else [parts]
-            for slot, batch in enumerate(batches):
-                if batch:
-                    vertices, indices = combine_piece_meshes(batch)
-                    suffix = f"_{slot}" if slot else ""
-                    make_mesh("Visual_" + material + suffix, vertices, indices, material)
+            if parts:
+                vertices, indices = combine_piece_meshes(parts)
+                make_mesh("Visual_" + material, vertices, indices, material)
 
         if collision_shape_count is not None:
             padding = collision_shape_count - sum(part.collision for part in self.pieces)
             if padding < 0:
-                raise ValueError("The all-pillar prototype exceeds the original collision shape count")
-            pad_vertices = self.strip("Padding", 0.0, 0.01, -0.005, 0.005, 0.01, "road").vertices
-            for index in range(padding):
-                # Newton's batched articulation view needs a uniform shape stride.
-                slot, _ = make_mesh(f"PhysicsPadding_{index}", pad_vertices, np.asarray(FACES), "road")
-                slot.CreatePurposeAttr(UsdGeom.Tokens.guide)
-                slot.MakeInvisible()
-                UsdPhysics.CollisionAPI.Apply(slot.GetPrim()).CreateCollisionEnabledAttr(False)
+                raise ValueError("The collision slot count is smaller than the track's shape count")
+            if padding:
+                pad_vertices = self.strip("Padding", 0.0, 0.01, -0.005, 0.005, 0.01, "road").vertices
+                for index in range(padding):
+                    # Newton's batched articulation view needs a uniform shape stride.
+                    slot, _ = make_mesh(f"PhysicsPadding_{index}", pad_vertices, np.asarray(FACES), "road")
+                    slot.CreatePurposeAttr(UsdGeom.Tokens.guide)
+                    slot.MakeInvisible()
+                    UsdPhysics.CollisionAPI.Apply(slot.GetPrim()).CreateCollisionEnabledAttr(False)
         content = stage.GetRootLayer().ExportToString().encode()
         cache = Path(tempfile.gettempdir()) / "miislab_race_tracks"
         cache.mkdir(exist_ok=True)

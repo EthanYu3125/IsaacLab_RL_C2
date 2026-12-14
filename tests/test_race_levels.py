@@ -49,14 +49,12 @@ def test_play_mode_shows_all_environments_and_enables_outcome_report():
     assert cfg.level3_speed_randomization
     assert cfg.pillar_layout_randomization
     assert cfg.pillar_shape_randomization
-    assert cfg.level3_all_pillar_mix
     assert cfg.flat_ground_pushes
     assert cfg.sim.default_visualizer_cfg.max_visible_envs == 1
     cfg.play_mode()
     assert not cfg.level3_speed_randomization
     assert not cfg.pillar_layout_randomization
     assert not cfg.pillar_shape_randomization
-    assert not cfg.level3_all_pillar_mix
     assert not cfg.flat_ground_pushes
     assert cfg.scene.num_envs == 128
     assert cfg.sim.default_visualizer_cfg.max_visible_envs is None
@@ -351,77 +349,46 @@ def test_level3_bend_approach_uses_entry_for_each_direction(bend):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("count", [1, 4, 5])
-def test_level3_assigns_alternating_bend_material_layouts(count):
+@pytest.mark.parametrize("count", [1, 4])
+def test_level3_play_uses_one_fixed_all_pillar_layout(count):
     track = RaceTrack(RaceLevel.LEVEL3)
     cfg = HumanoidGaitRlEnvCfg()
+    cfg.seed = 2026
     cfg.scene.num_envs = count
     cfg.play_mode()
-    cfg.configure_race(track)
+    layouts = cfg.configure_race(track)
+    ((path, variant),) = layouts.items()
+    assert cfg.episode_length_s == 360
     assert cfg.sim.physics.solver_cfg.use_mujoco_contacts
-    spawn = cfg.scene.race_track.spawn
-    if count == 1:
-        assert spawn.usd_path == track.usd_path()
-        return
-    assert [asset.usd_path for asset in spawn.assets_cfg] == [
-        track.usd_path(),
-        track.usd_path(swap_bend_materials=True),
-    ]
-    layout = cfg.scene.clone_cfg.clone_strategy(np.ones(2), count)
-    np.testing.assert_array_equal(layout, np.arange(count) % 2)
-
-
-@pytest.mark.parametrize("randomize_width", [False, True])
-def test_training_swaps_complementary_small_pillar_layouts(monkeypatch, randomize_width):
-    def asset_path(track, *, swap_bend_materials, prioritize_friction):
-        choices = tuple(len(rows[0]) for _, rows in track.pillar_sections[1:])
-        return f"track-{track.width}-{choices}-{track.pillar_shape}-{swap_bend_materials}.usda"
-
-    monkeypatch.setattr(RaceTrack, "usd_path", asset_path)
-    monkeypatch.setattr(np.random, "randint", np.random.default_rng(42).integers)
-    track = RaceTrack(RaceLevel.LEVEL3)
-    cfg = HumanoidGaitRlEnvCfg()
-    cfg.track_width_randomization = randomize_width
-    cfg.level3_all_pillar_mix = False
-    cfg.scene.num_envs = 4000
-    layouts = list(cfg.configure_race(track).values())
-    assert len(layouts) == (80 if randomize_width else 16)
-    assert not cfg.sim.physics.solver_cfg.use_mujoco_contacts
-    choices = cfg.scene.clone_cfg.clone_strategy(np.ones(len(layouts)), cfg.scene.num_envs)
-    np.testing.assert_array_equal(choices % 2, np.arange(cfg.scene.num_envs) % 2)
-    assert (np.bincount(choices, minlength=len(layouts)) > 0).all()
-    assert {t.pillar_shape for t, _ in layouts} == set(PillarShape)
-    assert {tuple(tuple(map(len, rows)) for _, rows in t.pillar_sections[1:]) for t, _ in layouts} == {
-        ((3, 2, 1), (1, 2, 3)),
-        ((1, 2, 3), (3, 2, 1)),
-    }
+    assert cfg.scene.race_track.spawn.usd_path == path
+    assert path == make_all_pillar_track(track, 42).usd_path()
+    assert len(variant.pillar_sections) == 10
+    assert variant.pillar_shape == PillarShape.SQUARE
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("count", [1, 4, 5])
-def test_mixed_training_keeps_world_zero_original_and_splits_by_parity(monkeypatch, count):
-    def asset_path(track, *, swap_bend_materials=False, prioritize_friction=False, collision_shape_count=None):
+@pytest.mark.parametrize("count", [1, 5])
+def test_level3_training_uses_only_seeded_all_pillar_layouts(monkeypatch, count):
+    def asset_path(track, *, prioritize_friction=False, collision_shape_count=None):
+        counts.append(collision_shape_count)
         positions = tuple(tuple(stations) for stations, _ in track.pillar_sections)
-        return f"track-{track.all_pillars}-{positions}-{swap_bend_materials}.usda"
+        return f"track-{track.pillar_shape}-{positions}.usda"
 
+    counts = []
     monkeypatch.setattr(RaceTrack, "usd_path", asset_path)
     cfg = HumanoidGaitRlEnvCfg()
     cfg.seed = 42
     cfg.scene.num_envs = count
     cfg.track_width_randomization = False
-    cfg.pillar_layout_randomization = False
-    cfg.pillar_shape_randomization = False
-    variants = list(cfg.configure_race(RaceTrack(RaceLevel.LEVEL3)).values())
-    if count == 1:
-        assert len(variants) == 1 and not variants[0][0].all_pillars
-        assert cfg.episode_length_s == 180
-        return
-    assert len(variants) == 4
+    layouts = cfg.configure_race(RaceTrack(RaceLevel.LEVEL3))
+    assert len(layouts) == 8
     assert cfg.episode_length_s == 360
     assert not cfg.sim.physics.solver_cfg.use_mujoco_contacts
-    indices = cfg.scene.clone_cfg.clone_strategy(np.ones(len(variants)), count)
-    assert [variants[i][0].all_pillars for i in indices] == [i % 2 == 1 for i in range(count)]
-    assert [variants[i][1] for i in indices[::2]] == [i % 2 == 1 for i in range((count + 1) // 2)]
+    assert all(variant.all_pillars and len(variant.pillar_sections) == 10 for variant in layouts.values())
+    assert {variant.pillar_shape for variant in layouts.values()} == set(PillarShape)
+    assert set(counts) == {max(sum(part.collision for part in variant.pieces) for variant in layouts.values())}
+    indices = cfg.scene.clone_cfg.clone_strategy(np.ones(len(layouts)), count)
+    assert indices.shape == (count,) and ((indices >= 0) & (indices < len(layouts))).all()
 
 
 @pytest.mark.unit
@@ -471,42 +438,45 @@ def test_all_pillar_course_preserves_clearance_at_the_minimum_random_spacing():
     assert _has_clear_passage(variant, corridor_offset)
 
 
-def test_mixed_prototype_collision_padding_is_invisible_and_disabled():
-    original = RaceTrack(RaceLevel.LEVEL3)
-    variant = make_all_pillar_track(original, 42)
-    count = sum(part.collision for part in original.pieces)
-    stage = Usd.Stage.Open(variant.usd_path(collision_shape_count=count))
+def test_all_pillar_collision_padding_uses_the_largest_variant():
+    base = RaceTrack(RaceLevel.LEVEL3)
+    layouts = [make_all_pillar_track(base, seed) for seed in (42, 43)]
+    small, large = sorted(layouts, key=lambda layout: sum(part.collision for part in layout.pieces))
+    count = sum(part.collision for part in large.pieces)
+    stage = Usd.Stage.Open(small.usd_path(collision_shape_count=count))
     pads = [prim for prim in stage.Traverse() if prim.GetName().startswith("PhysicsPadding_")]
-    assert len(pads) + sum(part.collision for part in variant.pieces) == count
+    assert len(pads) + sum(part.collision for part in small.pieces) == count
     assert pads and all(not UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get() for prim in pads)
     assert all(UsdGeom.Imageable(prim).ComputeVisibility() == UsdGeom.Tokens.invisible for prim in pads)
+    largest_stage = Usd.Stage.Open(large.usd_path(collision_shape_count=count))
+    assert not any(prim.GetName().startswith("PhysicsPadding_") for prim in largest_stage.Traverse())
 
 
 @pytest.mark.unit
-def test_mixed_worlds_use_own_speed_pillar_mask_and_pass_rewards_in_both_directions():
-    standard = RaceTrack(RaceLevel.LEVEL3)
-    variant = make_all_pillar_track(standard, 42)
-    race = RaceProgress(standard, 4, "cpu", world_tracks=[standard, variant] * 2)
-    midpoint = np.mean(standard.raised_sections["Hill"])
-    travel = torch.tensor([midpoint, midpoint, standard.length - midpoint, standard.length - midpoint])
-    race.gate.copy_((travel / standard.length * len(race.gates)).floor().long())
-    point, normal = standard.frame(midpoint)
-    xy = torch.from_numpy(point.astype(np.float32)).expand(4, -1)
-    yaw = math.atan2(-normal[0], normal[1])
-    commands = race.commands(xy, torch.tensor([yaw, yaw, yaw + math.pi, yaw + math.pi]))
-    torch.testing.assert_close(commands[:, 0], torch.tensor([1.8, 0.5, 1.8, 0.5]))
+def test_all_pillar_layouts_award_each_section_in_both_directions():
+    base = RaceTrack(RaceLevel.LEVEL3)
+    variants = [make_all_pillar_track(base, seed) for seed in (42, 43)]
+    race = RaceProgress(variants[0], 4, "cpu", world_tracks=variants * 2)
+    midpoints = [np.mean(variant.pillar_section_bounds[0]) for variant in variants]
+    travel = torch.tensor([*midpoints, *(base.length - station for station in midpoints)])
+    race.gate.copy_((travel / base.length * len(race.gates)).floor().long())
+    frames = [base.frame(station) for station in midpoints * 2]
+    xy = torch.as_tensor(np.stack([point for point, _ in frames]), dtype=torch.float32)
+    yaw = torch.tensor([math.atan2(-normal[0], normal[1]) for _, normal in frames], dtype=torch.float32)
+    yaw[2:] += math.pi
+    torch.testing.assert_close(race.commands(xy, yaw)[:, 0], torch.full((4,), 0.5))
     race.update(xy)
-    assert race.in_pillars.tolist() == [False, True, False, True]
+    assert race.in_pillars.all()
     assert not race.on_flat_road().any()
 
     race.reset(torch.arange(4))
     totals = torch.zeros((2, 4), dtype=torch.long)
-    for station in np.linspace(0.0, standard.length, 720):
-        forward = standard.frame(station)[0]
-        reverse = standard.frame(-station)[0]
+    for station in np.linspace(0.0, base.length, 720):
+        forward = base.frame(station)[0]
+        reverse = base.frame(-station)[0]
         race.update(torch.as_tensor(np.stack([forward, forward, reverse, reverse]), dtype=torch.float32))
         totals += torch.stack([race.terrain_passes, race.pillar_passed])
-    assert totals.tolist() == [[7, 0, 7, 0], [3, 10, 3, 10]]
+    assert totals.tolist() == [[0, 0, 0, 0], [10, 10, 10, 10]]
 
 
 @pytest.mark.unit
@@ -837,38 +807,26 @@ def test_circuit_progress_does_not_credit_backtracking_or_reentry(level):
 
 
 @pytest.mark.parametrize("shape", list(PillarShape))
-def test_obstacles_and_friction_are_in_collision_asset(shape):
-    track = RaceTrack(RaceLevel.LEVEL3).with_pillar_shape(shape)
-    cfg = HumanoidGaitRlEnvCfg()
-    cfg.play_mode()
-    cfg.configure_race(track)
-    assert cfg.episode_length_s == 180
-    assert cfg.scene.pillar_contact.filter_shape_prim_expr == ["{ENV_REGEX_NS}/RaceTrack/Pillar_.*"]
-    assert cfg.scene.pillar_contact.prim_path == cfg.scene.fence_contact.prim_path
-    stage = Usd.Stage.Open(track.usd_path())
+def test_all_pillars_and_road_friction_are_in_collision_asset(shape):
+    base = RaceTrack(RaceLevel.LEVEL3).with_pillar_shape(shape)
+    track = make_all_pillar_track(base, 42)
+    stage = Usd.Stage.Open(track.usd_path(prioritize_friction=True))
     parts = {p.name.split("_")[0] for p in track.pieces if p.collision}
-    assert {"Pillar", "Box", "Stair", "Rough", "Wave", "Hill", "Fence"} <= parts
+    assert parts == {"Pillar", "Surface", "Fence"}
     pillars = [p for p in track.pieces if p.name.startswith("Pillar")]
-    assert len(pillars) == 21
+    assert len(pillars) == sum(len(row) for _, rows in track.pillar_sections for row in rows)
     vertex_counts = {PillarShape.SQUARE: 8, PillarShape.CIRCLE: 32, PillarShape.TRIANGLE: 6, PillarShape.HEXAGON: 12}
     for pillar in pillars:
         prim = stage.GetPrimAtPath(f"/RaceTrack/{pillar.name}")
         assert prim.HasAPI(UsdPhysics.CollisionAPI)
         assert len(pillar.vertices) == vertex_counts[shape]
         np.testing.assert_allclose(np.asarray(UsdGeom.Mesh(prim).GetPointsAttr().Get()), pillar.vertices, atol=1e-5)
-    swapped = Usd.Stage.Open(track.usd_path(swap_bend_materials=True))
-    for material, friction, other in (("mud", 0.5, 1.5), ("dirt", 1.5, 0.5), ("road", 1.0, 1.0)):
-        part = next(p for p in track.pieces if p.material == material and p.collision)
-        path = "/RaceTrack/" + part.name
-        points = UsdGeom.Mesh(stage.GetPrimAtPath(path)).GetPointsAttr().Get()
-        assert len(points) == 8
-        for layout, expected in ((stage, friction), (swapped, other)):
-            prim = layout.GetPrimAtPath(path)
-            assert prim.HasAPI(UsdPhysics.CollisionAPI)
-            assert UsdGeom.Mesh(prim).GetPointsAttr().Get() == points
-            bound, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial("physics")
-            physics = UsdPhysics.MaterialAPI(bound.GetPrim())
-            assert physics.GetStaticFrictionAttr().Get() == pytest.approx(expected)
-            assert physics.GetDynamicFrictionAttr().Get() == pytest.approx(expected)
-            if material != "road":
-                assert prim.GetAttribute("mjc:priority").Get() == 1
+    for prefix in ("Surface_", "Pillar_"):
+        part = next(p for p in track.pieces if p.name.startswith(prefix) and p.collision)
+        prim = stage.GetPrimAtPath("/RaceTrack/" + part.name)
+        assert prim.HasAPI(UsdPhysics.CollisionAPI)
+        bound, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial("physics")
+        physics = UsdPhysics.MaterialAPI(bound.GetPrim())
+        assert physics.GetStaticFrictionAttr().Get() == pytest.approx(1.0)
+        assert physics.GetDynamicFrictionAttr().Get() == pytest.approx(1.0)
+        assert prim.GetAttribute("mjc:priority").Get() == 1

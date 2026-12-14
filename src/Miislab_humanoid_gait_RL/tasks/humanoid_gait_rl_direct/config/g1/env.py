@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import math
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
@@ -27,7 +26,6 @@ from Miislab_humanoid_gait_RL.assets.race_track import (
     RaceLevel,
     RaceTrack,
     combine_piece_meshes,
-    track_material,
 )
 
 from .height_scan import compute_track_heights
@@ -62,8 +60,8 @@ class PushRecovery:
 
 def world_track_layouts(
     plan: ClonePlan,
-    layouts: dict[str, tuple[RaceTrack, bool]],
-) -> list[tuple[RaceTrack, bool]]:
+    layouts: dict[str, RaceTrack],
+) -> list[RaceTrack]:
     """Select the same track assets as the physics cloner, in environment order."""
     assets = {}
     for index, cfg in enumerate(plan.asset_cfgs):
@@ -97,22 +95,17 @@ class HumanoidGaitRlEnv(DirectRLEnv):
     def __init__(self, cfg: HumanoidGaitRlEnvCfg, render_mode: str | None = None, **kwargs):
         self.track = RaceTrack(cfg.race_level, cfg.track_width, cfg.sprint_length, cfg.oval_length)
         layouts = cfg.configure_race(self.track)
-        mixed = any(track.all_pillars for track, _ in layouts.values())
-        with newton_builder_world_hook(_match_padding_shape_types) if mixed else nullcontext():
+        variable_pillars = self.track.level == RaceLevel.LEVEL3 and len(layouts) > 1
+        with newton_builder_world_hook(_match_padding_shape_types) if variable_pillars else nullcontext():
             super().__init__(cfg, render_mode, **kwargs)
-        world_layouts = (
+        world_tracks = (
             [next(iter(layouts.values()))] * self.num_envs
             if len(layouts) == 1
             else world_track_layouts(self.scene.clone_plan, layouts)
         )
-        world_tracks = [track for track, _ in world_layouts]
-        time_limits = [track.timeout for track in world_tracks]
-        self._episode_time_limits = self.episode_length_buf.new_tensor(time_limits)
-        self._episode_step_limits = self.episode_length_buf.new_tensor(
-            [math.ceil(timeout / self.step_dt) for timeout in time_limits]
-        )
+        self.track = world_tracks[0]
         if cfg.track_friction_randomization:
-            self._randomize_track_friction(world_layouts)
+            self._randomize_track_friction(world_tracks)
 
         self._robot, self._contact_sensor, self._height_scanner, self._terrain = [
             self.scene[name] for name in ("robot", "contact_forces", "height_scanner", "terrain")
@@ -157,14 +150,14 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
             self._previous_finish_xy = torch.zeros(self.num_envs, len(self._finish_bodies), 2, device=self.device)
         meshes = {}
-        for track, _ in world_layouts:
+        for track in world_tracks:
             if track not in meshes:
                 colliders = [p for p in track.pieces if p.collision]
                 vertices, faces = combine_piece_meshes(colliders)
                 meshes[track] = convert_to_warp_mesh(vertices, faces, self.device)
         self._track_meshes = tuple(meshes.values())
         self._track_mesh_ids = (
-            wp.array([meshes[track].id for track, _ in world_layouts], dtype=wp.uint64, device=self.device)
+            wp.array([meshes[track].id for track in world_tracks], dtype=wp.uint64, device=self.device)
             if len(meshes) > 1
             else None
         )
@@ -207,12 +200,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._error_vel_xy_sum = torch.zeros(self.num_envs, device=self.device)
         self._error_vel_yaw_sum = torch.zeros(self.num_envs, device=self.device)
 
-    def _randomize_track_friction(self, world_layouts: list[tuple[RaceTrack, bool]]) -> None:
+    def _randomize_track_friction(self, world_tracks: list[RaceTrack]) -> None:
         manager = self.sim.physics_manager
         model = manager.get_model()
         layout_parts = {
-            (track, swap): {part.name: track_material(part.material, swap) for part in track.pieces if part.collision}
-            for track, swap in dict.fromkeys(world_layouts)
+            track: {part.name: part.material for part in track.pieces if part.collision}
+            for track in dict.fromkeys(world_tracks)
         }
         materials = {
             name: i for i, name in enumerate(sorted({m for parts in layout_parts.values() for m in parts.values()}))
@@ -220,7 +213,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         layout_codes = {
             layout: {part: materials[m] for part, m in parts.items()} for layout, parts in layout_parts.items()
         }
-        world_codes = [layout_codes[layout] for layout in world_layouts]
+        world_codes = [layout_codes[track] for track in world_tracks]
         shape_ids, codes = [], []
         worlds = model.shape_world.numpy()
         for index, label in enumerate(model.shape_label):
@@ -350,7 +343,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         return reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        time_out = self.episode_length_buf >= self._episode_step_limits
+        time_out = self.episode_length_buf >= self.max_episode_length
         level = self.track.level
         data = self._robot.data
         contact = self._contact_sensor.data
@@ -490,9 +483,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # logging
         extras = dict()
         for key in self._episode_sums:
-            extras["Episode_Reward/" + key] = torch.mean(
-                self._episode_sums[key][env_ids] / self._episode_time_limits[env_ids]
-            )
+            extras["Episode_Reward/" + key] = self._episode_sums[key][env_ids].mean() / self.max_episode_length_s
             index_fill_(self._episode_sums[key], env_ids, 0.0)
         extras["Episode_Termination/failed"] = (self.reset_terminated[env_ids] & ~self._finished[env_ids]).sum()
         extras["Episode_Termination/finished"] = self._finished[env_ids].sum()

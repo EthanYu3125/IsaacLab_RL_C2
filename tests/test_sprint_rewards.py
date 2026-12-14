@@ -8,6 +8,7 @@ import torch
 
 from isaaclab.utils.math import quat_from_euler_xyz
 
+from Miislab_humanoid_gait_RL.assets.pillar_course import make_all_pillar_track
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv, PushRecovery
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
@@ -60,8 +61,6 @@ def add_neutral_gait_state(env, forces):
         data.body_quat_w.torch = data.body_quat_w.torch.expand(-1, 3, -1).clone()
     if not hasattr(env, "episode_length_buf"):
         env.episode_length_buf = torch.ones(count, dtype=torch.long)
-    if hasattr(env, "max_episode_length"):
-        env._episode_step_limits = torch.full_like(env.episode_length_buf, env.max_episode_length)
     if isinstance(env.race, SimpleNamespace):
         env.race.terrain_passes = torch.zeros(count, dtype=torch.long)
         env.race.pillar_passed = torch.zeros(count, dtype=torch.bool)
@@ -796,8 +795,8 @@ def test_sprint_pays_fixed_finish_once_and_prioritizes_failures(finish_time):
     assert env._knee_on_ground[3] and not env._touchdowns.support[3].any()
 
 
-def test_mixed_worlds_truncate_at_their_own_time_limits():
-    track = RaceTrack(RaceLevel.LEVEL3)
+def test_all_pillar_worlds_share_the_360_second_timeout():
+    track = make_all_pillar_track(RaceTrack(RaceLevel.LEVEL3), 42)
     fence = torch.zeros(2, 3, 3, 1, 3)
     env = SimpleNamespace(
         track=track,
@@ -825,14 +824,16 @@ def test_mixed_worlds_truncate_at_their_own_time_limits():
         },
     )
     add_neutral_gait_state(env, torch.zeros(2, 3, 3, 3))
-    env._episode_step_limits = torch.tensor([9000, 18000])
     terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
     assert terminated.tolist() == [False, False]
-    assert truncated.tolist() == [True, False]
-    env.episode_length_buf[:] = torch.tensor([1, 18000])
+    assert truncated.tolist() == [False, False]
+    env.episode_length_buf[:] = torch.tensor([17999, 18000])
     terminated, truncated = HumanoidGaitRlEnv._get_dones(env)
     assert terminated.tolist() == [False, False]
     assert truncated.tolist() == [False, True]
+    env.episode_length_buf[:] = 18000
+    _, truncated = HumanoidGaitRlEnv._get_dones(env)
+    assert truncated.tolist() == [True, True]
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
