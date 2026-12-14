@@ -5,6 +5,10 @@ import math
 import numpy as np
 import torch
 
+STATIONARY_RADIUS_M = 0.30
+STATIONARY_TIMEOUT_S = 3.0
+CENTERLINE_COMMAND_DEADBAND_M = 0.50
+
 
 class RaceProgress:
     def __init__(self, track, count, device, speed=0.0, *, randomize_speed=False, lane_widths=None):
@@ -17,6 +21,8 @@ class RaceProgress:
         self.center = torch.as_tensor(track.center[:-1].copy(), device=device, dtype=torch.float32)
         self.ds = track.stations[1]
         self.previous = torch.zeros((count, 2), device=device)
+        self._stationary_anchor = torch.zeros_like(self.previous)
+        self._stationary_steps = torch.zeros(count, device=device, dtype=torch.long)
         self.half_widths = (
             self.previous.new_full((count,), track.width / 2)
             if lane_widths is None
@@ -68,37 +74,37 @@ class RaceProgress:
 
     def _speed_profile(self, speed):
         track = self.track
-        # Curvature caps leave margin under the yaw-rate limit. Scale straight speed
-        # until the ideal travel time leaves 10% of the reference time for startup.
         tangent = np.gradient(track.center, axis=0)
         angle = np.unwrap(np.arctan2(tangent[:, 1], tangent[:, 0]))
         curvature = np.abs(np.gradient(angle, self.ds))[:-1]
-        cap = 0.88 / np.maximum(curvature, 0.001)
-        factor = np.ones_like(cap)
-        if track.level.value == "LEVEL3":
+        if self._level3:
+            # Final nominal commands in m/s, including the 35% reduction.
             stations = track.stations[:-1]
+            profile = np.where(curvature >= 0.15, 0.611024, 2.160969)
+            for (entry, exit), bend_speed in zip(track.surface_bends, (0.880505, 1.620727), strict=True):
+                profile[(stations >= entry) & (stations < exit)] = bend_speed
             entries, exits = track.pillar_section_bounds.T
             pillars = ((stations[:, None] >= entries) & (stations[:, None] <= exits)).any(axis=1)
-            factor[pillars] = 0.65
+            profile[pillars] = 0.702315
+            return self.center.new_tensor(profile)
+
+        # Leave margin under the yaw-rate limit and allow 10% of the reference time for startup.
+        cap = 0.88 / np.maximum(curvature, 0.001)
         # Keep command pacing independent of the episode time limits.
-        pace_time = {"LEVEL1": 10.0, "LEVEL2": 25.0, "LEVEL3": 40.0}[track.level.value]
+        pace_time = 25.0 if self.closed else 10.0
         travel_budget = 0.9 * pace_time
         cruise = track.length / travel_budget
         for _ in range(120):
-            if np.sum(self.ds / np.minimum(cruise * factor, cap)) <= travel_budget:
+            if np.sum(self.ds / np.minimum(cruise, cap)) <= travel_budget:
                 break
             cruise *= 1.04
         if not self.closed:
             cruise *= 1.05
-        profile = np.minimum((speed or cruise) * factor, cap)
+        profile = np.minimum(speed or cruise, cap)
         if track.level.value == "LEVEL2":
             # The semicircles extend beyond the ends of the two straight sections.
             on_bend = np.abs(track.center[:-1, 0]) > track.oval_radius
             profile *= np.where(on_bend, 0.75, 1.25)
-        elif track.level.value == "LEVEL3":
-            entries, exits = track.surface_bends.T
-            surfaced_bend = ((stations[:, None] >= entries) & (stations[:, None] < exits)).any(axis=1)
-            profile *= np.where(pillars, 0.50, np.where((curvature >= 0.15) | surfaced_bend, 0.75, 1.0))
         return self.center.new_tensor(profile)
 
     def _prepare_lap_routes(self, gates):
@@ -139,8 +145,10 @@ class RaceProgress:
         self._on_course = torch.ones_like(self.gate, dtype=torch.bool)
         self.course_tangent = self._segment_tangent[self._route, 0]
 
-    def reset(self, ids):
+    def reset(self, ids, *, spawn_xy=None):
         self.previous[ids] = 0
+        self._stationary_anchor[ids] = 0 if spawn_xy is None else spawn_xy
+        self._stationary_steps[ids] = 0
         self.gate[ids] = 0
         self.farthest_progress[ids] = 0
         self.forward_progress[ids] = 0
@@ -158,6 +166,14 @@ class RaceProgress:
             self.course_tangent[ids] = self._segment_tangent[self._route[ids], 0]
         if self._randomize_speed:
             self.speed_scale[ids] = self.speed_scale.new_empty(len(ids)).uniform_(0.6, 1.4)
+
+    def stationary_timeout(self, xy: torch.Tensor, fallen: torch.Tensor, step_dt: float) -> torch.Tensor:
+        """Check continuous time within a fixed horizontal radius while upright."""
+        distance_sq = (xy - self._stationary_anchor).square().sum(dim=1)
+        stayed = (distance_sq <= STATIONARY_RADIUS_M**2) & ~fallen
+        self._stationary_anchor.copy_(torch.where(stayed[:, None], self._stationary_anchor, xy))
+        self._stationary_steps.copy_(torch.where(stayed, self._stationary_steps + 1, 0))
+        return self._stationary_steps > math.floor(STATIONARY_TIMEOUT_S / step_dt)
 
     def _record_progress(self, station, eligible):
         station = torch.where(station.isfinite(), station.clamp(0.0, self.track.length), self.farthest_progress)
@@ -242,35 +258,37 @@ class RaceProgress:
             x, y = xy.unbind(dim=1)
             before_finish = x < self.track.length
             target_x = (x + 1.5).clamp(0.0, self.track.length)
-            target_yaw = torch.where(before_finish, torch.atan2(-y, target_x - x), 0.0)
+            steering_x = torch.where(before_finish, target_x - x, 1.0)
+            steering_y = tangent_y = torch.zeros_like(x)
+            tangent_x = torch.ones_like(x)
             speed = self.speed[0]
             lateral_error = torch.where(before_finish, -y, 0.0)
-            lateral_projection = yaw.cos()
         else:
             # Search only near the next ordered gate to avoid switching to an adjacent lane.
             candidates = self._nearby_indices[self.gate]
             i = (self._route_centers[self._route[:, None], candidates] - xy[:, None, :]).square().sum(-1).argmin(1)
             nearest = candidates.gather(1, i[:, None]).flatten()
             lookahead = (nearest + round(1.5 / self.ds)) % len(self.center)
-            delta = self._route_centers[self._route, lookahead] - xy
-            target_yaw = torch.atan2(delta[:, 1], delta[:, 0])
-            center_dx, center_dy = (self._route_centers[self._route, nearest] - xy).unbind(dim=1)
+            nearest_center = self._route_centers[self._route, nearest]
+            steering_x, steering_y = (self._route_centers[self._route, lookahead] - nearest_center).unbind(dim=1)
+            center_dx, center_dy = (nearest_center - xy).unbind(dim=1)
             tangent_x, tangent_y = self._segment_tangent[self._route, nearest].unbind(dim=1)
             lateral_error = tangent_x * center_dy - tangent_y * center_dx
-            # Project the course normal onto the robot's left axis, in the yaw frame.
-            lateral_projection = tangent_x * yaw.cos() + tangent_y * yaw.sin()
             speed = self._route_speeds[self._route, nearest]
             if self._level3:
                 speed = self._section_approach_speed(xy, nearest, speed)
         if self._randomize_speed:
             speed = speed * self.speed_scale
+        # Steer along the course inside the deadband. Correct only the lateral excess beyond it.
+        correction = (lateral_error.abs() - CENTERLINE_COMMAND_DEADBAND_M).clamp_min(0.0) * lateral_error.sign()
+        target_yaw = torch.atan2(steering_y + tangent_x * correction, steering_x - tangent_y * correction)
         error = target_yaw - yaw
         error = torch.atan2(error.sin(), error.cos())
         aligned = error.abs() < 1.0
         cmd[:, 0] = speed * aligned
-        # Correct lateral drift outside a 0.10 m deadband, capped at 0.40 m/s.
-        lateral_speed = 0.8 * (lateral_error.abs() - 0.10).clamp_min(0.0)
-        cmd[:, 1] = lateral_speed.clamp_max(0.40) * lateral_error.sign() * lateral_projection * aligned
+        # Project the inward lateral speed onto the robot's left axis, in the yaw frame.
+        lateral_projection = tangent_x * yaw.cos() + tangent_y * yaw.sin()
+        cmd[:, 1] = (0.8 * correction).clamp(-0.40, 0.40) * lateral_projection * aligned
         cmd[:, 2] = (2 * error).clamp(-1, 1)
         return cmd
 
@@ -285,7 +303,7 @@ class RaceProgress:
         closest = distance_sq.argmin(dim=1, keepdim=True)
         station = ((segments + fraction).gather(1, closest).squeeze(1) * self.ds) % self.track.length
         remaining = self._section_entries[self._route] - station[:, None]
-        approach_distance = 3.0
+        approach_distance = 1.5
         blend = (1.0 - remaining / approach_distance).clamp(0.0, 1.0)
         speed = speed[:, None]
         ramp = torch.lerp(speed, self._section_entry_speeds[self._route], blend)

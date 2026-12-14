@@ -8,7 +8,7 @@ import torch
 from isaaclab.envs import DirectRLEnv
 
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
-from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv, PushRecovery
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env_cfg import HumanoidGaitRlEnvCfg
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.touchdown import AlternatingTouchdowns
@@ -35,6 +35,8 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     env._new_obstacle_collision = torch.ones(3, dtype=torch.bool)
     env._centerline_deviation = torch.ones(3)
     env._push_force_w = torch.ones(3, 1, 3)
+    env._push_recovery = PushRecovery(3, "cpu")
+    env._push_recovery.remaining.fill_(3)
     env._failure_active = torch.ones(3, dtype=torch.bool)
     env._fence_contact_active = torch.ones(3, dtype=torch.bool)
     env._pillar_contact_active = torch.ones(3, dtype=torch.bool)
@@ -47,6 +49,7 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     env._touchdowns = AlternatingTouchdowns(3, "cpu")
     env._touchdowns.support.fill_(True)
     env._touchdowns.double_support_steps.fill_(11)
+    env._touchdowns.same_lead_steps.fill_(40)
     origins = torch.tensor([[0.0, 0.0, 0.0], [10.0, -10.0, 0.0], [20.0, -10.0, 0.0]])
     env._terrain = SimpleNamespace(env_origins=origins)
 
@@ -104,9 +107,11 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     assert env._previous_finish_xy.bool().any(dim=(1, 2)).tolist() == expected_contact
     assert env._touchdowns.support.all(dim=1).tolist() == [False, True, False]
     assert env._touchdowns.double_support_steps.tolist() == [0, 11, 0]
+    assert env._touchdowns.same_lead_steps.tolist() == [0, 40, 0]
     assert env._failure_active.tolist() == [False, True, False]
     assert env._fence_contact_active.tolist() == [False, True, False]
     assert env._pillar_contact_active.tolist() == [False, True, False]
     assert env._push_force_w.bool().any(dim=(1, 2)).tolist() == [False, True, False]
+    assert env._push_recovery.remaining.tolist() == [0, 3, 0]
     if level == RaceLevel.LEVEL3:
         assert env._fallen_steps.tolist() == [0, 49, 0]

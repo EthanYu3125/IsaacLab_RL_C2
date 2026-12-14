@@ -7,6 +7,7 @@ import warp as wp
 
 from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
 
+from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.height_scan import compute_track_heights
 
 
@@ -48,3 +49,38 @@ def test_track_scan_uses_world_lane_width():
     mesh_ids = wp.array([narrow.id, wide.id], dtype=wp.uint64, device="cpu")
     actual = compute_track_heights(narrow, ground, starts, directions, scanner, origins, world_mesh_ids=mesh_ids)
     torch.testing.assert_close(actual, torch.tensor([[0.2], [-0.1]]))
+
+
+def test_track_scan_detects_each_worlds_small_pillar_layout():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    variants = [track, track.with_swapped_small_pillar_layouts()]
+    meshes = []
+    for variant in variants:
+        colliders = [piece for piece in variant.pieces if piece.collision]
+        vertices = np.concatenate([piece.vertices for piece in colliders])
+        faces = np.concatenate([piece.faces + 8 * i for i, piece in enumerate(colliders)])
+        meshes.append(convert_to_warp_mesh(vertices, faces, "cpu"))
+
+    starts, _ = track.pillar_sections[1]
+    (first_point, first_normal), (middle_point, middle_normal), (last_point, last_normal) = [
+        track.frame(start + track.pillar_depth / 2) for start in starts
+    ]
+    outer = track.width / 2 - 0.125
+    xy = np.stack(
+        [
+            first_point + first_normal * (outer - 0.10),
+            middle_point,
+            middle_point + middle_normal * (outer - 0.16),
+            last_point + last_normal * (outer - 0.10),
+        ]
+    )
+    ray_starts = torch.tensor(np.column_stack([xy, np.full(len(xy), 2.0)]), dtype=torch.float32).repeat(2, 1, 1)
+    ray_directions = torch.zeros_like(ray_starts)
+    ray_directions[..., 2] = -1.0
+    mesh_ids = wp.array([mesh.id for mesh in meshes], dtype=wp.uint64, device="cpu")
+    origins = torch.zeros(2, 3)
+    scanner = torch.tensor([[0.0, 0.0, 0.7]] * 2)
+    actual = compute_track_heights(
+        meshes[0], torch.zeros_like(ray_starts), ray_starts, ray_directions, scanner, origins, world_mesh_ids=mesh_ids
+    )
+    torch.testing.assert_close(actual, torch.tensor([[-0.94, 0.16, -0.94, 0.16], [0.16, 0.16, -0.94, -0.94]]))

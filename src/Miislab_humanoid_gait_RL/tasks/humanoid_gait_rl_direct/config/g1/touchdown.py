@@ -17,6 +17,9 @@ class AlternatingTouchdowns:
         self.support = torch.zeros((count, 2), dtype=torch.bool, device=device)
         self.awarded = torch.zeros(count, dtype=torch.bool, device=device)
         self.double_support_steps = torch.zeros(count, dtype=torch.long, device=device)
+        self.same_lead_steps = torch.zeros_like(self.double_support_steps)
+        self.forward_gait = torch.zeros_like(self.awarded)
+        self._leading_foot = torch.zeros(count, device=device)
         self._expect_first_foot = torch.zeros_like(self.awarded)
         self._last_reward_step = torch.full((count,), -1, dtype=torch.long, device=device)
 
@@ -43,9 +46,25 @@ class AlternatingTouchdowns:
         self.double_support_steps[:] = torch.where(support.all(dim=1), self.double_support_steps + 1, 0)
         self.support.copy_(support)
 
+    def update_leading_foot(self, left_ahead, eligible, separation):
+        # Keep the established leader through the deadband. A real pass by the other foot restarts the timer.
+        leader = torch.where(left_ahead.abs() >= separation, left_ahead.sign(), self._leading_foot)
+        self.same_lead_steps.copy_(
+            torch.where(
+                eligible & (leader != 0),
+                torch.where(leader == self._leading_foot, self.same_lead_steps + 1, 1),
+                0,
+            )
+        )
+        self._leading_foot.copy_(torch.where(eligible, leader, 0))
+        self.forward_gait.copy_(eligible)
+
     def reset(self, env_ids: torch.Tensor) -> None:
         self.support[env_ids] = False
         self.awarded[env_ids] = False
         self.double_support_steps[env_ids] = 0
+        self.same_lead_steps[env_ids] = 0
+        self.forward_gait[env_ids] = False
+        self._leading_foot[env_ids] = 0
         self._expect_first_foot[env_ids] = False
         self._last_reward_step[env_ids] = -1

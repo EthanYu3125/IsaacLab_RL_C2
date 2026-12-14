@@ -82,12 +82,13 @@ class Piece:
 class RaceTrack:
     surface_height = 0.04
     pillar_depth = 0.32
-    pillar_rows = ((-0.55, 0.55), (0,), (-0.75, 0, 0.75), (-0.55, 0.55), (0,))
+    pillar_rows = ((-1, 1), (0,), (-1, 0, 1), (-1, 1), (0,))
+    small_pillar_rows = ((-1, 0, 1), (-1, 1), (0,))
 
     def __init__(self, level=RaceLevel.LEVEL1, width=2.5, sprint_length=10.0, oval_length=50.0):
         self.level = RaceLevel(level)
         self.width = width
-        self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 50, RaceLevel.LEVEL3: 150}[self.level]
+        self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 50, RaceLevel.LEVEL3: 180}[self.level]
         if not all(math.isfinite(v) and v > 0 for v in (width, sprint_length, oval_length)):
             raise ValueError("Track dimensions must be finite and positive")
         if self.level == RaceLevel.LEVEL1:
@@ -142,15 +143,15 @@ class RaceTrack:
             row_spacing = 0.85 * width / 2.5
             self.pillar_starts = 0.28 * self.length + row_spacing * np.arange(len(self.pillar_rows))
             self.pillar_bounds = (self.pillar_starts[0], self.pillar_starts[-1] + self.pillar_depth)
-            two_then_one = ((-0.55, 0.55), (0,))
             # Red boxes in the overview: the straight after the start and the
             # opposite straight between the hairpin and the rough terrain.
+            small_row_offsets = row_spacing * (np.arange(len(self.small_pillar_rows)) - 1)
             added_rows = [
                 (
-                    fraction * self.length - (row_spacing + self.pillar_depth) / 2 + row_spacing * np.arange(2),
-                    two_then_one,
+                    fraction * self.length - self.pillar_depth / 2 + small_row_offsets,
+                    rows,
                 )
-                for fraction in (0.036, 0.518)
+                for fraction, rows in ((0.036, self.small_pillar_rows), (0.518, self.small_pillar_rows[::-1]))
             ]
             self.pillar_sections = [(self.pillar_starts, self.pillar_rows), *added_rows]
             self.pillar_section_bounds = np.array(
@@ -195,6 +196,14 @@ class RaceTrack:
         track = copy(self)
         track.width = width
         track.spacing += width - self.width
+        track.__dict__.pop("pieces", None)
+        return track
+
+    def with_swapped_small_pillar_layouts(self) -> RaceTrack:
+        """Swap the two small groves' row patterns while keeping their locations and bounds."""
+        track = copy(self)
+        main, (first_starts, first_rows), (second_starts, second_rows) = self.pillar_sections
+        track.pillar_sections = [main, (first_starts, second_rows), (second_starts, first_rows)]
         track.__dict__.pop("pieces", None)
         return track
 
@@ -298,10 +307,12 @@ class RaceTrack:
         if complex_track:
             for starts, rows in self.pillar_sections:
                 for s, offsets in zip(starts, rows, strict=True):
-                    size = 0.20 if len(offsets) == 3 else self.pillar_depth
+                    size = min(0.20 if len(offsets) == 3 else self.pillar_depth, self.width * 0.16)
                     start = s + (self.pillar_depth - size) / 2
-                    for y in offsets:
-                        y *= half
+                    # Posts extend 5 mm inside the lane. Leave 12 cm to their inner face.
+                    outside_offset = half - min(0.125, self.width * 0.10) - size / 2
+                    for side in offsets:
+                        y = side * outside_offset
                         add("Pillar", start, start + size, y - size / 2, y + size / 2, 1.14, "obstacle", bottom=0.04)
         finish = self.length if self.level == RaceLevel.LEVEL1 else 0.0
         for i in range(2):

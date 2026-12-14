@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
-from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv, PushRecovery
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 
 pytestmark = pytest.mark.unit
@@ -77,6 +77,26 @@ def test_push_samples_each_world_and_clears_after_five_steps(monkeypatch):
     env._pre_physics_step(actions)
     env._apply_action()
     assert len(calls) == 5
+
+
+def test_push_recovery_only_pays_on_fifth_upright_unforced_step():
+    recovery = PushRecovery(5, "cpu")
+    upright = torch.zeros(5, dtype=torch.bool)
+    exposed = torch.tensor([True, True, True, False, True])
+    for _ in range(5):
+        recovery.update(exposed, upright)
+        assert not recovery.awarded.any()
+
+    recovery.reset(torch.tensor([4]))
+    recovery.update(upright, upright)
+    recovery.update(upright, torch.tensor([False, True, False, False, False]))
+    recovery.update(upright, upright)
+    recovery.update(upright, upright)
+    assert not recovery.awarded.any()
+    recovery.update(upright, torch.tensor([False, False, True, False, False]))
+    assert recovery.awarded.tolist() == [True, False, False, False, False]
+    recovery.update(upright, upright)
+    assert not recovery.awarded.any()
 
 
 def test_sprint_pushes_use_the_actual_lane_width():

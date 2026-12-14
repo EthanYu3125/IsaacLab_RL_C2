@@ -16,7 +16,7 @@ from newton import ModelFlags
 from isaaclab.cloner.clone_plan import ClonePlan
 from isaaclab.envs import DirectRLEnv
 from isaaclab.utils import index_fill_
-from isaaclab.utils.math import quat_apply
+from isaaclab.utils.math import quat_apply, quat_apply_inverse, yaw_quat
 from isaaclab.utils.warp import convert_to_warp_mesh
 
 from Miislab_humanoid_gait_RL.assets.race_track import TRACK_VARIATION, RaceLevel, RaceTrack, track_material
@@ -31,6 +31,24 @@ if TYPE_CHECKING:
 
 
 PUSH_INTERVAL_STEPS = 50
+PUSH_RECOVERY_STEPS = 5
+
+
+class PushRecovery:
+    """Track actual push exposure and reward five consecutive upright steps after it."""
+
+    def __init__(self, count: int, device: torch.device | str):
+        self.remaining = torch.zeros(count, dtype=torch.long, device=device)
+        self.awarded = torch.zeros(count, dtype=torch.bool, device=device)
+
+    def update(self, pushed: torch.Tensor, fallen: torch.Tensor) -> None:
+        self.awarded.copy_((self.remaining == 1) & ~pushed & ~fallen)
+        remaining = torch.where(pushed, PUSH_RECOVERY_STEPS, (self.remaining - 1).clamp_min(0))
+        self.remaining.copy_(torch.where(fallen, 0, remaining))
+
+    def reset(self, env_ids: torch.Tensor) -> None:
+        self.remaining[env_ids] = 0
+        self.awarded[env_ids] = False
 
 
 def world_track_layouts(
@@ -102,6 +120,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._touchdowns = AlternatingTouchdowns(self.num_envs, self.device)
         (self._torso_body_id,), _ = self._robot.find_bodies("torso_link")
         self._push_force_w = self._commands.new_zeros((self.num_envs, 1, 3)) if cfg.flat_ground_pushes else None
+        self._push_recovery = PushRecovery(self.num_envs, self.device) if cfg.flat_ground_pushes else None
         self._push_duration_steps = max(1, round(0.10 / self.step_dt))
         if self.track.level == RaceLevel.LEVEL3:
             self._fallen_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
@@ -126,6 +145,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._leg_acc_joint_ids, _ = self._robot.find_joints([".*_hip_.*", ".*_knee_joint"])
         self._ankle_joint_ids, _ = self._robot.find_joints([".*_ankle_pitch_joint", ".*_ankle_roll_joint"])
         self._hip_joint_ids, _ = self._robot.find_joints([".*_hip_yaw_joint", ".*_hip_roll_joint"])
+        self._hip_pitch_joint_ids, _ = self._robot.find_joints(
+            ["left_hip_pitch_joint", "right_hip_pitch_joint"], preserve_order=True
+        )
         self._arm_joint_ids, _ = self._robot.find_joints(
             [
                 ".*_shoulder_pitch_joint",
@@ -324,6 +346,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._failure_active.copy_(fallen)
         self._fence_contact_active.copy_(fence_contact)
         position = self._position()
+        reset_for_stationary = self.race.stationary_timeout(position, fallen, self.step_dt)
         planar_velocity = data.root_lin_vel_w.torch[:, :2]
         if level == RaceLevel.LEVEL1:
             points = (
@@ -359,8 +382,22 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         )
         foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
         self._touchdowns.update(foot_forces_z, self.episode_length_buf, forward_speed, failure, rewards_cfg)
+        foot_pos = data.body_pos_w.torch[:, self._feet_body_ids]
+        torso_yaw = yaw_quat(data.body_quat_w.torch[:, self._torso_body_id])
+        left_ahead = quat_apply_inverse(torso_yaw, foot_pos[:, 0] - foot_pos[:, 1])[:, 0]
+        forward_gait = (
+            ~failure
+            & self.race.on_flat_road()
+            & (forward_speed >= rewards_cfg.gait_min_forward_speed)
+            & (self._commands[:, 0] >= rewards_cfg.gait_min_forward_speed)
+            & (self._commands[:, 1].abs() <= rewards_cfg.sideways_error_tolerance)
+            & (self._commands[:, 2].abs() <= rewards_cfg.gait_max_yaw_rate)
+        )
+        self._touchdowns.update_leading_foot(left_ahead, forward_gait, rewards_cfg.gait_lead_separation)
+        if self._push_recovery is not None:
+            self._push_recovery.update(self._push_force_w.ne(0).any(dim=(1, 2)), fallen)
         self._finished[:] = crossed & ~fallen
-        terminated = self._finished | reset_for_fall
+        terminated = self._finished | reset_for_fall | reset_for_stationary
         truncated = time_out & ~terminated
         outcomes = getattr(self, "_play_outcomes", None)
         if outcomes is not None:
@@ -377,12 +414,14 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._robot.reset(env_ids)
         if self._push_force_w is not None:
             self._push_force_w[env_ids] = 0.0
+            self._push_recovery.reset(env_ids)
         super()._reset_idx(env_ids)
         index_fill_(self._actions, env_ids, 0.0)
         index_fill_(self._previous_actions, env_ids, 0.0)
 
         # Start centered on the stripe in the local race frame.
-        root_pose = self._robot.data.default_root_pose.torch[env_ids].clone()
+        default_root_pose = self._robot.data.default_root_pose.torch[env_ids]
+        root_pose = default_root_pose.clone()
         root_pose[:, :3] += self._terrain.env_origins[env_ids]
         root_pose[:, 2] += self.track.surface_height
         root_pose[:, 3:7] = self.race.spawn_quat[env_ids]
@@ -395,7 +434,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._robot.write_root_velocity_to_sim_index(root_velocity=root_vel, env_ids=env_ids)
 
         # Reset checkpoint progression only for the worlds that just ended.
-        self.race.reset(env_ids)
+        self.race.reset(env_ids, spawn_xy=default_root_pose[:, :2])
         self._touchdowns.reset(env_ids)
         if self.track.level == RaceLevel.LEVEL1:
             self._previous_finish_xy[env_ids] = 0.0

@@ -44,11 +44,11 @@ def _alternate_bend_layouts(weights: np.ndarray, count: int) -> np.ndarray:
     return np.arange(count) % len(weights)
 
 
-def _sample_width_layouts(weights: np.ndarray, count: int) -> np.ndarray:
+def _sample_geometry_layouts(weights: np.ndarray, count: int) -> np.ndarray:
     return np.random.randint(len(weights), size=count)
 
 
-def _sample_width_and_bend_layouts(weights: np.ndarray, count: int) -> np.ndarray:
+def _sample_geometry_and_bend_layouts(weights: np.ndarray, count: int) -> np.ndarray:
     return 2 * np.random.randint(len(weights) // 2, size=count) + np.arange(count) % 2
 
 
@@ -171,10 +171,11 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     track_width = 2.5
     sprint_length = 10.0
     oval_length = 50.0
-    # Zero selects a speed derived from the configured length and time budget.
+    # For Levels 1 and 2, zero selects a speed from the configured length and time budget.
     forward_speed = 0.0
     level3_speed_randomization: bool = True
     track_width_randomization: bool = True
+    pillar_layout_randomization: bool = True
     track_friction_randomization: bool = True
     flat_ground_pushes: bool = True
     torso_contact_threshold = 1.0
@@ -191,6 +192,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
         self.report_play_outcomes = True
         self.level3_speed_randomization = False
         self.track_width_randomization = False
+        self.pillar_layout_randomization = False
         self.track_friction_randomization = False
         self.flat_ground_pushes = False
 
@@ -202,13 +204,20 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             if self.track_width_randomization
             else [track]
         )
+        randomize_pillars = self.pillar_layout_randomization and track.level == RaceLevel.LEVEL3
+        geometries = (
+            [variant for width in widths for variant in (width, width.with_swapped_small_pillar_layouts())]
+            if randomize_pillars
+            else widths
+        )
+        varied_geometry = len(geometries) > 1
         swap_options = (False, True) if track.level == RaceLevel.LEVEL3 and self.scene.num_envs > 1 else (False,)
         layouts = {
             variant.usd_path(swap_bend_materials=swap, prioritize_friction=self.track_friction_randomization): (
                 variant,
                 swap,
             )
-            for variant in widths
+            for variant in geometries
             for swap in swap_options
         }
         self.scene.env_spacing = max(variant.spacing for variant in widths)
@@ -219,18 +228,18 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
                 assets_cfg=spawns,
                 random_choice=False,
             )
-            if not self.track_width_randomization:
+            if not varied_geometry:
                 self.scene.clone_cfg.clone_strategy = _alternate_bend_layouts
             elif len(swap_options) == 2:
-                self.scene.clone_cfg.clone_strategy = _sample_width_and_bend_layouts
+                self.scene.clone_cfg.clone_strategy = _sample_geometry_and_bend_layouts
             else:
-                self.scene.clone_cfg.clone_strategy = _sample_width_layouts
+                self.scene.clone_cfg.clone_strategy = _sample_geometry_layouts
         else:
             race_track_spawn = spawns[0]
         if len(spawns) == 1 and self.scene.clone_cfg.clone_strategy in (
             _alternate_bend_layouts,
-            _sample_width_layouts,
-            _sample_width_and_bend_layouts,
+            _sample_geometry_layouts,
+            _sample_geometry_and_bend_layouts,
         ):
             self.scene.clone_cfg.clone_strategy = sequential
         self.scene.race_track = AssetBaseCfg(prim_path="{ENV_REGEX_NS}/RaceTrack", spawn=race_track_spawn)
@@ -243,17 +252,17 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             physics,
             class_type=None,
             # Native CCD shares convex mesh vertices across worlds. Newton uses each world's mesh.
-            collision_decimation=1 if self.track_width_randomization else physics.collision_decimation,
+            collision_decimation=1 if varied_geometry else physics.collision_decimation,
             collision_cfg=(
                 RaceCollisionPipelineCfg(
                     broad_phase="sap",
                     rigid_contact_max=self.scene.num_envs * (physics.solver_cfg.nconmax or 300),
                     max_triangle_pairs=2_500_000,
                 )
-                if self.track_width_randomization
+                if varied_geometry
                 else None
             ),
-            solver_cfg=replace(physics.solver_cfg, use_mujoco_contacts=not self.track_width_randomization),
+            solver_cfg=replace(physics.solver_cfg, use_mujoco_contacts=not varied_geometry),
         )
         self.scene.fence_contact = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Robot/.*",
