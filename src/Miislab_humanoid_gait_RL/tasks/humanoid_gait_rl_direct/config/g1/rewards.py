@@ -35,7 +35,7 @@ class RewardsCfg:
 
     # ==================== TODO: EDIT BELOW (reward weights and parameters) ====================
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
-    termination = -300.0
+    termination = -100.0
     obstacle_collision = -15.0
     centerline_deviation = -1.0
     track_lin_vel_x_exp = 5.0
@@ -43,17 +43,17 @@ class RewardsCfg:
     track_ang_vel_z_exp = 7.5
     sideways_command_error = -0.5
     turning_command_error = -0.4
-    ang_vel_xy_l2 = -0.5
+    ang_vel_xy_l2 = -0.2
     flat_orientation_l2 = -2.5
     torso_backward_lean_l2 = -1.0
     torso_heading_error_l2 = -3.0
     torso_lateral_lean_l2 = -6.0
     dof_torques_l2 = -1.5e-7
     dof_acc_l2 = -1.25e-7
-    action_rate_l2 = -0.001
+    action_rate_l2 = -0.0001
     dof_pos_limits = -1.0
     joint_deviation_hip = -0.1
-    joint_deviation_arms = -0.1
+    joint_deviation_arms = -0.001
     joint_deviation_fingers = -0.05
     joint_deviation_torso = -0.1
     feet_air_time = 0.25
@@ -63,9 +63,9 @@ class RewardsCfg:
 
     # Weights for progress per meter, event bonuses, and penalties per second.
     forward_progress = 6
-    finish_bonus = 300.0
-    terrain_pass_bonus = 20.0
-    pillar_pass_bonus = 50.0
+    finish_bonus = 800.0
+    terrain_pass_bonus = 30.0
+    pillar_pass_bonus = 60.0
     both_feet_airborne = -0.1
     prolonged_double_support = -0.5
     double_support_grace_steps = 10
@@ -82,7 +82,7 @@ class RewardsCfg:
     swing_foot_speed_cap = 1.0  # m/s projected along the translation command
     relative_foot_speed_cap = 1.0  # m/s along the torso's forward axis
     touchdown_min_forward_speed = 0.3  # m/s along the course
-    touchdown_min_interval_steps = 18  # Minimum number of policy steps between rewarded landings.
+    touchdown_min_interval_steps = 20  # Minimum number of policy steps between rewarded landings.
     standstill_speed_threshold = 0.1  # m/s
     underspeed_tolerance = 0.5  # m/s
     pillar_tracking_scale = 0.25

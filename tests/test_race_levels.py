@@ -94,11 +94,11 @@ def test_level3_uses_fixed_terrain_speeds_at_the_same_world_stations_in_both_dir
     pillars = ((stations[:, None] >= pillar_entries) & (stations[:, None] <= pillar_exits)).any(1)
     surface_bends = ((stations[:, None] >= entries) & (stations[:, None] < exits)).any(1)
     bends = (curvature >= 0.15) | surface_bends
-    expected = np.full_like(stations, 2.160969)
-    expected[bends] = 0.611024
-    expected[(stations >= entries[0]) & (stations < exits[0])] = 0.880505
-    expected[(stations >= entries[1]) & (stations < exits[1])] = 1.620727
-    expected[pillars] = 0.702315
+    expected = np.full_like(stations, 1.8)
+    expected[bends] = 0.8
+    expected[(stations >= entries[0]) & (stations < exits[0])] = 0.8
+    expected[(stations >= entries[1]) & (stations < exits[1])] = 1.2
+    expected[pillars] = 0.7
     np.testing.assert_allclose(race.speed.numpy(), expected, rtol=1e-6)
 
     pillar = np.flatnonzero((stations > first) & (stations < last))[0]

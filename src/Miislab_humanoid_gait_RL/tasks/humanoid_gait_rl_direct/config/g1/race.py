@@ -78,14 +78,14 @@ class RaceProgress:
         angle = np.unwrap(np.arctan2(tangent[:, 1], tangent[:, 0]))
         curvature = np.abs(np.gradient(angle, self.ds))[:-1]
         if self._level3:
-            # Final nominal commands in m/s, including the 35% reduction.
+            # Nominal forward commands in m/s by track section.
             stations = track.stations[:-1]
-            profile = np.where(curvature >= 0.15, 0.611024, 2.160969)
-            for (entry, exit), bend_speed in zip(track.surface_bends, (0.880505, 1.620727), strict=True):
+            profile = np.where(curvature >= 0.15, 0.8, 1.8)
+            for (entry, exit), bend_speed in zip(track.surface_bends, (0.8, 1.2), strict=True):
                 profile[(stations >= entry) & (stations < exit)] = bend_speed
             entries, exits = track.pillar_section_bounds.T
             pillars = ((stations[:, None] >= entries) & (stations[:, None] <= exits)).any(axis=1)
-            profile[pillars] = 0.702315
+            profile[pillars] = 0.7
             return self.center.new_tensor(profile)
 
         # Leave margin under the yaw-rate limit and allow 10% of the reference time for startup.
