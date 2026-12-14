@@ -6,6 +6,11 @@ import numpy as np
 import torch
 
 
+def steering_scale(error):
+    """Keep a crawl command while turning, including when facing backward."""
+    return 0.15 + 0.85 * error.cos().clamp_min(0.0).square()
+
+
 class RaceProgress:
     def __init__(self, track, count, device, speed=0.0):
         if not math.isfinite(speed) or speed < 0:
@@ -61,7 +66,11 @@ class RaceProgress:
     def commands(self, xy, yaw):
         cmd = xy.new_zeros(len(xy), 3)
         if not self.closed:
-            cmd[:, 0] = self.speed[0]
+            # Aim 1.5 m ahead on the centre line, including after lateral drift.
+            error = torch.atan2(-xy[:, 1], torch.full_like(yaw, 1.5)) - yaw
+            error = torch.atan2(error.sin(), error.cos())
+            cmd[:, 0] = self.speed[0] * steering_scale(error)
+            cmd[:, 2] = (2 * error).clamp(-1, 1)
             return cmd
         # Search only near the next ordered gate to avoid switching to an adjacent lane.
         gate_end = ((self.gate + 1) * len(self.center) / len(self.gates)).long()
@@ -72,7 +81,8 @@ class RaceProgress:
         delta = self.center[(nearest + round(1.5 / self.ds)) % len(self.center)] - xy
         error = torch.atan2(delta[:, 1], delta[:, 0]) - yaw
         error = torch.atan2(error.sin(), error.cos())
-        cmd[:, 0] = self.speed[nearest] * (error.abs() < 1.0)
+        scale = steering_scale(error) if self.track.level.value == "LEVEL2" else (error.abs() < 1.0)
+        cmd[:, 0] = self.speed[nearest] * scale
         cmd[:, 2] = (2 * error).clamp(-1, 1)
         return cmd
 

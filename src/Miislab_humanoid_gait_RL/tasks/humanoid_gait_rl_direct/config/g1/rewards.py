@@ -49,6 +49,8 @@ class RewardsCfg:
     feet_slide = -0.1
     sprint_progress = 0.0
     sprint_finish = 0.0
+    sprint_lateral = 0.0
+    sprint_heading = 0.0
     pillar_proximity = 0.0
     level3_forward_speed = 0.0
 
@@ -145,7 +147,7 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
     feet_vel = data.body_lin_vel_w.torch[:, env._feet_body_ids, :2]
     feet_slide = torch.sum(feet_vel.norm(dim=-1) * feet_contact, dim=1)
 
-    startup = cfg.startup_training and env.track.level.name == "LEVEL2"
+    startup = cfg.startup_training and env.track.level.name in ("LEVEL1", "LEVEL2")
     base_height = upright_score = pitch_excess = torch.zeros_like(lin_vel_error)
     tracking_gate = 1.0
     if startup:
@@ -215,10 +217,16 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
     # Level 1 runs along world +X. Cap the speed incentive above the target.
     sprint_progress = torch.zeros_like(lin_vel_error)
     sprint_finish = torch.zeros_like(lin_vel_error)
-    if (cfg.sprint_progress or cfg.sprint_finish) and env.track.level.name == "LEVEL1":
-        target_speed = commands[:, 0].clamp_min(0.1)
+    sprint_lateral = torch.zeros_like(lin_vel_error)
+    sprint_heading = torch.zeros_like(lin_vel_error)
+    if env.track.level.name == "LEVEL1":
+        # Normalize against cruise speed, so yawing away cannot inflate progress.
+        target_speed = env.race.speed[0].clamp_min(0.1)
+        lateral = env._position()[:, 1]
+        sprint_lateral = (lateral / 0.5).square() + data.root_lin_vel_w.torch[:, 1].square()
+        sprint_heading = 1.0 - data.heading_w.torch.cos()
         forward_ratio = data.root_lin_vel_w.torch[:, 0] / target_speed
-        sprint_progress = forward_ratio.clamp(-1.0, 1.0) * moving * ~env._failed
+        sprint_progress = forward_ratio.clamp(-1.0, 1.0) * ~env._failed
         # Rewards are integrated over step_dt in the environment. Pay once at crossing.
         sprint_finish = env._finished.float() / env.step_dt
 
@@ -256,6 +264,8 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         "feet_slide": feet_slide,
         "sprint_progress": sprint_progress,
         "sprint_finish": sprint_finish,
+        "sprint_lateral": sprint_lateral,
+        "sprint_heading": sprint_heading,
         "pillar_proximity": pillar_proximity,
         "level3_forward_speed": level3_forward_speed,
         "round_hip_motion": round_hip_motion,

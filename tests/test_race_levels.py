@@ -22,7 +22,25 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
     if level == RaceLevel.LEVEL1:
         assert commands[:, 2].abs().sum() == 0
     else:
-        assert race.commands(torch.zeros(2, 2), torch.full((2,), 3.14))[:, 0].sum() == 0
+        reverse = race.commands(torch.zeros(2, 2), torch.full((2,), 3.14))
+        if level == RaceLevel.LEVEL2:
+            assert (reverse[:, 0] > 0).all()
+        else:
+            assert reverse[:, 0].sum() == 0
+
+
+def test_sprint_steering_and_speed_floor():
+    race = RaceProgress(RaceTrack(RaceLevel.LEVEL1), 7, "cpu", speed=1.2)
+    xy = torch.zeros(7, 2)
+    xy[-2:, 1] = torch.tensor([0.5, -0.5])
+    yaw = torch.tensor([0.0, 0.999, 1.001, np.pi / 2, -3.14, 0.0, 0.0], dtype=torch.float32)
+    cmd = race.commands(xy, yaw)
+    assert cmd[0, 0].item() == pytest.approx(1.2)
+    assert cmd[1, 0] > cmd[2, 0] > cmd[3, 0]
+    assert (cmd[1, 0] - cmd[2, 0]).item() < 0.005
+    assert torch.allclose(cmd[3:5, 0], torch.full((2,), 0.18))
+    assert cmd[3, 2] < 0 < cmd[4, 2]
+    assert cmd[5, 2] < 0 < cmd[6, 2]
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])

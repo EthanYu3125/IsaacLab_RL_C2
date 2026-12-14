@@ -51,6 +51,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._finished = self._failed.clone()
         if self.track.level == RaceLevel.LEVEL1:
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
+            self._max_lateral = torch.zeros(self.num_envs, device=self.device)
             self._previous_finish_xy = torch.zeros(self.num_envs, len(self._finish_bodies), 2, device=self.device)
         colliders = [p.vertices for p in self.track.pieces if p.collision]
         faces = np.asarray(FACES)[None, :, :] + 8 * np.arange(len(colliders))[:, None, None]
@@ -187,6 +188,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 + data.body_pos_w.torch[:, self._finish_bodies]
             )
             points = points - self._terrain.env_origins[:, None, :]
+            self._max_lateral.copy_(torch.maximum(self._max_lateral, self._position()[:, 1].abs()))
             previous = self._previous_finish_xy
             dx = points[..., 0] - previous[..., 0]
             alpha = ((self.track.length - previous[..., 0]) / dx.clamp_min(1e-8)).clamp(0.0, 1.0)
@@ -246,6 +248,14 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
         # logging
         extras = dict()
+        if self.track.level == RaceLevel.LEVEL1:
+            deviation = self._max_lateral[env_ids]
+            straight = self._finished[env_ids] & (deviation <= 0.5)
+            extras["Metrics/max_lateral_m"] = deviation.mean()
+            extras["Metrics/straight_finish_rate"] = straight.float().mean()
+            if self.num_envs == 1 and episode_steps.numel() and episode_steps[0] > 1:
+                print(f"sprint finished={bool(self._finished[0])} max_lateral_m={float(deviation[0]):.3f}")
+            self._max_lateral[env_ids] = 0.0
         for key in self._episode_sums:
             extras["Episode_Reward/" + key] = torch.mean(self._episode_sums[key][env_ids]) / self.max_episode_length_s
             index_fill_(self._episode_sums[key], env_ids, 0.0)
