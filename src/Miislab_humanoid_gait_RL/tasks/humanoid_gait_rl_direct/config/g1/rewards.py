@@ -54,6 +54,9 @@ class RewardsCfg:
 
     round_hip_motion = 0.75
     round_hip_phase = 0.25
+    round_hip_clockwise = False
+    round_hip_reverse = -0.5
+    stance_wrong_way = -0.5
 
     # term parameters
     round_hip_pitch_radius = 0.24  # [rad]
@@ -125,7 +128,10 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
 
     round_hip_motion = torch.zeros_like(lin_vel_error)
     round_hip_phase = torch.zeros_like(lin_vel_error)
-    if (cfg.round_hip_motion or cfg.round_hip_phase) and env.track.level.name in ("LEVEL1", "LEVEL2"):
+    round_hip_reverse = torch.zeros_like(lin_vel_error)
+    stance_wrong_way = torch.zeros_like(lin_vel_error)
+    clockwise = cfg.round_hip_clockwise and env.track.level.name == "LEVEL2"
+    if (cfg.round_hip_motion or cfg.round_hip_phase or clockwise) and env.track.level.name in ("LEVEL1", "LEVEL2"):
         hip_ids = env._round_hip_joint_ids
         # Mirror the right roll axis so positive roll has the same meaning on either leg.
         scale = joint_pos.new_tensor(
@@ -142,13 +148,32 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         radius = offset.norm(dim=-1)
         direction = offset / radius.clamp_min(0.25).unsqueeze(-1)
         tangent = torch.stack((-direction[..., 1], direction[..., 0]), dim=-1)
+        if clockwise:
+            # Horizontal pitch, vertical outward roll. Penalize each leg before averaging.
+            tangent = -tangent
+            signed_speed = (velocity * tangent).sum(dim=-1) / angular_rate
+            enabled = moving & ~env._failed
+            round_hip_reverse = (-signed_speed).clamp(0.0, 1.0).mean(dim=1) * enabled
+
+            # A stance foot should travel backward relative to the pelvis along the command.
+            heading = yaw_quat(data.root_quat_w.torch)[:, None, :].expand(-1, feet_vel.shape[1], -1)
+            relative = data.body_lin_vel_w.torch[:, env._feet_body_ids, :3] - data.root_lin_vel_w.torch[:, None, :3]
+            relative_xy = quat_apply_inverse(heading.contiguous(), relative)[..., :2]
+            command_xy = torch.nn.functional.normalize(commands[:, :2], dim=1)
+            forward = (relative_xy * command_xy[:, None, :]).sum(dim=-1)
+            stance_wrong_way = (forward.clamp(0.0, 1.0) * feet_contact).sum(dim=1) * enabled
         speed_error = (velocity / angular_rate[:, None] - tangent).square().sum(dim=-1)
         radius_score = torch.exp(-4.0 * (radius - 1.0).square())
         upright = (-data.projected_gravity_b.torch[:, 2] - 0.5).clamp(0.0, 0.5) * 2.0
         active = upright * moving * ~env._failed
-        round_hip_motion = (radius_score * torch.exp(-speed_error)).mean(dim=1) * active
+        motion_score = radius_score * torch.exp(-speed_error)
+        if clockwise:
+            motion_score = motion_score * (signed_speed > 0.0)
+        round_hip_motion = motion_score.mean(dim=1) * active
         phase_dot = (direction[:, 0] * direction[:, 1]).sum(dim=-1).clamp(-1.0, 1.0)
         round_hip_phase = (-phase_dot).clamp_min(0.0) * radius_score.prod(dim=1) * active
+        if clockwise:
+            round_hip_phase = round_hip_phase * (signed_speed > 0.0).all(dim=1)
 
     # Level 1 runs along world +X. Cap the speed incentive above the target.
     sprint_progress = torch.zeros_like(lin_vel_error)
@@ -195,5 +220,7 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         "level3_forward_speed": level3_forward_speed,
         "round_hip_motion": round_hip_motion,
         "round_hip_phase": round_hip_phase,
+        "round_hip_reverse": round_hip_reverse,
+        "stance_wrong_way": stance_wrong_way,
     }
     # ==================== TODO: END ====================
