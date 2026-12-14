@@ -93,6 +93,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
     cfg: HumanoidGaitRlEnvCfg
 
     def __init__(self, cfg: HumanoidGaitRlEnvCfg, render_mode: str | None = None, **kwargs):
+        from .finite_ppo import install_gait_ppo
+
+        install_gait_ppo(HumanoidGaitRlEnv)
         self.track = RaceTrack(cfg.race_level, cfg.track_width, cfg.sprint_length, cfg.oval_length)
         layouts = cfg.configure_race(self.track)
         variable_pillars = self.track.level == RaceLevel.LEVEL3 and len(layouts) > 1
@@ -113,6 +116,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
         # actions
         self._actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
+        self._invalid_transition = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._previous_actions = torch.zeros_like(self._actions)
 
         # Commands are refreshed for the next action in _get_observations.
@@ -258,7 +262,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         return result
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
-        self._actions = actions.clone()
+        self._invalid_transition = ~torch.isfinite(actions).all(dim=1)
+        self._actions = actions.masked_fill(self._invalid_transition[:, None], 0.0)
         self._processed_actions = self.cfg.action_scale * self._actions + self._robot.data.default_joint_pos.torch
         if self._push_force_w is not None:
             phase = (self.common_step_counter + 1) % PUSH_INTERVAL_STEPS
@@ -291,6 +296,54 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 self._robot.instantaneous_wrench_composer.add_forces_and_torques_index(
                     forces=self._push_force_w, body_ids=[self._torso_body_id], is_global=True
                 )
+
+    def _reset_envs_from_buffer(self):
+        # DirectRLEnv has computed rewards but has not yet selected the reset indices.
+        data = self._robot.data
+        state = torch.cat(
+            (
+                data.root_pos_w.torch,
+                data.root_quat_w.torch,
+                data.root_lin_vel_w.torch,
+                data.root_ang_vel_w.torch,
+                data.joint_pos.torch,
+                data.joint_vel.torch,
+                data.joint_acc.torch,
+                data.projected_gravity_b.torch,
+                self._contact_sensor.data.net_normal_forces_w.torch.flatten(1),
+            ),
+            dim=1,
+        )
+        self._invalid_transition |= ~torch.isfinite(state).all(dim=1) | ~torch.isfinite(self.reward_buf)
+        self._mark_invalid_transitions()
+        return super()._reset_envs_from_buffer()
+
+    def _mark_invalid_transitions(self):
+        bad = self._invalid_transition
+        self.reset_terminated |= bad
+        self.reset_time_outs &= ~bad
+        self.reset_buf |= bad
+        self._finished &= ~bad
+        self.reward_buf.masked_fill_(bad, 0.0)
+        self.extras["invalid_transition"] = bad
+
+    def _compute_observations(self):
+        # Scanner and observation noise are evaluated after the normal reset pass.
+        obs = super()._compute_observations()
+        bad = ~torch.isfinite(obs["policy"]).all(dim=1)
+        ids = bad.nonzero(as_tuple=False).flatten().int()
+        if len(ids):
+            if hasattr(self, "reward_buf"):
+                self._invalid_transition |= bad
+                self._mark_invalid_transitions()
+            self._reset_idx(ids)
+            self.scene.write_data_to_sim()
+            self.sim.forward()
+            fresh = super()._compute_observations()["policy"][ids]
+            if not torch.isfinite(fresh).all():
+                raise FloatingPointError(f"Non-finite G1 observations after reset in environments {ids.tolist()}")
+            obs["policy"][ids] = fresh
+        return obs
 
     def _get_observations(self) -> dict:
         self._previous_actions = self._actions.clone()
@@ -483,7 +536,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # logging
         extras = dict()
         for key in self._episode_sums:
-            extras["Episode_Reward/" + key] = self._episode_sums[key][env_ids].mean() / self.max_episode_length_s
+            totals = self._episode_sums[key][env_ids].nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
+            extras["Episode_Reward/" + key] = totals.mean() / self.max_episode_length_s
             index_fill_(self._episode_sums[key], env_ids, 0.0)
         extras["Episode_Termination/failed"] = (self.reset_terminated[env_ids] & ~self._finished[env_ids]).sum()
         extras["Episode_Termination/finished"] = self._finished[env_ids].sum()
@@ -497,8 +551,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._pillar_contact_active[env_ids] = False
         self._finished[env_ids] = False
         extras["Episode_Termination/time_out"] = torch.count_nonzero(self.reset_time_outs[env_ids])
-        extras["Metrics/error_vel_xy"] = torch.mean(self._error_vel_xy_sum[env_ids] / episode_steps)
-        extras["Metrics/error_vel_yaw"] = torch.mean(self._error_vel_yaw_sum[env_ids] / episode_steps)
+        for name, errors in (("error_vel_xy", self._error_vel_xy_sum), ("error_vel_yaw", self._error_vel_yaw_sum)):
+            per_step = errors[env_ids] / episode_steps
+            extras["Metrics/" + name] = per_step.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0).mean()
         index_fill_(self._error_vel_xy_sum, env_ids, 0.0)
         index_fill_(self._error_vel_yaw_sum, env_ids, 0.0)
         self.extras["log"] = extras
