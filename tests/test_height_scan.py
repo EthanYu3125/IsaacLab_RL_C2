@@ -7,7 +7,7 @@ import warp as wp
 
 from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
 
-from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
+from Miislab_humanoid_gait_RL.assets.race_track import PillarShape, RaceLevel, RaceTrack, combine_piece_meshes
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.height_scan import compute_track_heights
 
 
@@ -51,14 +51,14 @@ def test_track_scan_uses_world_lane_width():
     torch.testing.assert_close(actual, torch.tensor([[0.2], [-0.1]]))
 
 
-def test_track_scan_detects_each_worlds_small_pillar_layout():
-    track = RaceTrack(RaceLevel.LEVEL3)
+@pytest.mark.parametrize("shape", list(PillarShape))
+def test_track_scan_detects_each_worlds_small_pillar_layout(shape):
+    track = RaceTrack(RaceLevel.LEVEL3).with_pillar_shape(shape)
     variants = [track, track.with_swapped_small_pillar_layouts()]
     meshes = []
     for variant in variants:
         colliders = [piece for piece in variant.pieces if piece.collision]
-        vertices = np.concatenate([piece.vertices for piece in colliders])
-        faces = np.concatenate([piece.faces + 8 * i for i, piece in enumerate(colliders)])
+        vertices, faces = combine_piece_meshes(colliders)
         meshes.append(convert_to_warp_mesh(vertices, faces, "cpu"))
 
     starts, _ = track.pillar_sections[1]
@@ -66,11 +66,12 @@ def test_track_scan_detects_each_worlds_small_pillar_layout():
         track.frame(start + track.pillar_depth / 2) for start in starts
     ]
     outer = track.width / 2 - 0.125
+    pair_center = (0.32 + (track.width - 0.010 - 2 * 0.32) / 3) / 2
     xy = np.stack(
         [
             first_point + first_normal * (outer - 0.10),
             middle_point,
-            middle_point + middle_normal * (outer - 0.16),
+            middle_point + middle_normal * pair_center,
             last_point + last_normal * (outer - 0.10),
         ]
     )

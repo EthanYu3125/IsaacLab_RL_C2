@@ -37,52 +37,56 @@ class RewardsCfg:
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
     termination = -100.0
     obstacle_collision = -15.0
-    centerline_deviation = -1.0
-    track_lin_vel_x_exp = 5.0
+    centerline_deviation = -0.1
+    track_lin_vel_x_exp = 7.5
     track_lin_vel_y_exp = 2.5
     track_ang_vel_z_exp = 7.5
     sideways_command_error = -0.5
     turning_command_error = -0.4
     ang_vel_xy_l2 = -0.2
-    flat_orientation_l2 = -2.5
-    torso_backward_lean_l2 = -1.0
-    torso_heading_error_l2 = -3.0
-    torso_lateral_lean_l2 = -6.0
+    flat_orientation_l2 = -2.0
+    torso_backward_lean_l2 = -0.7
+    torso_heading_error_l2 = -2.5
+    torso_lateral_lean_l2 = -5.0
     dof_torques_l2 = -1.5e-7
     dof_acc_l2 = -1.25e-7
-    action_rate_l2 = -0.0001
+    action_rate_l2 = -0.0005
     dof_pos_limits = -1.0
     joint_deviation_hip = -0.1
     joint_deviation_arms = -0.001
     joint_deviation_fingers = -0.05
     joint_deviation_torso = -0.1
     feet_air_time = 0.25
-    feet_slide = -0.5
-    feet_toe_out_l2 = -0.1
-    feet_toe_first_l2 = -1.0
+    feet_slide = -0.3
+    feet_toe_out_l2 = -0.05
+    feet_toe_first_l2 = -7.5
+    upright_height = 3.0
+    knee_ground_contact = -8.0
 
     # Weights for progress per meter, event bonuses, and penalties per second.
     forward_progress = 6
     finish_bonus = 800.0
-    terrain_pass_bonus = 30.0
-    pillar_pass_bonus = 60.0
+    terrain_pass_bonus = 40.0
+    pillar_pass_bonus = 80.0
     both_feet_airborne = -0.1
     prolonged_double_support = -0.5
     double_support_grace_steps = 10
-    standstill = -3.0
-    overspeed_l2 = -0.5
-    underspeed_l2 = -0.5
+    standstill = -2.0
+    overspeed_l2 = -1.0
+    underspeed_l2 = -1.0
     push_recovery_bonus = 2.0
     same_leading_foot_l2 = -0.5
     swing_hip_flexion = 0.35
-    alternating_touchdown = 0.2
+    alternating_touchdown = 3.0
     swing_foot_forward = 0.1
     stance_foot_backward = 0.05
     swing_foot_forward_relative = 0.1
     swing_foot_speed_cap = 1.0  # m/s projected along the translation command
     relative_foot_speed_cap = 1.0  # m/s along the torso's forward axis
-    touchdown_min_forward_speed = 0.3  # m/s along the course
-    touchdown_min_interval_steps = 20  # Minimum number of policy steps between rewarded landings.
+    touchdown_min_step_length = 0.20  # m ahead of the other foot, along the course
+    touchdown_target_step_length = 0.30  # m
+    touchdown_step_length_std = 0.10  # m, distance from the target at which the score halves
+    touchdown_min_interval_steps = 18  # Minimum number of policy steps between rewarded landings.
     standstill_speed_threshold = 0.1  # m/s
     underspeed_tolerance = 0.5  # m/s
     pillar_tracking_scale = 0.25
@@ -108,6 +112,7 @@ class RewardsCfg:
     turning_error_tolerance = 0.15  # rad/s
     feet_air_time_max = 0.4  # [s], single-stance time rewarded per step
     feet_contact_force_threshold = 1.0  # [N], a foot pushing harder than this counts as touching the ground
+    knee_ground_force_threshold = 1.0  # N, after excluding pillar and fence contacts
     # ==================== TODO: END ====================
 
 
@@ -256,10 +261,20 @@ def compute_rewards(
     rewards["terrain_pass_bonus"] = env.race.terrain_passes.float() / env.step_dt
     rewards["pillar_pass_bonus"] = env.race.pillar_passed.float() / env.step_dt
     support = env._touchdowns.support
+    left_support, right_support = support.unbind(dim=1)
+    stance_height = data.body_pos_w.torch[:, env._feet_body_ids, 2].masked_fill(~support, 0.0)
+    support_count = support.sum(dim=1)
+    mean_foot_height = stance_height.sum(dim=1) / support_count.clamp_min(1)
+    pelvis_height = data.body_pos_w.torch[:, env._pelvis_body_id, 2] - mean_foot_height
+    height_score = ((pelvis_height - 0.42) / (0.68 - 0.42)).clamp(0.0, 1.0)
+    upright_score = ((up_z - 0.85) / 0.15).clamp(0.0, 1.0)
+    grounded_upright = (support_count > 0) & ~env._knee_on_ground & ~env._failure_active
+    rewards["upright_height"] = (height_score * upright_score).masked_fill(~grounded_upright, 0.0)
+    rewards["knee_ground_contact"] = env._knee_on_ground.float()
     rewards["both_feet_airborne"] = (~support.any(dim=1)).float()
     support_steps = env._touchdowns.double_support_steps
     rewards["prolonged_double_support"] = (support_steps > cfg.double_support_grace_steps).float()
-    rewards["alternating_touchdown"] = env._touchdowns.awarded.float() / env.step_dt
+    rewards["alternating_touchdown"] = env._touchdowns.reward_scale / env.step_dt
     planar_velocity = data.root_lin_vel_w.torch[:, :2]
     planar_speed = torch.linalg.norm(planar_velocity, dim=1)
     rewards["standstill"] = (moving & (planar_speed < cfg.standstill_speed_threshold)).float()
@@ -282,9 +297,9 @@ def compute_rewards(
     # Compare the swing foot's motion and the translation command in the same yaw frame.
     feet_vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch)[:, None], feet_vel_w)[..., :2]
     along_command = (feet_vel_yaw * command_direction[:, None]).sum(dim=-1)
-    swing_speed = along_command.masked_fill(support, 0.0).amax(dim=1)
+    right_swing_speed = along_command[:, 1].masked_fill(right_support, 0.0)
     active = moving & ~(env._failure_active | env._fence_contact_active | env._pillar_contact_active)
-    rewards["swing_foot_forward"] = swing_speed.clamp(0.0, cfg.swing_foot_speed_cap) * active
+    rewards["swing_foot_forward"] = right_swing_speed.clamp(0.0, cfg.swing_foot_speed_cap) * active
 
     fx, fy, fz, fw = data.body_quat_w.torch[:, env._feet_body_ids].unbind(dim=-1)
     foot_forward = torch.stack(
@@ -303,21 +318,22 @@ def compute_rewards(
     toe_down = (-(foot_forward * surface_normal).sum(dim=-1)).clamp(-1.0, 1.0).asin()
     toe_first = ((toe_down - math.radians(12.0)) / math.radians(20.0)).clamp(0.0, 1.0).square()
     early_support = loaded & (contact_time > 0.0) & (contact_time <= 0.10) & (surface_normal[..., 2] >= 0.7)
-    rewards["feet_toe_first_l2"] = toe_first.masked_fill(~early_support, 0.0).amax(dim=1)
+    toe_first = toe_first.masked_fill(~early_support, 0.0).amax(dim=1)
+    if cfg.feet_toe_first_l2 < 0:
+        toe_first = toe_first.clamp_max(0.5 / (-cfg.feet_toe_first_l2 * env.step_dt))
+    rewards["feet_toe_first_l2"] = toe_first
 
     # Measure each foot against the torso in the horizontal plane during single support.
     torso_vel_w = data.body_lin_vel_w.torch[:, env._torso_body_id]
     torso_yaw = yaw_quat(torso_quat)
     relative_x = quat_apply_inverse(torso_yaw[:, None], feet_vel_w - torso_vel_w[:, None])[..., 0]
-    single_support = active & (support[:, 0] ^ support[:, 1])
-    stance_speed = (-relative_x).masked_fill(~support, 0.0).amax(dim=1)
-    relative_swing_speed = relative_x.masked_fill(support, 0.0).amax(dim=1)
+    single_support = active & (left_support ^ right_support)
+    left_stance = active & left_support & ~right_support
+    stance_speed = (-relative_x[:, 0]).clamp_min(0.0)
     # Limit stance credit to forward torso motion so sliding a planted foot back cannot add reward.
     torso_forward = quat_apply_inverse(torso_yaw, torso_vel_w)[:, 0].clamp(0.0, cfg.relative_foot_speed_cap)
-    rewards["stance_foot_backward"] = torch.minimum(stance_speed, torso_forward) * single_support
-    rewards["swing_foot_forward_relative"] = (
-        relative_swing_speed.clamp(0.0, cfg.relative_foot_speed_cap) * single_support
-    )
+    rewards["stance_foot_backward"] = torch.minimum(stance_speed, torso_forward) * left_stance
+    rewards["swing_foot_forward_relative"] = relative_x[:, 1].clamp(0.0, cfg.relative_foot_speed_cap) * left_stance
     lead_seconds = env._touchdowns.same_lead_steps * env.step_dt
     lead_fraction = (lead_seconds - cfg.gait_lead_grace) / (cfg.gait_lead_full_penalty - cfg.gait_lead_grace)
     rewards["same_leading_foot_l2"] = lead_fraction.clamp(0.0, 1.0).square()

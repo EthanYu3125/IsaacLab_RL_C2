@@ -34,7 +34,7 @@ from isaaclab_tasks.utils import PresetCfg
 from isaaclab_assets import G1_MINIMAL_CFG
 
 from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
-from Miislab_humanoid_gait_RL.assets.race_track import WIDTH_MULTIPLIERS, RaceLevel, RaceTrack
+from Miislab_humanoid_gait_RL.assets.race_track import WIDTH_MULTIPLIERS, PillarShape, RaceLevel, RaceTrack
 
 from .rewards import RewardsCfg
 
@@ -176,6 +176,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     level3_speed_randomization: bool = True
     track_width_randomization: bool = True
     pillar_layout_randomization: bool = True
+    pillar_shape_randomization: bool = True
     track_friction_randomization: bool = True
     flat_ground_pushes: bool = True
     torso_contact_threshold = 1.0
@@ -193,6 +194,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
         self.level3_speed_randomization = False
         self.track_width_randomization = False
         self.pillar_layout_randomization = False
+        self.pillar_shape_randomization = False
         self.track_friction_randomization = False
         self.flat_ground_pushes = False
 
@@ -210,6 +212,8 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             if randomize_pillars
             else widths
         )
+        if self.pillar_shape_randomization and track.level == RaceLevel.LEVEL3:
+            geometries = [variant.with_pillar_shape(shape) for variant in geometries for shape in PillarShape]
         varied_geometry = len(geometries) > 1
         swap_options = (False, True) if track.level == RaceLevel.LEVEL3 and self.scene.num_envs > 1 else (False,)
         layouts = {

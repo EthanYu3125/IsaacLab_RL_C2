@@ -6,7 +6,7 @@ import pytest
 import torch
 from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
 
-from Miislab_humanoid_gait_RL.assets.race_track import WIDTH_MULTIPLIERS, RaceLevel, RaceTrack
+from Miislab_humanoid_gait_RL.assets.race_track import WIDTH_MULTIPLIERS, PillarShape, RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env_cfg import HumanoidGaitRlEnvCfg
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
@@ -47,11 +47,13 @@ def test_play_mode_shows_all_environments_and_enables_outcome_report():
     cfg.scene.num_envs = 128
     assert cfg.level3_speed_randomization
     assert cfg.pillar_layout_randomization
+    assert cfg.pillar_shape_randomization
     assert cfg.flat_ground_pushes
     assert cfg.sim.default_visualizer_cfg.max_visible_envs == 1
     cfg.play_mode()
     assert not cfg.level3_speed_randomization
     assert not cfg.pillar_layout_randomization
+    assert not cfg.pillar_shape_randomization
     assert not cfg.flat_ground_pushes
     assert cfg.scene.num_envs == 128
     assert cfg.sim.default_visualizer_cfg.max_visible_envs is None
@@ -98,7 +100,7 @@ def test_level3_uses_fixed_terrain_speeds_at_the_same_world_stations_in_both_dir
     expected[bends] = 0.8
     expected[(stations >= entries[0]) & (stations < exits[0])] = 0.8
     expected[(stations >= entries[1]) & (stations < exits[1])] = 1.2
-    expected[pillars] = 0.7
+    expected[pillars] = 0.5
     np.testing.assert_allclose(race.speed.numpy(), expected, rtol=1e-6)
 
     pillar = np.flatnonzero((stations > first) & (stations < last))[0]
@@ -280,19 +282,28 @@ def test_pillar_rows_and_fixed_terrain_heights(width_scale):
         for starts, rows in variant.pillar_sections:
             for start, sides in zip(starts, rows, strict=True):
                 size = 0.20 if len(sides) == 3 else 0.32
+                if len(sides) == 2 and width == 2.0:
+                    size = 0.24875
                 point, normal = track.frame(start + (track.pillar_depth - size) / 2)
                 edges = []
                 for side in sides:
                     coordinates = (next(pillars).vertices[[0, 3], :2] - point) @ normal
                     left, right = coordinates
                     assert right - left == pytest.approx(size)
-                    if side:
+                    if side and len(sides) == 3:
                         assert width / 2 - 0.005 - max(abs(left), abs(right)) == pytest.approx(0.12)
-                    else:
+                    if not side:
                         assert (left + right) / 2 == pytest.approx(0.0)
                     edges.append((left, right))
-                for (_, end), (start, _) in zip(edges[:-1], edges[1:], strict=True):
-                    assert start - end >= 0.575 - 1e-6
+                if len(sides) == 2:
+                    half = width / 2 - 0.005
+                    (left_lo, left_hi), (right_lo, right_hi) = edges
+                    expected = (2 * half - 2 * size) / 3
+                    np.testing.assert_allclose([left_lo + half, right_lo - left_hi, half - right_hi], expected)
+                    assert expected >= 0.4975 - 1e-6
+                if len(sides) == 3:
+                    for (_, end), (start, _) in zip(edges[:-1], edges[1:], strict=True):
+                        assert start - end >= 0.575 - 1e-6
         assert next(pillars, None) is None
 
     tops = {
@@ -361,7 +372,7 @@ def test_level3_assigns_alternating_bend_material_layouts(count):
 def test_training_swaps_complementary_small_pillar_layouts(monkeypatch, randomize_width):
     def asset_path(track, *, swap_bend_materials, prioritize_friction):
         choices = tuple(len(rows[0]) for _, rows in track.pillar_sections[1:])
-        return f"track-{track.width}-{choices}-{swap_bend_materials}.usda"
+        return f"track-{track.width}-{choices}-{track.pillar_shape}-{swap_bend_materials}.usda"
 
     monkeypatch.setattr(RaceTrack, "usd_path", asset_path)
     monkeypatch.setattr(np.random, "randint", np.random.default_rng(42).integers)
@@ -370,11 +381,12 @@ def test_training_swaps_complementary_small_pillar_layouts(monkeypatch, randomiz
     cfg.track_width_randomization = randomize_width
     cfg.scene.num_envs = 4000
     layouts = list(cfg.configure_race(track).values())
-    assert len(layouts) == (20 if randomize_width else 4)
+    assert len(layouts) == (80 if randomize_width else 16)
     assert not cfg.sim.physics.solver_cfg.use_mujoco_contacts
     choices = cfg.scene.clone_cfg.clone_strategy(np.ones(len(layouts)), cfg.scene.num_envs)
     np.testing.assert_array_equal(choices % 2, np.arange(cfg.scene.num_envs) % 2)
-    assert (np.bincount(choices, minlength=len(layouts)) > 50).all()
+    assert (np.bincount(choices, minlength=len(layouts)) > 0).all()
+    assert {t.pillar_shape for t, _ in layouts} == set(PillarShape)
     assert {tuple(tuple(map(len, rows)) for _, rows in t.pillar_sections[1:]) for t, _ in layouts} == {
         ((3, 2, 1), (1, 2, 3)),
         ((1, 2, 3), (3, 2, 1)),
@@ -444,7 +456,7 @@ def test_level3_speed_is_sampled_per_world_at_reset_and_fixed_for_the_episode():
         nominal.gate.copy_(gates)
         randomized.gate.copy_(gates)
         points, normals = zip(*(track.frame(station) for station in stations), strict=True)
-        approach_xy = torch.as_tensor(np.stack(points) + 0.8 * np.stack(normals), dtype=torch.float32)
+        approach_xy = torch.as_tensor(np.stack(points) + 0.9 * np.stack(normals), dtype=torch.float32)
         approach_yaw = torch.tensor([math.atan2(-n[0], n[1]) for n in normals])
         approach_yaw[half:] += math.pi
         approach = nominal.commands(approach_xy, approach_yaw)
@@ -464,21 +476,21 @@ def test_level3_speed_is_sampled_per_world_at_reset_and_fixed_for_the_episode():
 def test_sprint_commands_steer_to_centerline_and_keep_pointing_forward_after_finish():
     track = RaceTrack(sprint_length=12.0)
     xy = torch.tensor(
-        [[4.0, 0.0], [4.0, 0.8], [4.0, -0.6], [4.0, 0.4], [4.0, 0.0], [11.5, 0.5], [12.0, 0.0], [12.2, 0.6]]
+        [[4.0, 0.0], [4.0, 0.8], [4.0, -0.9], [4.0, 0.4], [4.0, 0.0], [11.5, 0.5], [12.0, 0.0], [12.2, 0.6]]
     )
     yaw = torch.tensor([0.0, 0.0, 0.0, 3.0, math.tau - 0.25, 0.0, 0.0, 0.0])
     race = RaceProgress(track, len(xy), "cpu", speed=0.8)
     commands = race.commands(xy, yaw)
 
-    left_correction = 2 * math.atan2(0.30, 1.5)
-    right_correction = 2 * math.atan2(0.10, 1.5)
+    left_correction = 2 * math.atan2(0.055, 1.5)
+    right_correction = 2 * math.atan2(0.155, 1.5)
     torch.testing.assert_close(
         commands,
         torch.tensor(
             [
                 [0.8, 0.0, 0.0],
-                [0.8, -0.24, -left_correction],
-                [0.8, 0.08, right_correction],
+                [0.8, -0.044, -left_correction],
+                [0.8, 0.124, right_correction],
                 [0.0, 0.0, -1.0],
                 [0.8, 0.0, 0.5],
                 [0.8, 0.0, 0.0],
@@ -505,12 +517,12 @@ def test_sprint_environment_refreshes_commands_from_each_worlds_local_pose():
     )
     env._position = lambda: HumanoidGaitRlEnv._position(env)
     HumanoidGaitRlEnv._update_commands(env)
-    turn = 2 * math.atan2(0.30, 1.5)
-    torch.testing.assert_close(env._commands, torch.tensor([[0.8, -0.24, -turn], [0.8, 0.24, turn]]))
+    turn = 2 * math.atan2(0.055, 1.5)
+    torch.testing.assert_close(env._commands, torch.tensor([[0.8, -0.044, -turn], [0.8, 0.044, turn]]))
 
     data.heading_w.torch[0] = 0.2
     HumanoidGaitRlEnv._update_commands(env)
-    torch.testing.assert_close(env._commands[0], torch.tensor([0.8, -0.24 * math.cos(0.2), -turn - 0.4]))
+    torch.testing.assert_close(env._commands[0], torch.tensor([0.8, -0.044 * math.cos(0.2), -turn - 0.4]))
 
     data.root_pos_w.torch[0] = origins[0] + torch.tensor([0.0, 0.0, 0.8])
     data.heading_w.torch[0] = 0.0
@@ -538,11 +550,20 @@ def test_lap_sideways_commands_follow_the_centerline_in_both_directions(level):
     nominal = race.commands(centers, yaw)
     for offset in (-0.49, 0.06, 0.49):
         torch.testing.assert_close(race.commands(centers + offset * left, yaw), nominal, atol=1e-4, rtol=0.0)
-    for offset, expected in ((0.80, -0.24), (-0.80, 0.24)):
+    for offset, expected in ((0.80, -0.044), (-0.80, 0.044)):
         commands = race.commands(centers + offset * left, yaw)
         assert (commands[:, 0] > 0.0).all()
         torch.testing.assert_close(commands[:, 1], torch.full((2,), expected), atol=0.01, rtol=0.0)
         assert ((commands[:, 2] - nominal[:, 2]) * offset < 0.0).all()
+
+
+def test_fence_threshold_uses_each_worlds_actual_width():
+    race = RaceProgress(RaceTrack(), 2, "cpu", lane_widths=[2.0, 3.0])
+    yaw = torch.zeros(2)
+    within_lane = torch.tensor([[4.0, 0.495], [4.0, -0.995]])
+    torch.testing.assert_close(race.commands(within_lane, yaw)[:, 1:], torch.zeros((2, 2)), atol=1e-6, rtol=0)
+    near_fence = within_lane + torch.tensor([[0.0, 0.10], [0.0, -0.10]])
+    torch.testing.assert_close(race.commands(near_fence, yaw)[:, 1], torch.tensor([-0.08, 0.08]))
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
@@ -699,8 +720,9 @@ def test_circuit_progress_does_not_credit_backtracking_or_reentry(level):
         assert race.forward_progress.item() == pytest.approx(expected, abs=0.01)
 
 
-def test_obstacles_and_friction_are_in_collision_asset():
-    track = RaceTrack(RaceLevel.LEVEL3)
+@pytest.mark.parametrize("shape", list(PillarShape))
+def test_obstacles_and_friction_are_in_collision_asset(shape):
+    track = RaceTrack(RaceLevel.LEVEL3).with_pillar_shape(shape)
     cfg = HumanoidGaitRlEnvCfg()
     cfg.play_mode()
     cfg.configure_race(track)
@@ -712,9 +734,11 @@ def test_obstacles_and_friction_are_in_collision_asset():
     assert {"Pillar", "Box", "Stair", "Rough", "Wave", "Hill", "Fence"} <= parts
     pillars = [p for p in track.pieces if p.name.startswith("Pillar")]
     assert len(pillars) == 21
+    vertex_counts = {PillarShape.SQUARE: 8, PillarShape.CIRCLE: 32, PillarShape.TRIANGLE: 6, PillarShape.HEXAGON: 12}
     for pillar in pillars:
         prim = stage.GetPrimAtPath(f"/RaceTrack/{pillar.name}")
         assert prim.HasAPI(UsdPhysics.CollisionAPI)
+        assert len(pillar.vertices) == vertex_counts[shape]
         np.testing.assert_allclose(np.asarray(UsdGeom.Mesh(prim).GetPointsAttr().Get()), pillar.vertices, atol=1e-5)
     swapped = Usd.Stage.Open(track.usd_path(swap_bend_materials=True))
     for material, friction, other in (("mud", 0.5, 1.5), ("dirt", 1.5, 0.5), ("road", 1.0, 1.0)):

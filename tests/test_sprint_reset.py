@@ -38,6 +38,7 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     env._push_recovery = PushRecovery(3, "cpu")
     env._push_recovery.remaining.fill_(3)
     env._failure_active = torch.ones(3, dtype=torch.bool)
+    env._knee_on_ground = torch.ones(3, dtype=torch.bool)
     env._fence_contact_active = torch.ones(3, dtype=torch.bool)
     env._pillar_contact_active = torch.ones(3, dtype=torch.bool)
     env._finished = torch.zeros(3, dtype=torch.bool)
@@ -109,6 +110,7 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     assert env._touchdowns.double_support_steps.tolist() == [0, 11, 0]
     assert env._touchdowns.same_lead_steps.tolist() == [0, 40, 0]
     assert env._failure_active.tolist() == [False, True, False]
+    assert env._knee_on_ground.tolist() == [False, True, False]
     assert env._fence_contact_active.tolist() == [False, True, False]
     assert env._pillar_contact_active.tolist() == [False, True, False]
     assert env._push_force_w.bool().any(dim=(1, 2)).tolist() == [False, True, False]

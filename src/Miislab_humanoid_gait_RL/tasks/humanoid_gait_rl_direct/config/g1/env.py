@@ -19,7 +19,13 @@ from isaaclab.utils import index_fill_
 from isaaclab.utils.math import quat_apply, quat_apply_inverse, yaw_quat
 from isaaclab.utils.warp import convert_to_warp_mesh
 
-from Miislab_humanoid_gait_RL.assets.race_track import TRACK_VARIATION, RaceLevel, RaceTrack, track_material
+from Miislab_humanoid_gait_RL.assets.race_track import (
+    TRACK_VARIATION,
+    RaceLevel,
+    RaceTrack,
+    combine_piece_meshes,
+    track_material,
+)
 
 from .height_scan import compute_track_heights
 from .race import RaceProgress, finish_vertices
@@ -111,6 +117,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._new_obstacle_collision = self._failed.clone()
         self._centerline_deviation = self._commands.new_zeros(self.num_envs)
         self._failure_active = self._failed.clone()
+        self._knee_on_ground = self._failed.clone()
         self._fence_contact_active = self._failed.clone()
         self._pillar_contact_active = self._failed.clone()
         self._finished = self._failed.clone()
@@ -119,6 +126,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         )
         self._touchdowns = AlternatingTouchdowns(self.num_envs, self.device)
         (self._torso_body_id,), _ = self._robot.find_bodies("torso_link")
+        (self._pelvis_body_id,), _ = self._robot.find_bodies("pelvis")
         self._push_force_w = self._commands.new_zeros((self.num_envs, 1, 3)) if cfg.flat_ground_pushes else None
         self._push_recovery = PushRecovery(self.num_envs, self.device) if cfg.flat_ground_pushes else None
         self._push_duration_steps = max(1, round(0.10 / self.step_dt))
@@ -131,8 +139,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         for track, _ in world_layouts:
             if track not in meshes:
                 colliders = [p for p in track.pieces if p.collision]
-                vertices = np.concatenate([p.vertices for p in colliders])
-                faces = np.concatenate([p.faces + 8 * i for i, p in enumerate(colliders)])
+                vertices, faces = combine_piece_meshes(colliders)
                 meshes[track] = convert_to_warp_mesh(vertices, faces, self.device)
         self._track_meshes = tuple(meshes.values())
         self._track_mesh_ids = (
@@ -163,10 +170,14 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # bodies: contact sensor indices and the matching articulation body indices, feet ordered [left, right]
         feet = ["left_ankle_roll_link", "right_ankle_roll_link"]
         self._feet_sensor_ids, _ = self._contact_sensor.find_sensors(feet, preserve_order=True)
+        knees = ["left_knee_link", "right_knee_link"]
+        self._knee_sensor_ids, _ = self._contact_sensor.find_sensors(knees, preserve_order=True)
         self._torso_sensor_ids, _ = self._contact_sensor.find_sensors("torso_link")
         self._fence_torso_sensor_ids, _ = self.scene["fence_contact"].find_sensors("torso_link")
+        self._fence_knee_sensor_ids, _ = self.scene["fence_contact"].find_sensors(knees, preserve_order=True)
         if self.track.level == RaceLevel.LEVEL3:
             self._pillar_torso_sensor_ids, _ = self.scene["pillar_contact"].find_sensors("torso_link")
+            self._pillar_knee_sensor_ids, _ = self.scene["pillar_contact"].find_sensors(knees, preserve_order=True)
         self._feet_body_ids, _ = self._robot.find_bodies(feet, preserve_order=True)
 
         # logging: per-episode sum of each reward term, created the first time a term is seen
@@ -322,11 +333,14 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # Remove obstacle forces before treating torso contact as a fall.
         torso_fence = fence[:, :, self._fence_torso_sensor_ids].sum(dim=-2)
         torso = torso - torso_fence
+        knee_forces = contact.net_normal_forces_w.torch[:, self._knee_sensor_ids]
+        knee_ground_forces = knee_forces - fence[:, 0, self._fence_knee_sensor_ids].sum(dim=-2)
         fence_contact = fence[:, 0].ne(0).flatten(1).any(1)
         new_collision = fence_contact & ~self._fence_contact_active
         if level == RaceLevel.LEVEL3:
             pillar = self.scene["pillar_contact"].data.normal_force_matrix_w_history.torch
             torso = torso - pillar[:, :, self._pillar_torso_sensor_ids].sum(dim=-2)
+            knee_ground_forces = knee_ground_forces - pillar[:, 0, self._pillar_knee_sensor_ids].sum(dim=-2)
             pillar_contact = pillar[:, 0].ne(0).flatten(1).any(1)
             new_collision |= pillar_contact & ~self._pillar_contact_active
             self._pillar_contact_active.copy_(pillar_contact)
@@ -372,6 +386,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             crossed = self.race.update(position, failure, fallen=fallen)
             forward_speed = (planar_velocity * self.race.course_tangent).sum(dim=1)
         rewards_cfg = self.cfg.rewards
+        self._knee_on_ground.copy_((knee_ground_forces.norm(dim=-1) > rewards_cfg.knee_ground_force_threshold).any(1))
         self._centerline_deviation.copy_(
             self.race.centerline_penalty(
                 self.step_dt,
@@ -381,10 +396,15 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             )
         )
         foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
-        self._touchdowns.update(foot_forces_z, self.episode_length_buf, forward_speed, failure, rewards_cfg)
         foot_pos = data.body_pos_w.torch[:, self._feet_body_ids]
+        foot_separation = foot_pos[:, 0] - foot_pos[:, 1]
+        if level == RaceLevel.LEVEL1:
+            left_step_length = foot_separation[:, 0]
+        else:
+            left_step_length = (foot_separation[:, :2] * self.race.course_tangent).sum(dim=1)
+        self._touchdowns.update(foot_forces_z, self.episode_length_buf, left_step_length, failure, rewards_cfg)
         torso_yaw = yaw_quat(data.body_quat_w.torch[:, self._torso_body_id])
-        left_ahead = quat_apply_inverse(torso_yaw, foot_pos[:, 0] - foot_pos[:, 1])[:, 0]
+        left_ahead = quat_apply_inverse(torso_yaw, foot_separation)[:, 0]
         forward_gait = (
             ~failure
             & self.race.on_flat_road()
@@ -453,6 +473,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._new_obstacle_collision[env_ids] = False
         self._centerline_deviation[env_ids] = 0.0
         self._failure_active[env_ids] = False
+        self._knee_on_ground[env_ids] = False
         self._fence_contact_active[env_ids] = False
         self._pillar_contact_active[env_ids] = False
         self._finished[env_ids] = False

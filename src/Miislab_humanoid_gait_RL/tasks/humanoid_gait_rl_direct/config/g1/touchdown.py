@@ -16,6 +16,7 @@ class AlternatingTouchdowns:
     def __init__(self, count: int, device: torch.device | str):
         self.support = torch.zeros((count, 2), dtype=torch.bool, device=device)
         self.awarded = torch.zeros(count, dtype=torch.bool, device=device)
+        self.reward_scale = torch.zeros(count, device=device)
         self.double_support_steps = torch.zeros(count, dtype=torch.long, device=device)
         self.same_lead_steps = torch.zeros_like(self.double_support_steps)
         self.forward_gait = torch.zeros_like(self.awarded)
@@ -27,20 +28,21 @@ class AlternatingTouchdowns:
         self,
         upward_forces: torch.Tensor,
         step: torch.Tensor,
-        forward_speed: torch.Tensor,
+        left_step_length: torch.Tensor,
         failed: torch.Tensor,
         cfg: RewardsCfg,
     ) -> None:
         support = upward_forces > cfg.feet_contact_force_threshold
         landed = support & ~self.support
         first_reward = self._last_reward_step < 0
-        first_foot = landed[:, 0] & (first_reward | self._expect_first_foot)
-        second_foot = landed[:, 1] & (first_reward | ~self._expect_first_foot)
+        min_length = cfg.touchdown_min_step_length
+        first_foot = landed[:, 0] & (left_step_length >= min_length) & (first_reward | self._expect_first_foot)
+        second_foot = landed[:, 1] & (-left_step_length >= min_length) & (first_reward | ~self._expect_first_foot)
         ready = first_reward | (step - self._last_reward_step >= cfg.touchdown_min_interval_steps)
-        eligible = (forward_speed >= cfg.touchdown_min_forward_speed) & ~failed
         # The first sample establishes the previous contact state after reset.
-        self.awarded[:] = (step > 1) & eligible & ready & (first_foot | second_foot)
-        # If both feet land together before the first reward, select just the first foot.
+        self.awarded[:] = (step > 1) & ~failed & ready & (first_foot | second_foot)
+        length_error = (left_step_length.abs() - cfg.touchdown_target_step_length) / cfg.touchdown_step_length_std
+        self.reward_scale.copy_(torch.where(self.awarded, (1.0 + length_error.square()).reciprocal(), 0.0))
         self._expect_first_foot[:] = torch.where(self.awarded, ~first_foot, self._expect_first_foot)
         self._last_reward_step[:] = torch.where(self.awarded, step, self._last_reward_step)
         self.double_support_steps[:] = torch.where(support.all(dim=1), self.double_support_steps + 1, 0)
@@ -62,6 +64,7 @@ class AlternatingTouchdowns:
     def reset(self, env_ids: torch.Tensor) -> None:
         self.support[env_ids] = False
         self.awarded[env_ids] = False
+        self.reward_scale[env_ids] = 0.0
         self.double_support_steps[env_ids] = 0
         self.same_lead_steps[env_ids] = 0
         self.forward_gait[env_ids] = False

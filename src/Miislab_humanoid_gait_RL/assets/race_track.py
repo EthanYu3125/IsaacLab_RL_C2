@@ -23,6 +23,16 @@ class RaceLevel(StrEnum):
     LEVEL3 = "LEVEL3"
 
 
+class PillarShape(StrEnum):
+    SQUARE = "square"
+    CIRCLE = "circle"
+    TRIANGLE = "triangle"
+    HEXAGON = "hexagon"
+
+
+FENCE_INNER_OVERHANG_M = 0.005
+
+
 # Counterclockwise top polygon, followed by its lower four vertices.
 FACES = [(0, 1, 2), (0, 2, 3), (6, 5, 4), (7, 6, 4)]
 for i in range(4):
@@ -68,7 +78,7 @@ class Piece:
     def faces(self) -> np.ndarray:
         # A sloping top can be nonplanar when the two cross-sections fan out.
         # Use the same convex surface for the visible mesh and the height scanner.
-        if self.vertices[0, 2] == self.vertices[1, 2]:
+        if len(self.vertices) == 8 and self.vertices[0, 2] == self.vertices[1, 2]:
             return np.asarray(FACES)
         vertices = self.vertices.astype(np.float32)
         hull = ConvexHull(vertices)
@@ -77,6 +87,13 @@ class Piece:
         inward = (np.cross(b - a, c - a) * hull.equations[:, :3]).sum(axis=1) < 0.0
         faces[inward] = faces[inward][:, [0, 2, 1]]
         return faces
+
+
+def combine_piece_meshes(pieces: list[Piece]) -> tuple[np.ndarray, np.ndarray]:
+    vertices = [piece.vertices for piece in pieces]
+    offsets = np.cumsum([0, *(len(points) for points in vertices[:-1])])
+    faces = [piece.faces + offset for piece, offset in zip(pieces, offsets, strict=True)]
+    return np.concatenate(vertices), np.concatenate(faces)
 
 
 class RaceTrack:
@@ -88,6 +105,7 @@ class RaceTrack:
     def __init__(self, level=RaceLevel.LEVEL1, width=2.5, sprint_length=10.0, oval_length=50.0):
         self.level = RaceLevel(level)
         self.width = width
+        self.pillar_shape = PillarShape.SQUARE
         self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 50, RaceLevel.LEVEL3: 180}[self.level]
         if not all(math.isfinite(v) and v > 0 for v in (width, sprint_length, oval_length)):
             raise ValueError("Track dimensions must be finite and positive")
@@ -207,6 +225,35 @@ class RaceTrack:
         track.__dict__.pop("pieces", None)
         return track
 
+    def with_pillar_shape(self, shape: PillarShape) -> RaceTrack:
+        """Use one cross-section for every pillar in this track prototype."""
+        track = copy(self)
+        track.pillar_shape = PillarShape(shape)
+        track.__dict__.pop("pieces", None)
+        return track
+
+    def _pillar(self, name: str, station: float, lateral: float, size: float) -> Piece:
+        if self.pillar_shape == PillarShape.SQUARE:
+            half = size / 2
+            return self.strip(
+                name, station - half, station + half, lateral - half, lateral + half, 1.14, "obstacle", bottom=0.04
+            )
+
+        sides, angle = {
+            PillarShape.CIRCLE: (16, 0.0),
+            PillarShape.TRIANGLE: (3, 0.0),
+            PillarShape.HEXAGON: (6, np.pi / 2),
+        }[self.pillar_shape]
+        angles = np.arange(sides) * (2 * np.pi / sides) + angle
+        x, y = np.cos(angles), np.sin(angles)
+        scale = size / np.ptp(y)
+        longitudinal = (x - (x.min() + x.max()) / 2) * scale
+        cross_track = lateral + y * scale
+        points, normals = np.stack([self.frame(s) for s in station + longitudinal]).transpose(1, 0, 2)
+        xy = points + cross_track[:, None] * normals
+        vertices = np.vstack((np.column_stack((xy, np.full(sides, 1.14))), np.column_stack((xy, np.full(sides, 0.04)))))
+        return Piece(name, vertices, "obstacle")
+
     def strip(self, name, a, b, lo, hi, top, material, bottom=0.0, collision=True):
         pa, na = self.frame(a)
         pb, nb = self.frame(b)
@@ -308,12 +355,18 @@ class RaceTrack:
             for starts, rows in self.pillar_sections:
                 for s, offsets in zip(starts, rows, strict=True):
                     size = min(0.20 if len(offsets) == 3 else self.pillar_depth, self.width * 0.16)
-                    start = s + (self.pillar_depth - size) / 2
-                    # Posts extend 5 mm inside the lane. Leave 12 cm to their inner face.
-                    outside_offset = half - min(0.125, self.width * 0.10) - size / 2
+                    center = s + self.pillar_depth / 2
+                    if len(offsets) == 2:
+                        # Narrow lanes use smaller columns to preserve three passable, equal gaps.
+                        inside_width = self.width - 2 * min(FENCE_INNER_OVERHANG_M, self.width * 0.05)
+                        min_gap = min(0.50, inside_width / 4)
+                        size = min(size, (inside_width - 3 * min_gap) / 2)
+                        gap = (inside_width - 2 * size) / 3
+                        outside_offset = (gap + size) / 2
+                    else:
+                        outside_offset = half - min(0.125, self.width * 0.10) - size / 2
                     for side in offsets:
-                        y = side * outside_offset
-                        add("Pillar", start, start + size, y - size / 2, y + size / 2, 1.14, "obstacle", bottom=0.04)
+                        pieces.append(self._pillar(f"Pillar_{len(pieces)}", center, side * outside_offset, size))
         finish = self.length if self.level == RaceLevel.LEVEL1 else 0.0
         for i in range(2):
             for j in range(10):
@@ -380,8 +433,8 @@ class RaceTrack:
                     mesh.GetPrim().CreateAttribute("mjc:priority", Sdf.ValueTypeNames.Int).Set(1)
         for material, parts in visuals.items():
             if parts:
-                indices = np.concatenate([part.faces + 8 * i for i, part in enumerate(parts)])
-                make_mesh("Visual_" + material, np.concatenate([part.vertices for part in parts]), indices, material)
+                vertices, indices = combine_piece_meshes(parts)
+                make_mesh("Visual_" + material, vertices, indices, material)
         content = stage.GetRootLayer().ExportToString().encode()
         cache = Path(tempfile.gettempdir()) / "miislab_race_tracks"
         cache.mkdir(exist_ok=True)

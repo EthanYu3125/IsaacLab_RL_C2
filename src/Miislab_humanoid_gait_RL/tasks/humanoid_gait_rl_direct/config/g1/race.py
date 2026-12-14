@@ -5,9 +5,11 @@ import math
 import numpy as np
 import torch
 
+from Miislab_humanoid_gait_RL.assets.race_track import FENCE_INNER_OVERHANG_M
+
 STATIONARY_RADIUS_M = 0.30
 STATIONARY_TIMEOUT_S = 3.0
-CENTERLINE_COMMAND_DEADBAND_M = 0.50
+FENCE_CORRECTION_DISTANCE_M = 0.50
 
 
 class RaceProgress:
@@ -85,7 +87,7 @@ class RaceProgress:
                 profile[(stations >= entry) & (stations < exit)] = bend_speed
             entries, exits = track.pillar_section_bounds.T
             pillars = ((stations[:, None] >= entries) & (stations[:, None] <= exits)).any(axis=1)
-            profile[pillars] = 0.7
+            profile[pillars] = 0.5
             return self.center.new_tensor(profile)
 
         # Leave margin under the yaw-rate limit and allow 10% of the reference time for startup.
@@ -279,8 +281,9 @@ class RaceProgress:
                 speed = self._section_approach_speed(xy, nearest, speed)
         if self._randomize_speed:
             speed = speed * self.speed_scale
-        # Steer along the course inside the deadband. Correct only the lateral excess beyond it.
-        correction = (lateral_error.abs() - CENTERLINE_COMMAND_DEADBAND_M).clamp_min(0.0) * lateral_error.sign()
+        # Correct inward as the robot approaches its environment's inner fence face.
+        fence_clearance = self.half_widths - FENCE_INNER_OVERHANG_M - lateral_error.abs()
+        correction = (FENCE_CORRECTION_DISTANCE_M - fence_clearance).clamp_min(0.0) * lateral_error.sign()
         target_yaw = torch.atan2(steering_y + tangent_x * correction, steering_x - tangent_y * correction)
         error = target_yaw - yaw
         error = torch.atan2(error.sin(), error.cos())
