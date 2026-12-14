@@ -52,6 +52,11 @@ class RewardsCfg:
     pillar_proximity = 0.0
     level3_forward_speed = 0.0
 
+    startup_training = False
+    base_height = 3.0
+    upright = 2.0
+    hip_pitch_excess = -2.0
+
     round_hip_motion = 0.75
     round_hip_phase = 0.25
     round_hip_clockwise = False
@@ -68,6 +73,20 @@ class RewardsCfg:
     feet_air_time_max = 0.4  # [s], single-stance time rewarded per step
     feet_contact_force_threshold = 1.0  # [N], a foot pushing harder than this counts as touching the ground
     # ==================== TODO: END ====================
+
+
+def startup_failed(height, up):
+    """LEVEL2 practice only. Height is relative to the flat track origin."""
+    return (height < 0.45) | (up < 0.5)
+
+
+def startup_scores(height, up, pitch_left, pitch_right):
+    """Use pitch deviations from rest. Allow ordinary strides within 0.65 rad."""
+    height_score = 1.0 / (1.0 + ((height - 0.74) / 0.12) ** 2)
+    upright_score = ((up - 0.5) * 2.0).clamp(0.0, 1.0)
+    left = (abs(pitch_left) - 0.65).clamp_min(0.0)
+    right = (abs(pitch_right) - 0.65).clamp_min(0.0)
+    return height_score, upright_score, (left**2 + right**2) * 0.5
 
 
 def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.Tensor]:
@@ -126,12 +145,30 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
     feet_vel = data.body_lin_vel_w.torch[:, env._feet_body_ids, :2]
     feet_slide = torch.sum(feet_vel.norm(dim=-1) * feet_contact, dim=1)
 
+    startup = cfg.startup_training and env.track.level.name == "LEVEL2"
+    base_height = upright_score = pitch_excess = torch.zeros_like(lin_vel_error)
+    tracking_gate = 1.0
+    if startup:
+        pitch_ids = env._round_hip_joint_ids[::2]
+        pitch = joint_pos[:, pitch_ids] - default_joint_pos[:, pitch_ids]
+        base_height, upright_score, pitch_excess = startup_scores(
+            data.root_pos_w.torch[:, 2] - env._terrain.env_origins[:, 2],
+            -data.projected_gravity_b.torch[:, 2],
+            pitch[:, 0],
+            pitch[:, 1],
+        )
+        tracking_gate = base_height * upright_score * ~env._failed
+
     round_hip_motion = torch.zeros_like(lin_vel_error)
     round_hip_phase = torch.zeros_like(lin_vel_error)
     round_hip_reverse = torch.zeros_like(lin_vel_error)
     stance_wrong_way = torch.zeros_like(lin_vel_error)
     clockwise = cfg.round_hip_clockwise and env.track.level.name == "LEVEL2"
-    if (cfg.round_hip_motion or cfg.round_hip_phase or clockwise) and env.track.level.name in ("LEVEL1", "LEVEL2"):
+    if (
+        not startup
+        and (cfg.round_hip_motion or cfg.round_hip_phase or clockwise)
+        and env.track.level.name in ("LEVEL1", "LEVEL2")
+    ):
         hip_ids = env._round_hip_joint_ids
         # Mirror the right roll axis so positive roll has the same meaning on either leg.
         scale = joint_pos.new_tensor(
@@ -199,9 +236,12 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         pillar_proximity = (1.0 - clearance / cfg.pillar_clearance_m).clamp(0.0, 1.0).square()
 
     return {
+        "base_height": base_height,
+        "upright": upright_score,
+        "hip_pitch_excess": pitch_excess,
         "termination": env._failed.float(),
-        "track_lin_vel_xy_exp": torch.exp(-lin_vel_error / cfg.tracking_std**2),
-        "track_ang_vel_z_exp": torch.exp(-yaw_rate_error / cfg.tracking_std**2),
+        "track_lin_vel_xy_exp": tracking_gate * torch.exp(-lin_vel_error / cfg.tracking_std**2),
+        "track_ang_vel_z_exp": tracking_gate * torch.exp(-yaw_rate_error / cfg.tracking_std**2),
         "ang_vel_xy_l2": ang_vel_xy,
         "flat_orientation_l2": flat_orientation,
         "dof_torques_l2": joint_torques,

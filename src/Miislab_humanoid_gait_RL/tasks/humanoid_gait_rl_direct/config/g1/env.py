@@ -20,7 +20,7 @@ from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
 from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel, RaceTrack
 
 from .race import RaceProgress, finish_vertices
-from .rewards import compute_rewards
+from .rewards import compute_rewards, startup_failed
 
 if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
@@ -206,7 +206,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._finished[:] = crossed & ~self._failed
         else:
             self._finished[:] = self.race.update(self._position())
-            return self._finished.clone(), time_out & ~self._finished
+            if not self.cfg.rewards.startup_training:
+                return self._finished.clone(), time_out & ~self._finished
+            data = self._robot.data
+            height = data.root_pos_w.torch[:, 2] - self._terrain.env_origins[:, 2]
+            self._failed[:] = startup_failed(height, -data.projected_gravity_b.torch[:, 2])
+            self._finished &= ~self._failed
         terminated = self._failed | self._finished
         return terminated, time_out & ~terminated
 
