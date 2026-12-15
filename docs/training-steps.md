@@ -17,34 +17,34 @@
 | B 腳踏車式旋轉 | LEVEL1 直行，兩腳在骨盆座標 X-Z 平面交替順轉 | 16/20 回合達到直行門檻，兩腳各有完整順轉，回放確認腳掌交替抬起與後蹬 |
 | C 仰躺借力起身 | LEVEL2 專用練習，載入 B 模型，取消跌倒終止 | 16/20 回合觀察到旋腿接地後起身，持續站穩 2 秒再前進 1 m |
 
-## B2｜從零訓練，對照手臂自由度
+## 12/16｜保留 22:39，另開 C 彈起訓練
 
-兩組皆從隨機初始化開始，不載入 B1 模型或優化器。LEVEL1 直道 10 m、1.2 m/s、512 環境、seed 42、初始學習率 0.0001，保留 KL 自適應。唯一差異是肩肘偏離預設姿勢的權重。第一組 0，第二組 −0.05。兩組手指均為 −0.05，動作變化均為 −0.003。
+12/15 22:39 組的 `best_agent.pt` 曾在 LEVEL3 通過柱林並完跑一次。保留為跑步基準，B2 的可見踩踏仍未達標。本輪先測起身，原 B2 指令仍在 `scripts/b2.sh`。
 
-在訓練伺服器專案根目錄執行。先跑兩組各 100 次 PPO 更新。核對各自 params/env.yaml 的 pedal_b2、joint_deviation_arms 和 params/agent.yaml 的 agent.learning_rate，確認無 NaN。每組的輸出目錄以啟動紀錄為準。
-
-```bash
-bash scripts/b2.sh smoke
-```
-
-正式訓練依序各跑 5000 次更新，兩組都重新初始化。保留兩個輸出目錄和 Git SHA。
+在訓練伺服器專案根目錄執行。腳本預設讀取 `logs/skrl/humanoid_gait_rl_g1/2026-12-15_22-39-09_ppo_torch/checkpoints/best_agent.pt`。若伺服器位置不同，以 SOURCE_PT 指定同檔。訓練前核對 SHA-256。新紀錄使用獨立的訓練輸出目錄。
 
 ```bash
-bash scripts/b2.sh train
+bash scripts/recovery.sh smoke
 ```
 
-回放相同訓練步數的 checkpoint，每組 20 回合。
+100 次更新後核對載入的是 best_agent.pt、fallen_fraction 為 0.75、首批仰躺姿勢無穿地、回饋無 NaN。正式訓練從同一基準續訓 5000 次，512 個環境，seed 42。
 
 ```bash
-read -r -p '手臂權重 0 的模型路徑 ' free_pt
-read -r -p '手臂權重 -0.05 的模型路徑 ' light_pt
-bash scripts/b2.sh play 0.0 "$free_pt"
-bash scripts/b2.sh play -0.05 "$light_pt"
+bash scripts/recovery.sh train
 ```
 
-### 選模
+### 驗收
 
-- 先看直行門檻與左右腳完整圈數。記錄 finished、max_lateral_m、pedal_left_turns_per_s、pedal_right_turns_per_s。任一腳沒有完整轉圈就不能算雙腳踩踏成功。
-- 比較 Metrics/pedal_pairs_per_s（雙腳完成圈數取較小者再除回合秒數）、pedal_rate_gap_hz、pedal_switches_per_s。側面回放確認兩腳反相、抬腳及接地後蹬。
-- 比較 Metrics/arm_deviation_rad（肩肘絕對偏移總和的時間平均）、身體搖晃、跌倒與雙臂是否協助平衡。兩組計分不同，不能只按總分選模。
-- B2 達標後再以入選模型練 C。C 使用 LEVEL2、bicycle_training=true、recovery_training=true、pedal_b2=false。
+先以原模型測基準，再用相同命令加上候選檔案。rise 固定仰躺，l2、l3 正常起跑且不啟用起身練習。兩關預設自動速度，若原回放有指定速度，請在兩次對照都設定相同的 SPEED。
+
+```bash
+read -r -p 'C 候選模型路徑 ' candidate
+for mode in rise l2 l3; do
+  bash scripts/recovery.sh "$mode"
+  bash scripts/recovery.sh "$mode" "$candidate"
+done
+```
+
+- rise 每組 20 回合。逐回合查看 recovery 的 pushed、launched、landed、stood、resumed。仰躺後 0.3 秒內不計推蹬。腳部支撐並上升後 0.6 秒內骨盆抬高 16 cm 計彈起，不要求完全離地。足部支撐、骨盆高至少 60 cm、直立投影至少 0.85、垂直速率低於 0.5 m/s 連續 0.2 秒計落地，連續 2 秒計站穩。接著保持直立沿起跑軸前進 1 m 計續行。
+- 訓練時約 75% 仰躺、25% 站立。Metrics/recovery_* 依仰躺子集統計，沒有仰躺樣本的重設批次不納入驗收。監看 recovery_trials。側面回放另記二次摔倒及是否確實用腳推地。
+- l2、l3 各記 20 回合的完賽、時間、柱林通過及首次跌倒位置。確認起身改善且跑步未退步才考慮選用新模型。保留 SHA、命令、設定、事件檔與逐回合紀錄。

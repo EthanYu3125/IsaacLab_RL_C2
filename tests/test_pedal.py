@@ -59,6 +59,7 @@ def test_contact_recovery():
     env.cfg.rewards.recovery_training = True
     state = env._pedals
     data = env._robot.data
+    state.fallen_start[0] = True
     data.root_pos_w.torch[:, 2] = 0.25
     data.root_lin_vel_w.torch[:, 2] = 0.2
     force = env._contact_sensor.data.net_normal_forces_w_history.torch
@@ -68,7 +69,12 @@ def test_contact_recovery():
     assert state.pushed.tolist() == [True, False]
     data.root_pos_w.torch[:, 2] = 0.78
     data.root_lin_vel_w.torch[:, 2] = 0.0
-    for _ in range(99):
+    step(env, 1.17)
+    assert state.launch_event.tolist() == [True, False]
+    for _ in range(9):
+        step(env, 1.17)
+    assert state.land_event.tolist() == [True, False]
+    for _ in range(89):
         step(env, 1.17)
     assert not state.stood.any()
     step(env, 1.17)
@@ -129,3 +135,44 @@ def test_b2_unilateral_motion_and_push_switch():
     assert state.push_switch[0]
     step(env, math.pi + 0.3)
     assert not state.push_switch[0]
+
+
+def test_supine_cohort_and_impact():
+    env = make_env()
+    cfg = env.cfg.rewards
+    cfg.recovery_training = True
+    state = env._pedals
+    pose = torch.zeros(2, 7)
+    pose[:, 2] = 0.78
+    pose[:, 6] = 1.0
+    ids = torch.arange(2)
+    state.sample_starts(ids, pose, env._terrain.env_origins, 0.0)
+    assert not state.fallen_start.any() and (pose[:, 2] == 0.78).all()
+    state.sample_starts(ids, pose, env._terrain.env_origins, 1.0)
+    assert (pose[:, 2] == 0.36).all() and torch.allclose(pose[:, 3:].norm(dim=1), torch.ones(2))
+    data = env._robot.data
+    data.root_pos_w.torch[:, 2] = 0.25
+    data.root_lin_vel_w.torch[:, 2] = 0.4
+    env._contact_sensor.data.net_normal_forces_w_history.torch[:, 0, 0, 2] = 50
+    env.episode_length_buf[:] = 5
+    step(env, 0)
+    assert not state.pushed.any()
+    env.episode_length_buf[:] = 30
+    step(env, 0)
+    assert state.pushed.all()
+    data.root_pos_w.torch[0, 2] += 0.20
+    step(env, 0)
+    scores = pedal_scores(env, cfg, {})
+    assert scores["recovery_launch"][0] > 0 and not state.launched[1]
+    assert not scores["pedal_motion"].any()
+    data.root_lin_vel_w.torch[:, 2] = -2.0
+    step(env, 0)
+    assert state.impact[0] > 0 and not state.impact[1]
+    assert not state.launch_event.any()
+    state.reset(torch.tensor([0]))
+    assert not state.launched.any() and state.pushed.tolist() == [False, True]
+    for _ in range(32):
+        step(env, 0)
+    data.root_pos_w.torch[1, 2] += 0.3
+    step(env, 0)
+    assert not state.launched[1]

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -43,7 +44,11 @@ class PedalState:
         self.stood = torch.zeros_like(self.down)
         self.resumed = torch.zeros_like(self.down)
         self.pushed = torch.zeros_like(self.down)
-        self.drive = torch.zeros_like(self.winding)
+        self.fallen_start = torch.zeros_like(self.down)
+        self.launched = torch.zeros_like(self.down)
+        self.landed = torch.zeros_like(self.down)
+        self.push_height = torch.zeros_like(self.winding[:, 0])
+        self.window = torch.zeros_like(self.push_height)
         self.walking = torch.zeros_like(self.down)
         self.hold = torch.zeros_like(self.down, dtype=torch.long)
         self.start_x = torch.zeros_like(self.down, dtype=torch.float32)
@@ -52,8 +57,19 @@ class PedalState:
     def reset(self, ids):
         for buffer in (self.previous, self.winding, self.paid_quarters, self.turn_counts, self.rate,
                        self.last_push, self.down, self.stood, self.resumed,
-                       self.pushed, self.drive, self.walking, self.hold, self.start_x, self.peak):
+                       self.pushed, self.launched, self.landed, self.push_height, self.window,
+                       self.walking, self.hold, self.start_x, self.peak):
             buffer[ids] = 0
+
+    def sample_starts(self, ids, root_pose, origins, fraction):
+        # LEVEL2 starts along +X. Randomize only the supine subset.
+        fallen = torch.rand_like(root_pose[:, 2]) < fraction
+        self.fallen_start[ids] = fallen
+        pitch = torch.empty_like(root_pose[:, 2]).uniform_(-1.57, -1.45)
+        root_pose[fallen, 2] = origins[ids, 2][fallen] + 0.36
+        root_pose[fallen, 3:7] = 0.0
+        root_pose[fallen, 4] = (pitch[fallen] * 0.5).sin()
+        root_pose[fallen, 6] = (pitch[fallen] * 0.5).cos()
 
     def update(self, env):
         cfg = env.cfg.rewards
@@ -107,20 +123,30 @@ class PedalState:
         height = root[:, 2] - env._terrain.env_origins[:, 2] - 0.04
         up = -data.projected_gravity_b.torch[:, 2]
         self.down = (height < 0.60) | (up < 0.85)
-        # Credit only new supported height gains, never repeated bouncing.
+        # Only supine starts can earn recovery milestones. Ignore the initial drop.
         loaded = support.any(1)
-        rising = data.root_lin_vel_w.torch[:, 2] > 0.05
-        # Require a recent clockwise sweep on the supporting side, not a spawn bounce.
-        self.drive = (self.drive * (1.0 - env.step_dt / 0.4) + self.delta).clamp_min(0.0)
-        drive_contact = (support & (self.drive > 0.5)).any(1)
-        pushing = drive_contact & rising & self.down & (env.episode_length_buf * env.step_dt > 0.3)
+        vz = data.root_lin_vel_w.torch[:, 2]
+        eligible = self.fallen_start & (env.episode_length_buf * env.step_dt > 0.3)
+        pushing = eligible & loaded & self.down & (vz > 0.1)
         self.pushed |= pushing
+        # Keep the start of each impulse, including any following flight.
+        start = pushing & (self.window <= 0)
+        self.push_height = torch.where(start, height, self.push_height)
+        self.window = torch.where(start, 0.6, (self.window - env.step_dt).clamp_min(0.0))
+        impulse = eligible & (self.window > 0)
         gain = (height.clamp(max=0.72) - self.peak).clamp_min(0.0)
-        self.lift = gain * pushing / env.step_dt
-        self.peak = torch.maximum(self.peak, height.clamp(max=0.72))
-        stable = ~self.down & loaded & (data.root_lin_vel_w.torch[:, 2].abs() < 0.5)
+        self.lift = gain * impulse / env.step_dt
+        self.peak = torch.where(eligible, torch.maximum(self.peak, height.clamp(max=0.72)), height)
+        self.launch_event = impulse & ~self.launched & (height - self.push_height >= 0.16)
+        self.launched |= self.launch_event
+        # Penalize rapid descent and tilt during the landing, including before contact.
+        landing = self.launched & ~self.landed
+        self.impact = landing * (height > 0.35) * ((-vz - 0.5).clamp(0, 3).square() + (0.85 - up).clamp_min(0))
+        stable = self.launched & ~self.down & loaded & (vz.abs() < 0.5)
         self.hold = torch.where(stable, self.hold + 1, 0)
-        ready = self.pushed & (self.hold * env.step_dt >= 2.0)
+        self.land_event = landing & (self.hold >= math.ceil(0.2 / env.step_dt))
+        self.landed |= self.land_event
+        ready = self.hold >= math.ceil(2.0 / env.step_dt)
         self.stand_event = ready & ~self.stood
         self.start_x = torch.where(ready & ~self.walking, root[:, 0], self.start_x)
         self.walking = (self.walking | ready) & ~self.down
@@ -189,6 +215,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             raise ValueError("B2 requires LEVEL1 and bicycle_training")
         if cfg.rewards.recovery_training and (not cfg.rewards.bicycle_training or self.track.level != RaceLevel.LEVEL2):
             raise ValueError("Recovery practice requires LEVEL2 and bicycle_training")
+        if not 0.0 <= cfg.rewards.fallen_fraction <= 1.0:
+            raise ValueError("fallen_fraction must be between 0 and 1")
         self._pedals = PedalState(self) if cfg.rewards.bicycle_training else None
 
         # logging: per-episode sum of each reward term, created the first time a term is seen
@@ -354,12 +382,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         root_pose[:, 2] += 0.04
         root_pose[:, 3:7] = self.race.spawn_quat
         if self.cfg.rewards.recovery_training:
-            # LEVEL2 starts along +X. Nearly supine, face up, with clearance to settle.
-            root_pose[:, 2] = self._terrain.env_origins[env_ids, 2] + 0.36
-            pitch = torch.empty_like(root_pose[:, 2]).uniform_(-1.57, -1.45)
-            root_pose[:, 3:7] = 0.0
-            root_pose[:, 4] = (pitch * 0.5).sin()
-            root_pose[:, 6] = (pitch * 0.5).cos()
+            # Save the previous cohort before assigning the next spawn.
+            was_fallen = self._pedals.fallen_start[env_ids].clone()
+            self._pedals.sample_starts(env_ids, root_pose, self._terrain.env_origins, self.cfg.rewards.fallen_fraction)
         root_vel = self._robot.data.default_root_vel.torch[env_ids].clone()
         # joints: default pose at rest
         joint_pos = self._robot.data.default_joint_pos.torch[env_ids].clone()
@@ -386,12 +411,17 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._max_lateral[env_ids] = 0.0
         if self._pedals is not None:
             if self.cfg.rewards.recovery_training:
-                stood = self._pedals.stood[env_ids].float().mean()
-                resumed = self._pedals.resumed[env_ids].float().mean()
-                extras["Metrics/recovery_stood"] = stood
-                extras["Metrics/recovery_resumed"] = resumed
-                if self.num_envs == 1 and env_ids.numel():
-                    print(f"recovery stood={float(stood):.0f} resumed={float(resumed):.0f}")
+                count = was_fallen.sum()
+                extras["Metrics/recovery_trials"] = count.float()
+                summary = []
+                for name in ("pushed", "launched", "landed", "stood", "resumed"):
+                    success = getattr(self._pedals, name)[env_ids] & was_fallen
+                    rate = success.sum().float() / count.clamp_min(1)
+                    extras["Metrics/recovery_" + name] = rate
+                    if self.num_envs == 1:
+                        summary.append(f"{name}={float(rate):.0f}")
+                if self.num_envs == 1 and count.item():
+                    print("recovery " + " ".join(summary))
             self._pedals.reset(env_ids)
         for name, total in self._hip_metric_sums.items():
             rate = (total[env_ids] / episode_steps).mean()

@@ -61,6 +61,10 @@ class RewardsCfg:
 
     bicycle_training = False
     recovery_training = False
+    fallen_fraction = 1.0
+    recovery_launch = 2.0
+    recovery_landing = 3.0
+    recovery_impact = -1.0
     pedal_b2 = False
     pedal_quarter = 0.2
     pedal_half = 0.3
@@ -140,10 +144,16 @@ def pedal_scores(env, cfg, metrics):
     gate = (forward / env.race.speed[0].clamp_min(0.1)).clamp(0.0, 1.0)
     gate = gate * (-data.projected_gravity_b.torch[:, 2]).clamp(0.0, 1.0) * ~env._failed
     if cfg.recovery_training:
-        # Allow cycling while down, but make staying down less valuable than walking.
-        gate = torch.where(state.down, torch.full_like(gate, 0.25), gate)
+        # Leave both legs free to push together. Resume the gait objective when upright.
+        gate = gate * ~state.down
     turn_credit = state.turn.float()
     bonuses = {}
+    if cfg.recovery_training:
+        bonuses = {
+            "recovery_launch": state.launch_event.float() / env.step_dt,
+            "recovery_landing": state.land_event.float() / env.step_dt,
+            "recovery_impact": state.impact,
+        }
     if cfg.pedal_b2:
         # Require both legs for phase credit and discount implausibly fast small loops.
         alternating = opposite.clamp_min(0.0) * motion.amin(1)
@@ -173,7 +183,7 @@ def pedal_scores(env, cfg, metrics):
         **bonuses,
         "pedal_motion": motion.mean(1) * gate,
         "pedal_alternate": alternating * gate,
-        "pedal_reverse": (-ratio).clamp(0.0, 1.0).mean(1),
+        "pedal_reverse": (-ratio).clamp(0.0, 1.0).mean(1) * ~state.down,
         "pedal_turn": turn_credit.mean(1) * gate / env.step_dt,
         "pedal_push": state.push * gate,
         "recovery_lift": state.lift,
@@ -254,8 +264,13 @@ def compute_rewards(
         )
         tracking_gate = base_height * upright_score * ~env._failed
 
+    arm_deviation = joint_deviation(env._arm_joint_ids)
     if cfg.recovery_training:
-        pitch_excess = pitch_excess * ~env._pedals.down
+        down = env._pedals.down
+        pitch_excess = pitch_excess * ~down
+        arm_deviation = arm_deviation * ~down
+        ang_vel_xy = torch.where(down, 0.2 * ang_vel_xy, ang_vel_xy)
+        tracking_gate = tracking_gate * ~down
     pedal_terms = pedal_scores(env, cfg, metrics) if cfg.bicycle_training else {}
 
     round_hip_motion = torch.zeros_like(lin_vel_error)
@@ -366,7 +381,7 @@ def compute_rewards(
         "action_rate_l2": action_rate,
         "dof_pos_limits": joint_pos_limits,
         "joint_deviation_hip": joint_deviation(env._hip_joint_ids),
-        "joint_deviation_arms": joint_deviation(env._arm_joint_ids),
+        "joint_deviation_arms": arm_deviation,
         "joint_deviation_fingers": joint_deviation(env._finger_joint_ids),
         "joint_deviation_torso": joint_deviation(env._torso_joint_ids),
         "feet_air_time": feet_air_time,
