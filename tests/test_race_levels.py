@@ -54,16 +54,12 @@ def test_play_mode_shows_all_environments_and_enables_outcome_report():
     assert cfg.level3_speed_randomization
     assert cfg.pillar_layout_randomization
     assert cfg.pillar_shape_randomization
-    assert cfg.terrain_height_randomization
-    assert cfg.stair_count_randomization
     assert cfg.flat_ground_pushes
     assert cfg.sim.default_visualizer_cfg.max_visible_envs == 1
     cfg.play_mode()
     assert not cfg.level3_speed_randomization
     assert not cfg.pillar_layout_randomization
     assert not cfg.pillar_shape_randomization
-    assert not cfg.terrain_height_randomization
-    assert not cfg.stair_count_randomization
     assert not cfg.flat_ground_pushes
     assert cfg.scene.num_envs == 128
     assert cfg.sim.default_visualizer_cfg.max_visible_envs is None
@@ -136,20 +132,6 @@ def test_level3_reduces_speed_one_and_a_half_metres_before_both_pillar_entrances
 
 
 @pytest.mark.unit
-def test_centerline_penalty_accumulates_caps_and_resets_per_world():
-    race = RaceProgress(RaceTrack(), 2, "cpu")
-    xy = torch.tensor([[2.0, 0.6], [2.0, -1.1]])
-    race.record_sprint_progress(xy, torch.zeros(2, dtype=torch.bool))
-    torch.testing.assert_close(race.centerline_penalty(1.0, 0.10, 0.5, 1.5), torch.tensor([0.75, 1.5]))
-    torch.testing.assert_close(race.centerline_penalty(4.0, 0.10, 0.5, 1.5), torch.tensor([1.25, 1.75]))
-    xy[0, 1] = 0.08
-    race.record_sprint_progress(xy, torch.zeros(2, dtype=torch.bool))
-    torch.testing.assert_close(race.centerline_penalty(1.0, 0.10, 0.5, 1.5), torch.tensor([0.0, 1.75]))
-    race.reset(torch.tensor([1]))
-    assert not race._centerline_integral.any()
-
-
-@pytest.mark.unit
 def test_stationary_timeout_uses_fixed_radius_and_resets_only_selected_worlds():
     race = RaceProgress(RaceTrack(), 4, "cpu")
     xy = torch.tensor([[0.30, 0.0], [0.0, 0.0], [0.0, 0.0], [0.25, 0.25]])
@@ -171,7 +153,7 @@ def test_stationary_timeout_uses_fixed_radius_and_resets_only_selected_worlds():
 
 @pytest.mark.unit
 @pytest.mark.parametrize("section", [0, 1, 2])
-def test_pillar_exemption_uses_the_same_physical_range_for_both_directions(section):
+def test_pillar_membership_uses_the_same_physical_range_for_both_directions(section):
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 2, "cpu")
     first, last = track.pillar_section_bounds[section]
@@ -181,11 +163,11 @@ def test_pillar_exemption_uses_the_same_physical_range_for_both_directions(secti
         race.gate[:] = (travel / track.length * len(race.gates)).floor().long()
         positions = [point + 0.5 * normal for point, normal in (track.frame(s) for s in stations)]
         race.update(torch.as_tensor(np.stack(positions), dtype=torch.float32))
-        return race.centerline_penalty(0.5, 0.10, 0.5, 1.5)
+        return race.in_pillars.clone()
 
-    torch.testing.assert_close(sample([first - 0.20, last + 0.20]), torch.full((2,), 0.5), atol=2e-3, rtol=0)
-    assert not sample([first + 0.20, last - 0.20]).any()
-    torch.testing.assert_close(sample([last + 0.20, first - 0.20]), torch.full((2,), 0.5), atol=2e-3, rtol=0)
+    assert not sample([first - 0.20, last + 0.20]).any()
+    assert sample([first + 0.20, last - 0.20]).all()
+    assert not sample([last + 0.20, first - 0.20]).any()
 
 
 @pytest.mark.unit
@@ -271,13 +253,18 @@ def test_pillar_rows_and_nominal_terrain_heights(width_scale):
         for starts, rows in variant.pillar_sections:
             np.testing.assert_allclose(np.diff(starts), 1.275)
             for start, sides in zip(starts, rows, strict=True):
-                size = 0.20 if len(sides) == 3 else 0.32
+                size = 0.32
                 point, normal = track.frame(start + (track.pillar_depth - size) / 2)
                 edges = [(next(pillars).vertices[[0, 3], :2] - point) @ normal for _ in sides]
                 half = width / 2 - 0.005
                 np.testing.assert_allclose(np.diff(edges, axis=1), size)
                 gaps = np.diff(np.r_[-half, np.ravel(edges), half])[::2]
-                np.testing.assert_allclose(gaps, (2 * half - len(sides) * size) / (len(sides) + 1))
+                equal_gap = (2 * half - len(sides) * size) / (len(sides) + 1)
+                if len(sides) == 3 and equal_gap < 0.50:
+                    assert (gaps[1:-1] >= 0.50).all()
+                    np.testing.assert_allclose(gaps[[0, -1]], 0.415, atol=2e-4)
+                else:
+                    np.testing.assert_allclose(gaps, equal_gap)
         assert next(pillars, None) is None
 
     tops = {
@@ -287,29 +274,12 @@ def test_pillar_rows_and_nominal_terrain_heights(width_scale):
     assert tops["Hill"][-1] == pytest.approx(0.342)
     assert tops["Wave"][-1] == pytest.approx(0.217, abs=1e-3)
     assert tops["Rough"] == pytest.approx([0.05875, 0.09625, 0.13375, 0.190])
-    assert tops["Stair"][-1] == pytest.approx(0.4855)
+    assert tops["Stair"] == pytest.approx([0.151375, 0.26275, 0.374125, 0.4855])
     assert tops["Box"] == pytest.approx([0.065, 0.140, 0.240])
 
 
 @pytest.mark.unit
-def test_terrain_height_randomization_scales_elevation_above_road_only():
-    track = RaceTrack(RaceLevel.LEVEL3)
-    variant = track.with_terrain_height_scales((0.7, 1.3, 0.73, 1.21, 1.1))
-    assert variant.terrain_height_scales != track.terrain_height_scales
-    for nominal, scaled in zip(track.pieces, variant.pieces, strict=True):
-        assert nominal.name == scaled.name
-        np.testing.assert_array_equal(nominal.vertices[:, :2], scaled.vertices[:, :2])
-        kind = nominal.name.split("_")[0]
-        factor = variant.terrain_height_scales.get(kind, 1.0)
-        np.testing.assert_allclose(
-            scaled.vertices[:4, 2] - track.surface_height,
-            (nominal.vertices[:4, 2] - track.surface_height) * factor,
-        )
-        np.testing.assert_array_equal(nominal.vertices[4:, 2], scaled.vertices[4:, 2])
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("count", [1, 4, 5])
+@pytest.mark.parametrize("count", [1, 4, 5, 24])
 def test_level3_assigns_alternating_bend_material_layouts(count):
     track = RaceTrack(RaceLevel.LEVEL3)
     cfg = HumanoidGaitRlEnvCfg()
@@ -345,14 +315,9 @@ def test_training_swaps_complementary_small_pillar_layouts(monkeypatch, randomiz
     assert len(layouts) == (80 if randomize_width else 16)
     assert not cfg.sim.physics.solver_cfg.use_mujoco_contacts
     choices = cfg.scene.clone_cfg.clone_strategy(np.ones(len(layouts)), cfg.scene.num_envs)
-    np.testing.assert_array_equal(choices % 2, np.arange(cfg.scene.num_envs) % 2)
+    assert np.count_nonzero(choices % 2) == cfg.scene.num_envs // 2
     assert (np.bincount(choices, minlength=len(layouts)) > 0).all()
     assert {t.pillar_shape for t, _ in layouts} == set(PillarShape)
-    assert {t.stair_count for t, _ in layouts} == {3, 4, 5, 6}
-    heights = np.array([list(t.terrain_height_scales.values()) for t, _ in layouts])
-    assert ((heights >= 0.7) & (heights <= 1.3)).all()
-    assert (np.ptp(heights, axis=0) > 0.0).all()
-    np.testing.assert_array_equal(heights[::2], heights[1::2])
     assert {tuple(tuple(map(len, rows)) for _, rows in t.pillar_sections[1:]) for t, _ in layouts} == {
         ((3, 2, 1), (1, 2, 3)),
         ((1, 2, 3), (3, 2, 1)),
@@ -360,7 +325,8 @@ def test_training_swaps_complementary_small_pillar_layouts(monkeypatch, randomiz
 
 
 @pytest.mark.unit
-def test_small_level3_runs_only_author_sampled_prototypes_and_keep_assignments(monkeypatch):
+@pytest.mark.parametrize("count", [1, 16, 65, 1600])
+def test_level3_batches_only_used_tracks_and_preserves_each_direction(monkeypatch, count):
     generated = []
 
     def asset_path(track, *, swap_bend_materials, prioritize_friction):
@@ -370,40 +336,31 @@ def test_small_level3_runs_only_author_sampled_prototypes_and_keep_assignments(m
 
     monkeypatch.setattr(RaceTrack, "usd_path", asset_path)
 
-    def assignments(count):
+    def assignments(batched):
         generated.clear()
         cfg = HumanoidGaitRlEnvCfg()
         cfg.scene.num_envs = count
         cfg.seed = 42
+        cfg.batch_track_clones = batched
         layouts = cfg.configure_race(RaceTrack(RaceLevel.LEVEL3))
         order = cfg.scene.clone_cfg.clone_strategy(np.ones(len(layouts)), count)
         paths = list(layouts)
         assert len(generated) == len(layouts) == len(np.unique(order))
         assert not cfg.sim.physics.solver_cfg.use_mujoco_contacts
-        assert [layouts[paths[index]][1] for index in order] == [bool(i % 2) for i in range(count)]
+        if not batched:
+            assert [layouts[paths[index]][1] for index in order] == [bool(i % 2) for i in range(count)]
         return [paths[index] for index in order]
 
-    first = assignments(16)
-    assert first == assignments(16) == assignments(64)[:16]
-    assert len(set(first)) == 16
-
-
-@pytest.mark.unit
-def test_stair_count_randomization_works_with_fixed_height(monkeypatch):
-    def asset_path(track, *, swap_bend_materials, prioritize_friction):
-        return f"{track.stair_count}-{swap_bend_materials}.usda"
-
-    monkeypatch.setattr(RaceTrack, "usd_path", asset_path)
-    cfg = HumanoidGaitRlEnvCfg()
-    cfg.seed = 42
-    cfg.scene.num_envs = 64
-    cfg.track_width_randomization = False
-    cfg.pillar_layout_randomization = False
-    cfg.pillar_shape_randomization = False
-    cfg.terrain_height_randomization = False
-    layouts = cfg.configure_race(RaceTrack(RaceLevel.LEVEL3))
-    assert {track.stair_count for track, _ in layouts.values()} == {3, 4, 5, 6}
-    assert all(track.terrain_height_scales["Stair"] == 1.0 for track, _ in layouts.values())
+    original = assignments(False)
+    grouped = assignments(True)
+    assert grouped == assignments(True)
+    assert grouped[0] == original[0]
+    split = (count + 1) // 2
+    for direction in (slice(None, split), slice(split, None)):
+        tracks = grouped[direction]
+        assert sorted(tracks) == sorted(original[direction])
+        runs = [track for i, track in enumerate(tracks) if i == 0 or tracks[i - 1] != track]
+        assert runs == list(dict.fromkeys(original[direction]))
 
 
 @pytest.mark.unit
@@ -424,11 +381,10 @@ def test_race_usd_cache_hits_before_build_and_distinguishes_variants(tmp_path, m
         assert repeated.usd_path() == path
         assert "pieces" not in repeated.__dict__
 
-    variant = track.with_stair_count(5)
     paths = {
         path,
-        variant.usd_path(),
-        track.with_terrain_height_scales([1.3] * 5).usd_path(),
+        track.with_lane_width(2.8).usd_path(),
+        track.with_pillar_shape(PillarShape.CIRCLE).usd_path(),
         track.usd_path(swap_bend_materials=True),
         track.usd_path(prioritize_friction=True),
     }

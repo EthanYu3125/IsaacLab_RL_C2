@@ -120,7 +120,6 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._new_fall = self._failed.clone()
         self._new_obstacle_collision = self._failed.clone()
-        self._centerline_deviation = self._commands.new_zeros(self.num_envs)
         self._failure_active = self._failed.clone()
         self._knee_on_ground = self._failed.clone()
         self._fence_contact_active = self._failed.clone()
@@ -455,14 +454,6 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             forward_speed = (planar_velocity * self.race.course_tangent).sum(dim=1)
         rewards_cfg = self.cfg.rewards
         self._knee_on_ground.copy_((knee_ground_forces.norm(dim=-1) > rewards_cfg.knee_ground_force_threshold).any(1))
-        self._centerline_deviation.copy_(
-            self.race.centerline_penalty(
-                self.step_dt,
-                rewards_cfg.centerline_deadband,
-                rewards_cfg.centerline_integral_gain,
-                rewards_cfg.centerline_integral_limit,
-            )
-        )
         foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
         foot_pos = data.body_pos_w.torch[:, self._feet_body_ids]
         foot_separation = foot_pos[:, 0] - foot_pos[:, 1]
@@ -547,7 +538,6 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._failed[env_ids] = False
         self._new_fall[env_ids] = False
         self._new_obstacle_collision[env_ids] = False
-        self._centerline_deviation[env_ids] = 0.0
         self._failure_active[env_ids] = False
         self._knee_on_ground[env_ids] = False
         self._fence_contact_active[env_ids] = False

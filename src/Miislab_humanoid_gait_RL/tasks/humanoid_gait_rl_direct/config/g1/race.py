@@ -33,8 +33,6 @@ class RaceProgress:
         self.gate = torch.zeros(count, device=device, dtype=torch.long)
         self.farthest_progress = self.previous.new_zeros(count)
         self.forward_progress = torch.zeros_like(self.farthest_progress)
-        self.centerline_distance = torch.zeros_like(self.farthest_progress)
-        self._centerline_integral = torch.zeros_like(self.farthest_progress)
         self.in_pillars = torch.zeros(count, device=device, dtype=torch.bool)
         self.approaching_pillars = torch.zeros_like(self.in_pillars)
         self.terrain_passes = torch.zeros(count, device=device, dtype=torch.long)
@@ -144,8 +142,6 @@ class RaceProgress:
         self.gate[ids] = 0
         self.farthest_progress[ids] = 0
         self.forward_progress[ids] = 0
-        self.centerline_distance[ids] = 0
-        self._centerline_integral[ids] = 0
         self.in_pillars[ids] = False
         self.approaching_pillars[ids] = False
         self.terrain_passes[ids] = 0
@@ -175,14 +171,6 @@ class RaceProgress:
         # Keep the high-water mark even on invalid steps so re-entry cannot earn that distance again.
         self.farthest_progress.copy_(farthest)
 
-    def centerline_penalty(self, dt, deadband, integral_gain, integral_limit):
-        """Advance the integral once per policy step and return the deviation cost."""
-        excess = (self.centerline_distance - deadband).clamp_min(0.0)
-        excess = torch.where(self.in_pillars | ~excess.isfinite(), 0.0, excess)
-        accumulated = (self._centerline_integral + excess * dt).clamp_max(integral_limit)
-        self._centerline_integral.copy_(torch.where(excess > 0.0, accumulated, 0.0))
-        return excess + integral_gain * self._centerline_integral
-
     def on_flat_road(self):
         """Select ordinary road inside the lane, including ordinary bends."""
         if not self.closed:
@@ -203,7 +191,6 @@ class RaceProgress:
     def record_sprint_progress(self, xy, failed):
         """Credit new forward distance only while the robot stays inside the lane."""
         x, y = xy.unbind(dim=1)
-        self.centerline_distance.copy_(y.abs())
         inside = (y.abs() <= self.half_widths) & (self.previous[:, 1].abs() <= self.half_widths)
         self._record_progress(x, inside & ~failed)
         self.previous.copy_(xy)
@@ -234,7 +221,6 @@ class RaceProgress:
         segment = self._nearby_segments[self.gate].gather(1, closest).squeeze(1)
         station = (segment + fraction.gather(1, closest).squeeze(1)) * self.ds
         nearest_distance_sq = distance_sq.gather(1, closest).squeeze(1)
-        self.centerline_distance.copy_(nearest_distance_sq.sqrt())
         if self._level3:
             course_station = (torch.where(self._route == 0, station, -station) % self.track.length)[:, None]
             entries, exits = self._pillar_section_bounds.unbind(dim=1)

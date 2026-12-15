@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import math
 from functools import partial
 
 import numpy as np
@@ -38,8 +37,6 @@ from isaaclab_assets import G1_MINIMAL_CFG
 
 from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
 from Miislab_humanoid_gait_RL.assets.race_track import (
-    RAISED_TERRAIN_FRACTIONS,
-    STAIR_COUNTS,
     WIDTH_MULTIPLIERS,
     PillarShape,
     RaceLevel,
@@ -51,6 +48,16 @@ from .rewards import RewardsCfg
 
 def _sample_geometry_layouts(weights: np.ndarray, count: int) -> np.ndarray:
     return np.random.randint(len(weights), size=count)
+
+
+def _group_track_clones(layout: np.ndarray) -> None:
+    """Group identical Newton prototypes within each race direction, keeping the first world fixed."""
+    split = (len(layout) + 1) // 2
+    for group in (layout[:split], layout[split:]):
+        prototypes, first, counts = np.unique(group, return_index=True, return_counts=True)
+        # First-seen order keeps the preview and avoids reordering runs with no duplicate tracks.
+        order = np.argsort(first)
+        group[:] = np.repeat(prototypes[order], counts[order])
 
 
 def _use_sampled_layouts(weights: np.ndarray, count: int, *, layout: np.ndarray) -> np.ndarray:
@@ -181,12 +188,11 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     # For Levels 1 and 2, zero selects a speed from the configured length and time budget.
     forward_speed = 0.0
     level3_speed_randomization: bool = True
+    batch_track_clones: bool = True
     track_width_randomization: bool = True
     pillar_layout_randomization: bool = True
     pillar_shape_randomization: bool = True
     track_friction_randomization: bool = True
-    terrain_height_randomization: bool = True
-    stair_count_randomization: bool = True
     flat_ground_pushes: bool = True
     torso_contact_threshold = 1.0
     rewards: RewardsCfg = RewardsCfg()
@@ -201,28 +207,12 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             self.sim.default_visualizer_cfg.max_visible_envs = None
         self.report_play_outcomes = True
         self.level3_speed_randomization = False
+        self.batch_track_clones = False
         self.track_width_randomization = False
         self.pillar_layout_randomization = False
         self.pillar_shape_randomization = False
         self.track_friction_randomization = False
-        self.terrain_height_randomization = False
-        self.stair_count_randomization = False
         self.flat_ground_pushes = False
-
-    def _sample_terrain_variants(self, geometries, seed):
-        minimum = 5 if self.terrain_height_randomization else len(STAIR_COUNTS)
-        variants = geometries * math.ceil(minimum / len(geometries))
-        rng = np.random.default_rng(seed)
-        if self.terrain_height_randomization:
-            variants = [
-                variant.with_terrain_height_scales(rng.uniform(0.7, 1.3, len(RAISED_TERRAIN_FRACTIONS)))
-                for variant in variants
-            ]
-        if self.stair_count_randomization:
-            # Shuffle a balanced set rather than expanding the width/layout/shape combinations.
-            counts = rng.permutation(np.resize(rng.permutation(STAIR_COUNTS), len(variants)))
-            variants = [variant.with_stair_count(count) for variant, count in zip(variants, counts, strict=True)]
-        return variants
 
     def configure_race(self, track: RaceTrack) -> dict[str, tuple[RaceTrack, bool]]:
         """Apply the final CLI overrides before the scene is constructed."""
@@ -241,8 +231,6 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
         if self.pillar_shape_randomization and track.level == RaceLevel.LEVEL3:
             geometries = [variant.with_pillar_shape(shape) for variant in geometries for shape in PillarShape]
         seed = self.seed if self.seed is not None and self.seed >= 0 else None
-        if track.level == RaceLevel.LEVEL3 and (self.terrain_height_randomization or self.stair_count_randomization):
-            geometries = self._sample_terrain_variants(geometries, seed)
         varied_geometry = len(geometries) > 1
         swap_options = (False, True) if track.level == RaceLevel.LEVEL3 and self.scene.num_envs > 1 else (False,)
         candidates = [(variant, swap) for variant in geometries for swap in swap_options]
@@ -251,6 +239,8 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             samples = np.random.RandomState(seed).randint(len(geometries), size=count)
             bend_order = np.arange(count) % len(swap_options)
             used, layout = np.unique(len(swap_options) * samples + bend_order, return_inverse=True)
+            if self.batch_track_clones:
+                _group_track_clones(layout)
             self.scene.clone_cfg.clone_strategy = partial(_use_sampled_layouts, layout=layout)
             candidates = [candidates[index] for index in used]
         elif len(candidates) > 1:

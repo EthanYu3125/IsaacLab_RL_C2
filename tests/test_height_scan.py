@@ -65,7 +65,7 @@ def test_track_scan_detects_each_worlds_small_pillar_layout(shape):
     (first_point, first_normal), (middle_point, middle_normal), (last_point, last_normal) = [
         track.frame(start + track.pillar_depth / 2) for start in starts
     ]
-    outer = 0.20 + (track.width - 0.010 - 3 * 0.20) / 4
+    outer = 0.32 + (track.width - 0.010 - 3 * 0.32) / 4
     pair_center = (0.32 + (track.width - 0.010 - 2 * 0.32) / 3) / 2
     xy = np.stack(
         [
@@ -87,9 +87,9 @@ def test_track_scan_detects_each_worlds_small_pillar_layout(shape):
     torch.testing.assert_close(actual, torch.tensor([[-0.94, 0.16, -0.94, 0.16], [0.16, 0.16, -0.94, -0.94]]))
 
 
-def test_track_scan_matches_randomized_hill_height():
+def test_track_scan_matches_fixed_hill_height_at_different_widths():
     track = RaceTrack(RaceLevel.LEVEL3)
-    variants = [track.with_terrain_height_scales([scale] * 5) for scale in (0.7, 1.3)]
+    variants = [track.with_lane_width(width) for width in (2.8, 4.2)]
     meshes = []
     for variant in variants:
         vertices, faces = combine_piece_meshes([piece for piece in variant.pieces if piece.collision])
@@ -104,17 +104,17 @@ def test_track_scan_matches_randomized_hill_height():
     heights = compute_track_heights(
         meshes[0], torch.zeros_like(starts), starts, directions, scanner, origins, world_mesh_ids=mesh_ids
     )
-    expected_surface = track.surface_height + torch.tensor([[0.7], [1.3]]) * (0.342 - track.surface_height)
+    expected_surface = torch.full((2, 1), 0.342)
     torch.testing.assert_close(heights, 0.7 - expected_surface - 0.5)
 
 
-@pytest.mark.parametrize("count", [3, 4, 5, 6])
-def test_stair_count_and_randomized_platform_match_usd_and_scan(count):
+@pytest.mark.parametrize("width", [2.8, 4.2])
+def test_fixed_four_level_stair_matches_usd_and_scan(width):
     from pxr import Usd, UsdGeom
 
     base = RaceTrack(RaceLevel.LEVEL3)
-    track = base.with_stair_count(count)
-    variant = track.with_terrain_height_scales((1.0, 1.0, 1.0, 1.3, 1.0))
+    variant = base.with_lane_width(width)
+    count = 4
     pieces = [piece for piece in variant.pieces if piece.name.startswith("Stair_")]
     # Newton articulation views depend on uniform collider counts across worlds.
     assert [piece.name for piece in variant.pieces if piece.collision] == [
@@ -122,7 +122,7 @@ def test_stair_count_and_randomized_platform_match_usd_and_scan(count):
     ]
     levels = [round(piece.vertices[0, 2], 9) for piece in pieces]
     levels = [level for i, level in enumerate(levels) if i == 0 or level != levels[i - 1]]
-    height = 0.4455 * 1.3
+    height = 0.4455
     expected = variant.surface_height + height * np.r_[1:count, count, count - 1 : 0 : -1] / count
     np.testing.assert_allclose(levels, expected, atol=1e-8, rtol=0)
 
