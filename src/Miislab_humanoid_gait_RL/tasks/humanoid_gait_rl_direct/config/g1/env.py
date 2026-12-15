@@ -84,6 +84,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
         # logging: per-episode sum of each reward term, created the first time a term is seen
         self._episode_sums: dict[str, torch.Tensor] = {}
+        self._hip_metric_sums: dict[str, torch.Tensor] = {}
         # per-episode velocity tracking error, summed over steps and averaged at reset
         self._error_vel_xy_sum = torch.zeros(self.num_envs, device=self.device)
         self._error_vel_yaw_sum = torch.zeros(self.num_envs, device=self.device)
@@ -156,7 +157,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
     def _get_rewards(self) -> torch.Tensor:
         reward = torch.zeros(self.num_envs, device=self.device)
-        for name, value in compute_rewards(self, self.cfg.rewards).items():
+        metrics = {}
+        for name, value in compute_rewards(self, self.cfg.rewards, metrics).items():
             weight = getattr(self.cfg.rewards, name, None)
             if weight is None:
                 raise KeyError(f"Reward term '{name}' has no weight: add `{name} = ...` to RewardsCfg in rewards.py")
@@ -165,6 +167,11 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 self._episode_sums[name] = torch.zeros(self.num_envs, device=self.device)
             self._episode_sums[name] += value
             reward += value
+
+        for name, value in metrics.items():
+            if name not in self._hip_metric_sums:
+                self._hip_metric_sums[name] = torch.zeros_like(value)
+            self._hip_metric_sums[name] += value
 
         # tracking errors for logging only, they do not enter the reward
         data = self._robot.data
@@ -256,6 +263,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             if self.num_envs == 1 and episode_steps.numel() and episode_steps[0] > 1:
                 print(f"sprint finished={bool(self._finished[0])} max_lateral_m={float(deviation[0]):.3f}")
             self._max_lateral[env_ids] = 0.0
+        for name, total in self._hip_metric_sums.items():
+            rate = (total[env_ids] / episode_steps).mean()
+            extras["Metrics/" + name] = rate
+            if self.num_envs == 1 and env_ids.numel():
+                print(f"{name}={float(rate):.3f}")
+            index_fill_(total, env_ids, 0.0)
         for key in self._episode_sums:
             extras["Episode_Reward/" + key] = torch.mean(self._episode_sums[key][env_ids]) / self.max_episode_length_s
             index_fill_(self._episode_sums[key], env_ids, 0.0)

@@ -91,7 +91,15 @@ def startup_scores(height, up, pitch_left, pitch_right):
     return height_score, upright_score, (left**2 + right**2) * 0.5
 
 
-def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.Tensor]:
+def clockwise_score(radius, signed_speed, speed_error):
+    """Partial credit near the target ellipse, with no credit at rest or in reverse."""
+    radius_fit = 1.0 / (1.0 + 2.0 * (radius - 1.0) ** 2)
+    return radius_fit * signed_speed.clamp(0.0, 1.0) / (1.0 + speed_error)
+
+
+def compute_rewards(
+    env: HumanoidGaitRlEnv, cfg: RewardsCfg, metrics: dict[str, torch.Tensor] | None = None
+) -> dict[str, torch.Tensor]:
     """Raw value of every reward term.
 
     Returns ``{term name: tensor of shape (num_envs,)}``; every name needs a weight in :class:`RewardsCfg`.
@@ -165,9 +173,10 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
     round_hip_phase = torch.zeros_like(lin_vel_error)
     round_hip_reverse = torch.zeros_like(lin_vel_error)
     stance_wrong_way = torch.zeros_like(lin_vel_error)
-    clockwise = cfg.round_hip_clockwise and env.track.level.name == "LEVEL2"
+    straight_hips = cfg.round_hip_clockwise and env.track.level.name == "LEVEL1"
+    clockwise = straight_hips or (cfg.round_hip_clockwise and env.track.level.name == "LEVEL2")
     if (
-        not startup
+        (not startup or straight_hips)
         and (cfg.round_hip_motion or cfg.round_hip_phase or clockwise)
         and env.track.level.name in ("LEVEL1", "LEVEL2")
     ):
@@ -206,7 +215,16 @@ def compute_rewards(env: HumanoidGaitRlEnv, cfg: RewardsCfg) -> dict[str, torch.
         upright = (-data.projected_gravity_b.torch[:, 2] - 0.5).clamp(0.0, 0.5) * 2.0
         active = upright * moving * ~env._failed
         motion_score = radius_score * torch.exp(-speed_error)
-        if clockwise:
+        if straight_hips:
+            motion_score = clockwise_score(radius, signed_speed, speed_error)
+            # Suppress in-place cycling. Use world forward speed, independent of yaw.
+            active = active * (data.root_lin_vel_w.torch[:, 0] / env.race.speed[0].clamp_min(0.1)).clamp(0.0, 1.0)
+            if metrics is not None:
+                # Signed angular speed in turns/s, attenuated near the ellipse centre.
+                hz = signed_speed * angular_rate / (2.0 * torch.pi * radius.clamp_min(0.25))
+                metrics["hip_left_hz"] = hz[:, 0]
+                metrics["hip_right_hz"] = hz[:, 1]
+        elif clockwise:
             motion_score = motion_score * (signed_speed > 0.0)
         round_hip_motion = motion_score.mean(dim=1) * active
         phase_dot = (direction[:, 0] * direction[:, 1]).sum(dim=-1).clamp(-1.0, 1.0)
