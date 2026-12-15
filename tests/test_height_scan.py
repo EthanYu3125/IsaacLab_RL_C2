@@ -7,7 +7,6 @@ import warp as wp
 
 from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
 
-from Miislab_humanoid_gait_RL.assets.pillar_course import make_all_pillar_track
 from Miislab_humanoid_gait_RL.assets.race_track import PillarShape, RaceLevel, RaceTrack, combine_piece_meshes
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.height_scan import compute_track_heights
 
@@ -86,36 +85,3 @@ def test_track_scan_detects_each_worlds_small_pillar_layout(shape):
         meshes[0], torch.zeros_like(ray_starts), ray_starts, ray_directions, scanner, origins, world_mesh_ids=mesh_ids
     )
     torch.testing.assert_close(actual, torch.tensor([[-0.94, 0.16, -0.94, 0.16], [0.16, 0.16, -0.94, -0.94]]))
-
-
-@pytest.mark.unit
-def test_mixed_track_scan_uses_pillar_at_the_replaced_hill():
-    track = RaceTrack(RaceLevel.LEVEL3)
-    variant = make_all_pillar_track(track, 42)
-    hill_entry, hill_exit = track.raised_sections["Hill"]
-    station, offset = next(
-        (station, offsets[0])
-        for stations, rows in variant.pillar_sections
-        for station, offsets in zip(stations, rows, strict=True)
-        if hill_entry + 0.2 < station < hill_exit - 0.2
-    )
-    point, normal = track.frame(station)
-    xy = point + offset * normal
-    meshes = [
-        convert_to_warp_mesh(*combine_piece_meshes([p for p in layout.pieces if p.collision]), "cpu")
-        for layout in (track, variant)
-    ]
-    starts = torch.tensor([[[float(xy[0]), float(xy[1]), 2.0]]] * 2)
-    directions = torch.tensor([[[0.0, 0.0, -1.0]]] * 2)
-    mesh_ids = wp.array([mesh.id for mesh in meshes], dtype=wp.uint64, device="cpu")
-    actual = compute_track_heights(
-        meshes[0],
-        torch.zeros_like(starts),
-        starts,
-        directions,
-        torch.tensor([[0.0, 0.0, 0.7]] * 2),
-        torch.zeros(2, 3),
-        world_mesh_ids=mesh_ids,
-    )
-    assert actual[0, 0] > -0.2
-    assert actual[1, 0].item() == pytest.approx(-0.94)

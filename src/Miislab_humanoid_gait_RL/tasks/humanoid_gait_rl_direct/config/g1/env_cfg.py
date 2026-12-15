@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-from functools import partial
-
 import numpy as np
 
 import isaaclab.sim as sim_utils
@@ -36,7 +34,6 @@ from isaaclab_tasks.utils import PresetCfg
 from isaaclab_assets import G1_MINIMAL_CFG
 
 from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
-from Miislab_humanoid_gait_RL.assets.pillar_course import ALL_PILLAR_TIMEOUT_S, make_all_pillar_track
 from Miislab_humanoid_gait_RL.assets.race_track import WIDTH_MULTIPLIERS, PillarShape, RaceLevel, RaceTrack
 
 from .rewards import RewardsCfg
@@ -53,15 +50,6 @@ def _sample_geometry_layouts(weights: np.ndarray, count: int) -> np.ndarray:
 
 def _sample_geometry_and_bend_layouts(weights: np.ndarray, count: int) -> np.ndarray:
     return 2 * np.random.randint(len(weights) // 2, size=count) + np.arange(count) % 2
-
-
-def _sample_mixed_pillar_layouts(weights: np.ndarray, count: int, *, ordinary_count: int) -> np.ndarray:
-    """Assign the original course to even worlds and the all-pillar course to odd worlds."""
-    choices = np.empty(count, dtype=np.intp)
-    ordinary = np.arange((count + 1) // 2)
-    choices[::2] = 2 * np.random.randint(ordinary_count // 2, size=len(ordinary)) + ordinary % 2
-    choices[1::2] = np.random.randint(ordinary_count, len(weights), size=count // 2)
-    return choices
 
 
 @configclass
@@ -186,7 +174,6 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     # For Levels 1 and 2, zero selects a speed from the configured length and time budget.
     forward_speed = 0.0
     level3_speed_randomization: bool = True
-    level3_all_pillar_mix: bool = True
     track_width_randomization: bool = True
     pillar_layout_randomization: bool = True
     pillar_shape_randomization: bool = True
@@ -205,7 +192,6 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             self.sim.default_visualizer_cfg.max_visible_envs = None
         self.report_play_outcomes = True
         self.level3_speed_randomization = False
-        self.level3_all_pillar_mix = False
         self.track_width_randomization = False
         self.pillar_layout_randomization = False
         self.pillar_shape_randomization = False
@@ -214,8 +200,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
 
     def configure_race(self, track: RaceTrack) -> dict[str, tuple[RaceTrack, bool]]:
         """Apply the final CLI overrides before the scene is constructed."""
-        mixed = self.level3_all_pillar_mix and track.level == RaceLevel.LEVEL3 and self.scene.num_envs > 1
-        self.episode_length_s = ALL_PILLAR_TIMEOUT_S if mixed else track.timeout
+        self.episode_length_s = track.timeout
         widths = (
             [track.with_lane_width(track.width * scale) for scale in WIDTH_MULTIPLIERS]
             if self.track_width_randomization
@@ -227,10 +212,9 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             if randomize_pillars
             else widths
         )
-        shapes = PillarShape if self.pillar_shape_randomization and track.level == RaceLevel.LEVEL3 else None
-        if shapes is not None:
-            geometries = [variant.with_pillar_shape(shape) for variant in geometries for shape in shapes]
-        varied_geometry = mixed or len(geometries) > 1
+        if self.pillar_shape_randomization and track.level == RaceLevel.LEVEL3:
+            geometries = [variant.with_pillar_shape(shape) for variant in geometries for shape in PillarShape]
+        varied_geometry = len(geometries) > 1
         swap_options = (False, True) if track.level == RaceLevel.LEVEL3 and self.scene.num_envs > 1 else (False,)
         layouts = {
             variant.usd_path(swap_bend_materials=swap, prioritize_friction=self.track_friction_randomization): (
@@ -240,19 +224,6 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             for variant in geometries
             for swap in swap_options
         }
-        if mixed:
-            ordinary_count = len(layouts)
-            collision_count = sum(part.collision for part in geometries[0].pieces)
-            rng = np.random.default_rng(self.seed if self.seed is not None and self.seed >= 0 else None)
-            for width in widths:
-                for shape in shapes if shapes is not None else (width.pillar_shape,):
-                    shaped = width.with_pillar_shape(shape)
-                    for _ in range(2):
-                        variant = make_all_pillar_track(shaped, int(rng.integers(2**32)))
-                        path = variant.usd_path(
-                            prioritize_friction=self.track_friction_randomization, collision_shape_count=collision_count
-                        )
-                        layouts[path] = (variant, False)
         self.scene.env_spacing = max(variant.spacing for variant in widths)
         self.scene.terrain.env_spacing = self.scene.env_spacing
         spawns = [sim_utils.UsdFileCfg(usd_path=path) for path in layouts]
@@ -261,11 +232,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
                 assets_cfg=spawns,
                 random_choice=False,
             )
-            if mixed:
-                self.scene.clone_cfg.clone_strategy = partial(
-                    _sample_mixed_pillar_layouts, ordinary_count=ordinary_count
-                )
-            elif not varied_geometry:
+            if not varied_geometry:
                 self.scene.clone_cfg.clone_strategy = _alternate_bend_layouts
             elif len(swap_options) == 2:
                 self.scene.clone_cfg.clone_strategy = _sample_geometry_and_bend_layouts
@@ -273,12 +240,12 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
                 self.scene.clone_cfg.clone_strategy = _sample_geometry_layouts
         else:
             race_track_spawn = spawns[0]
-        if len(spawns) == 1:
-            strategy = self.scene.clone_cfg.clone_strategy
-            if strategy in (_alternate_bend_layouts, _sample_geometry_layouts, _sample_geometry_and_bend_layouts) or (
-                isinstance(strategy, partial) and strategy.func is _sample_mixed_pillar_layouts
-            ):
-                self.scene.clone_cfg.clone_strategy = sequential
+        if len(spawns) == 1 and self.scene.clone_cfg.clone_strategy in (
+            _alternate_bend_layouts,
+            _sample_geometry_layouts,
+            _sample_geometry_and_bend_layouts,
+        ):
+            self.scene.clone_cfg.clone_strategy = sequential
         self.scene.race_track = AssetBaseCfg(prim_path="{ENV_REGEX_NS}/RaceTrack", spawn=race_track_spawn)
         physics = self.sim.physics
         if isinstance(physics, HumanoidGaitRlPhysicsCfg):

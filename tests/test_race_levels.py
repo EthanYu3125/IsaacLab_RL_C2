@@ -6,7 +6,6 @@ import pytest
 import torch
 from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
 
-from Miislab_humanoid_gait_RL.assets.pillar_course import _has_clear_passage, _sample_course, make_all_pillar_track
 from Miislab_humanoid_gait_RL.assets.race_track import WIDTH_MULTIPLIERS, PillarShape, RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env_cfg import HumanoidGaitRlEnvCfg
@@ -49,14 +48,12 @@ def test_play_mode_shows_all_environments_and_enables_outcome_report():
     assert cfg.level3_speed_randomization
     assert cfg.pillar_layout_randomization
     assert cfg.pillar_shape_randomization
-    assert cfg.level3_all_pillar_mix
     assert cfg.flat_ground_pushes
     assert cfg.sim.default_visualizer_cfg.max_visible_envs == 1
     cfg.play_mode()
     assert not cfg.level3_speed_randomization
     assert not cfg.pillar_layout_randomization
     assert not cfg.pillar_shape_randomization
-    assert not cfg.level3_all_pillar_mix
     assert not cfg.flat_ground_pushes
     assert cfg.scene.num_envs == 128
     assert cfg.sim.default_visualizer_cfg.max_visible_envs is None
@@ -382,7 +379,6 @@ def test_training_swaps_complementary_small_pillar_layouts(monkeypatch, randomiz
     track = RaceTrack(RaceLevel.LEVEL3)
     cfg = HumanoidGaitRlEnvCfg()
     cfg.track_width_randomization = randomize_width
-    cfg.level3_all_pillar_mix = False
     cfg.scene.num_envs = 4000
     layouts = list(cfg.configure_race(track).values())
     assert len(layouts) == (80 if randomize_width else 16)
@@ -395,118 +391,6 @@ def test_training_swaps_complementary_small_pillar_layouts(monkeypatch, randomiz
         ((3, 2, 1), (1, 2, 3)),
         ((1, 2, 3), (3, 2, 1)),
     }
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("count", [1, 4, 5])
-def test_mixed_training_keeps_world_zero_original_and_splits_by_parity(monkeypatch, count):
-    def asset_path(track, *, swap_bend_materials=False, prioritize_friction=False, collision_shape_count=None):
-        positions = tuple(tuple(stations) for stations, _ in track.pillar_sections)
-        return f"track-{track.all_pillars}-{positions}-{swap_bend_materials}.usda"
-
-    monkeypatch.setattr(RaceTrack, "usd_path", asset_path)
-    cfg = HumanoidGaitRlEnvCfg()
-    cfg.seed = 42
-    cfg.scene.num_envs = count
-    cfg.track_width_randomization = False
-    cfg.pillar_layout_randomization = False
-    cfg.pillar_shape_randomization = False
-    variants = list(cfg.configure_race(RaceTrack(RaceLevel.LEVEL3)).values())
-    if count == 1:
-        assert len(variants) == 1 and not variants[0][0].all_pillars
-        assert cfg.episode_length_s == 180
-        return
-    assert len(variants) == 4
-    assert cfg.episode_length_s == 360
-    assert not cfg.sim.physics.solver_cfg.use_mujoco_contacts
-    indices = cfg.scene.clone_cfg.clone_strategy(np.ones(len(variants)), count)
-    assert [variants[i][0].all_pillars for i in indices] == [i % 2 == 1 for i in range(count)]
-    assert [variants[i][1] for i in indices[::2]] == [i % 2 == 1 for i in range((count + 1) // 2)]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("shape", list(PillarShape))
-def test_all_pillar_generation_is_seeded_and_fits_the_narrowest_lane(shape):
-    track = RaceTrack(RaceLevel.LEVEL3).with_lane_width(2.0).with_pillar_shape(shape)
-    variant = make_all_pillar_track(track, 42)
-    repeated = make_all_pillar_track(track, 42)
-    assert variant.timeout == 360 and len(variant.pillar_sections) == 10
-    assert not variant.raised_sections and not len(variant.surface_bends)
-    assert np.all(variant.pillar_section_bounds[:-1, 1] <= variant.pillar_section_bounds[1:, 0])
-    np.testing.assert_array_equal(variant.pillar_section_bounds, repeated.pillar_section_bounds)
-    for (start, end), (stations, rows), (repeated_stations, repeated_rows) in zip(
-        variant.pillar_section_bounds, variant.pillar_sections, repeated.pillar_sections, strict=True
-    ):
-        assert 3 <= len(rows) <= 5 and all(1 <= len(row) <= 3 for row in rows)
-        assert start < stations[0] < stations[-1] < end
-        nominal = (end - start - 0.60) / (1.1 * (len(rows) - 1))
-        assert (np.diff(stations) >= 0.9 * nominal - 1e-10).all()
-        assert (np.diff(stations) <= 1.1 * nominal + 1e-10).all()
-        np.testing.assert_array_equal(stations, repeated_stations)
-        assert rows == repeated_rows
-    assert {piece.material for piece in variant.pieces if piece.name.startswith("Surface_")} == {"road"}
-    assert not any(part.name.startswith(("Hill_", "Wave_", "Rough_", "Stair_", "Box_")) for part in variant.pieces)
-
-
-@pytest.mark.unit
-def test_all_pillar_course_preserves_clearance_at_the_minimum_random_spacing():
-    class MinimumSpacing:
-        def integers(self, low, high):
-            return high - 1
-
-        def uniform(self, low, high, size=None):
-            return low if size is None else np.full(size, low)
-
-        def choice(self, values):
-            return values[0]
-
-    def corridor_offset(station):
-        return 0.28 * np.cos(4 * np.pi * station / standard.length)
-
-    standard = RaceTrack(RaceLevel.LEVEL3).with_lane_width(2.0)
-    variant = make_all_pillar_track(standard, 42)
-    variant.pillar_sections, variant.pillar_section_bounds = _sample_course(standard, MinimumSpacing(), corridor_offset)
-    del variant.pieces
-    assert all(len(rows) == 5 and all(len(row) == 3 for row in rows) for _, rows in variant.pillar_sections)
-    assert _has_clear_passage(variant, corridor_offset)
-
-
-def test_mixed_prototype_collision_padding_is_invisible_and_disabled():
-    original = RaceTrack(RaceLevel.LEVEL3)
-    variant = make_all_pillar_track(original, 42)
-    count = sum(part.collision for part in original.pieces)
-    stage = Usd.Stage.Open(variant.usd_path(collision_shape_count=count))
-    pads = [prim for prim in stage.Traverse() if prim.GetName().startswith("PhysicsPadding_")]
-    assert len(pads) + sum(part.collision for part in variant.pieces) == count
-    assert pads and all(not UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get() for prim in pads)
-    assert all(UsdGeom.Imageable(prim).ComputeVisibility() == UsdGeom.Tokens.invisible for prim in pads)
-
-
-@pytest.mark.unit
-def test_mixed_worlds_use_own_speed_pillar_mask_and_pass_rewards_in_both_directions():
-    standard = RaceTrack(RaceLevel.LEVEL3)
-    variant = make_all_pillar_track(standard, 42)
-    race = RaceProgress(standard, 4, "cpu", world_tracks=[standard, variant] * 2)
-    midpoint = np.mean(standard.raised_sections["Hill"])
-    travel = torch.tensor([midpoint, midpoint, standard.length - midpoint, standard.length - midpoint])
-    race.gate.copy_((travel / standard.length * len(race.gates)).floor().long())
-    point, normal = standard.frame(midpoint)
-    xy = torch.from_numpy(point.astype(np.float32)).expand(4, -1)
-    yaw = math.atan2(-normal[0], normal[1])
-    commands = race.commands(xy, torch.tensor([yaw, yaw, yaw + math.pi, yaw + math.pi]))
-    torch.testing.assert_close(commands[:, 0], torch.tensor([1.8, 0.5, 1.8, 0.5]))
-    race.update(xy)
-    assert race.in_pillars.tolist() == [False, True, False, True]
-    assert not race.on_flat_road().any()
-
-    race.reset(torch.arange(4))
-    totals = torch.zeros((2, 4), dtype=torch.long)
-    for station in np.linspace(0.0, standard.length, 720):
-        forward = standard.frame(station)[0]
-        reverse = standard.frame(-station)[0]
-        race.update(torch.as_tensor(np.stack([forward, forward, reverse, reverse]), dtype=torch.float32))
-        totals += torch.stack([race.terrain_passes, race.pillar_passed])
-    assert totals.tolist() == [[7, 0, 7, 0], [3, 10, 3, 10]]
 
 
 @pytest.mark.unit

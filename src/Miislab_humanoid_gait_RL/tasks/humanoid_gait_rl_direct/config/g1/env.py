@@ -6,21 +6,18 @@
 
 from __future__ import annotations
 
-import math
-from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 import warp as wp
-from newton import GeoType, ModelFlags
+from newton import ModelFlags
 
 from isaaclab.cloner.clone_plan import ClonePlan
 from isaaclab.envs import DirectRLEnv
 from isaaclab.utils import index_fill_
 from isaaclab.utils.math import quat_apply, quat_apply_inverse, yaw_quat
 from isaaclab.utils.warp import convert_to_warp_mesh
-from isaaclab_newton.cloner import newton_builder_world_hook
 
 from Miislab_humanoid_gait_RL.assets.race_track import (
     TRACK_VARIATION,
@@ -80,15 +77,6 @@ def world_track_layouts(
     return [selected[prototype] for prototype in topology.world_prototype_layout]
 
 
-def _match_padding_shape_types(builder, world, position, orientation):
-    """Give disabled mesh slots the convex type used by the live track colliders."""
-    for index in range(builder.shape_count - 1, -1, -1):
-        if builder.shape_world[index] != builder.current_world:
-            break
-        if "/RaceTrack/PhysicsPadding_" in builder.shape_label[index]:
-            builder.shape_type[index] = GeoType.CONVEX_MESH
-
-
 class HumanoidGaitRlEnv(DirectRLEnv):
     """Unitree G1 learning to follow commands on three race courses."""
 
@@ -97,19 +85,11 @@ class HumanoidGaitRlEnv(DirectRLEnv):
     def __init__(self, cfg: HumanoidGaitRlEnvCfg, render_mode: str | None = None, **kwargs):
         self.track = RaceTrack(cfg.race_level, cfg.track_width, cfg.sprint_length, cfg.oval_length)
         layouts = cfg.configure_race(self.track)
-        mixed = any(track.all_pillars for track, _ in layouts.values())
-        with newton_builder_world_hook(_match_padding_shape_types) if mixed else nullcontext():
-            super().__init__(cfg, render_mode, **kwargs)
+        super().__init__(cfg, render_mode, **kwargs)
         world_layouts = (
             [next(iter(layouts.values()))] * self.num_envs
             if len(layouts) == 1
             else world_track_layouts(self.scene.clone_plan, layouts)
-        )
-        world_tracks = [track for track, _ in world_layouts]
-        time_limits = [track.timeout for track in world_tracks]
-        self._episode_time_limits = self.episode_length_buf.new_tensor(time_limits)
-        self._episode_step_limits = self.episode_length_buf.new_tensor(
-            [math.ceil(timeout / self.step_dt) for timeout in time_limits]
         )
         if cfg.track_friction_randomization:
             self._randomize_track_friction(world_layouts)
@@ -130,8 +110,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self.device,
             cfg.forward_speed,
             randomize_speed=cfg.level3_speed_randomization,
-            lane_widths=[track.width for track in world_tracks],
-            world_tracks=world_tracks,
+            lane_widths=[track.width for track, _ in world_layouts],
         )
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._new_fall = self._failed.clone()
@@ -210,27 +189,22 @@ class HumanoidGaitRlEnv(DirectRLEnv):
     def _randomize_track_friction(self, world_layouts: list[tuple[RaceTrack, bool]]) -> None:
         manager = self.sim.physics_manager
         model = manager.get_model()
-        layout_parts = {
-            (track, swap): {part.name: track_material(part.material, swap) for part in track.pieces if part.collision}
-            for track, swap in dict.fromkeys(world_layouts)
+        parts = {p.name: p.material for p in world_layouts[0][0].pieces if p.collision}
+        materials = {name: i for i, name in enumerate(sorted(set(parts.values())))}
+        material_ids = {
+            name: [materials[track_material(material, swap)] for swap in (False, self.track.level == RaceLevel.LEVEL3)]
+            for name, material in parts.items()
         }
-        materials = {
-            name: i for i, name in enumerate(sorted({m for parts in layout_parts.values() for m in parts.values()}))
-        }
-        layout_codes = {
-            layout: {part: materials[m] for part, m in parts.items()} for layout, parts in layout_parts.items()
-        }
-        world_codes = [layout_codes[layout] for layout in world_layouts]
         shape_ids, codes = [], []
+        swaps = np.array([swap for _, swap in world_layouts], dtype=np.intp)
         worlds = model.shape_world.numpy()
         for index, label in enumerate(model.shape_label):
-            world = worlds[index]
-            if world < 0 or "/RaceTrack/" not in label:
+            if worlds[index] < 0 or "/RaceTrack/" not in label:
                 continue
-            if (code := world_codes[world].get(label.rsplit("/", 1)[-1])) is not None:
+            if (ids := material_ids.get(label.rsplit("/", 1)[-1])) is not None:
                 shape_ids.append(index)
-                codes.append(code)
-        if np.bincount(worlds[shape_ids], minlength=self.num_envs).tolist() != [len(codes) for codes in world_codes]:
+                codes.append(ids[swaps[worlds[index]]])
+        if len(shape_ids) != self.num_envs * len(parts):
             raise RuntimeError("Friction randomization did not find every cloned race track collider")
         scale = np.random.uniform(1 - TRACK_VARIATION, 1 + TRACK_VARIATION, (self.num_envs, len(materials)))
         friction = wp.to_torch(model.shape_material_mu)
@@ -350,7 +324,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         return reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        time_out = self.episode_length_buf >= self._episode_step_limits
+        time_out = self.episode_length_buf >= self.max_episode_length
         level = self.track.level
         data = self._robot.data
         contact = self._contact_sensor.data
@@ -490,9 +464,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # logging
         extras = dict()
         for key in self._episode_sums:
-            extras["Episode_Reward/" + key] = torch.mean(
-                self._episode_sums[key][env_ids] / self._episode_time_limits[env_ids]
-            )
+            extras["Episode_Reward/" + key] = torch.mean(self._episode_sums[key][env_ids]) / self.max_episode_length_s
             index_fill_(self._episode_sums[key], env_ids, 0.0)
         extras["Episode_Termination/failed"] = (self.reset_terminated[env_ids] & ~self._finished[env_ids]).sum()
         extras["Episode_Termination/finished"] = self._finished[env_ids].sum()
