@@ -52,7 +52,7 @@ class RaceTrack:
     def __init__(self, level=RaceLevel.LEVEL1, width=2.5, sprint_length=10.0, oval_length=50.0):
         self.level = RaceLevel(level)
         self.width = width
-        self.timeout = {RaceLevel.LEVEL1: 10, RaceLevel.LEVEL2: 25, RaceLevel.LEVEL3: 180}[self.level]
+        self.timeout = {RaceLevel.LEVEL1: 10, RaceLevel.LEVEL2: 60, RaceLevel.LEVEL3: 180}[self.level]
         if not all(math.isfinite(v) and v > 0 for v in (width, sprint_length, oval_length)):
             raise ValueError("Track dimensions must be finite and positive")
         if self.level == RaceLevel.LEVEL1:
