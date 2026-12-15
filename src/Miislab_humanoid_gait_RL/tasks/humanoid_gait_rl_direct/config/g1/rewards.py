@@ -59,6 +59,21 @@ class RewardsCfg:
     upright = 2.0
     hip_pitch_excess = -2.0
 
+    bicycle_training = False
+    recovery_training = False
+    pedal_x_m = 0.18
+    pedal_z_m = 0.075
+    pedal_center_z_m = -0.58
+    pedal_hz = 1.0
+    pedal_motion = 2.0
+    pedal_alternate = 0.6
+    pedal_reverse = -0.5
+    pedal_turn = 0.3
+    pedal_push = 0.6
+    recovery_lift = 3.0
+    recovery_stand = 6.0
+    recovery_resume = 8.0
+
     round_hip_motion = 0.75
     round_hip_phase = 0.25
     round_hip_clockwise = False
@@ -95,6 +110,47 @@ def clockwise_score(radius, signed_speed, speed_error):
     """Partial credit near the target ellipse, with no credit at rest or in reverse."""
     radius_fit = 1.0 / (1.0 + 2.0 * (radius - 1.0) ** 2)
     return radius_fit * signed_speed.clamp(0.0, 1.0) / (1.0 + speed_error)
+
+
+def advance_turn(winding, delta, valid):
+    """Signed radians. Reverse travel cancels progress, invalid arcs break the lap."""
+    progress = (winding + delta).clamp_min(0.0) * valid
+    complete = progress >= 2.0 * torch.pi
+    return progress - complete.float() * (2.0 * torch.pi), complete
+
+
+def pedal_scores(env, cfg, metrics):
+    """Evaluate ankle paths in the pelvis frame. The environment owns all temporal state."""
+    state = env._pedals
+    speed = state.delta / (2.0 * torch.pi * env.step_dt)
+    fit = 1.0 / (1.0 + 2.0 * (state.radius - 1.0).square())
+    ratio = speed / cfg.pedal_hz
+    motion = fit * ratio.clamp(0.0, 1.0) / (1.0 + (ratio - 1.0).square())
+    opposite = -(state.unit[:, 0] * state.unit[:, 1]).sum(-1)
+    alternating = opposite.clamp_min(0.0) * ratio.clamp(0.0, 1.0).mean(1)
+    data = env._robot.data
+    forward = data.root_lin_vel_w.torch[:, 0]
+    gate = (forward / env.race.speed[0].clamp_min(0.1)).clamp(0.0, 1.0)
+    gate = gate * (-data.projected_gravity_b.torch[:, 2]).clamp(0.0, 1.0) * ~env._failed
+    if cfg.recovery_training:
+        # Allow cycling while down, but make staying down less valuable than walking.
+        gate = torch.where(state.down, torch.full_like(gate, 0.25), gate)
+    if metrics is not None:
+        metrics["pedal_left_hz"] = speed[:, 0]
+        metrics["pedal_right_hz"] = speed[:, 1]
+        metrics["pedal_opposition"] = opposite
+        metrics["pedal_left_turns_per_s"] = state.turn[:, 0].float() / env.step_dt
+        metrics["pedal_right_turns_per_s"] = state.turn[:, 1].float() / env.step_dt
+    return {
+        "pedal_motion": motion.mean(1) * gate,
+        "pedal_alternate": alternating * gate,
+        "pedal_reverse": (-ratio).clamp(0.0, 1.0).mean(1),
+        "pedal_turn": state.turn.float().mean(1) * gate / env.step_dt,
+        "pedal_push": state.push * gate,
+        "recovery_lift": state.lift,
+        "recovery_stand": state.stand_event.float() / env.step_dt,
+        "recovery_resume": state.resume_event.float() / env.step_dt,
+    }
 
 
 def compute_rewards(
@@ -169,6 +225,10 @@ def compute_rewards(
         )
         tracking_gate = base_height * upright_score * ~env._failed
 
+    if cfg.recovery_training:
+        pitch_excess = pitch_excess * ~env._pedals.down
+    pedal_terms = pedal_scores(env, cfg, metrics) if cfg.bicycle_training else {}
+
     round_hip_motion = torch.zeros_like(lin_vel_error)
     round_hip_phase = torch.zeros_like(lin_vel_error)
     round_hip_reverse = torch.zeros_like(lin_vel_error)
@@ -176,7 +236,8 @@ def compute_rewards(
     straight_hips = cfg.round_hip_clockwise and env.track.level.name == "LEVEL1"
     clockwise = straight_hips or (cfg.round_hip_clockwise and env.track.level.name == "LEVEL2")
     if (
-        (not startup or straight_hips)
+        not cfg.bicycle_training
+        and (not startup or straight_hips)
         and (cfg.round_hip_motion or cfg.round_hip_phase or clockwise)
         and env.track.level.name in ("LEVEL1", "LEVEL2")
     ):
@@ -262,6 +323,7 @@ def compute_rewards(
         pillar_proximity = (1.0 - clearance / cfg.pillar_clearance_m).clamp(0.0, 1.0).square()
 
     return {
+        **pedal_terms,
         "base_height": base_height,
         "upright": upright_score,
         "hip_pitch_excess": pitch_excess,

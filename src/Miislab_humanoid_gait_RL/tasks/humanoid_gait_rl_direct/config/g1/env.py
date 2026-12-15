@@ -20,10 +20,90 @@ from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
 from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel, RaceTrack
 
 from .race import RaceProgress, finish_vertices
-from .rewards import compute_rewards, startup_failed
+from .rewards import advance_turn, compute_rewards, startup_failed
 
 if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
+
+
+class PedalState:
+    """Per-world history for ankle winding and one-shot recovery milestones."""
+
+    def __init__(self, env):
+        cfg = env.cfg.rewards
+        if min(cfg.pedal_x_m, cfg.pedal_z_m, cfg.pedal_hz) <= 0:
+            raise ValueError("Pedal radii and frequency must be positive")
+        self.previous = torch.zeros(env.num_envs, 2, 2, device=env.device)
+        self.winding = torch.zeros_like(self.previous[..., 0])
+        self.down = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        self.stood = torch.zeros_like(self.down)
+        self.resumed = torch.zeros_like(self.down)
+        self.pushed = torch.zeros_like(self.down)
+        self.drive = torch.zeros_like(self.winding)
+        self.walking = torch.zeros_like(self.down)
+        self.hold = torch.zeros_like(self.down, dtype=torch.long)
+        self.start_x = torch.zeros_like(self.down, dtype=torch.float32)
+        self.peak = torch.zeros_like(self.start_x)
+
+    def reset(self, ids):
+        for buffer in (self.previous, self.winding, self.down, self.stood, self.resumed,
+                       self.pushed, self.drive, self.walking, self.hold, self.start_x, self.peak):
+            buffer[ids] = 0
+
+    def update(self, env):
+        cfg = env.cfg.rewards
+        data = env._robot.data
+        root = data.root_pos_w.torch[:, :3]
+        relative = data.body_pos_w.torch[:, env._feet_body_ids, :3] - root[:, None, :]
+        quat = data.root_quat_w.torch[:, None, :].expand(-1, 2, -1).contiguous()
+        local = quat_apply_inverse(quat, relative)
+        x = local[..., 0] / cfg.pedal_x_m
+        z = (local[..., 2] - cfg.pedal_center_z_m) / cfg.pedal_z_m
+        point = torch.stack((x, z), dim=-1)
+        self.radius = point.norm(dim=-1)
+        self.unit = point / self.radius.clamp_min(1e-6).unsqueeze(-1)
+        # +X right, +Z up. Clockwise means backward travel at the bottom.
+        cross = self.previous[..., 1] * x - self.previous[..., 0] * z
+        angle = torch.atan2(cross, (self.previous * point).sum(-1))
+        good = (self.radius > 0.2) & (self.radius < 2.5)
+        valid = good & (self.previous.square().sum(-1) > 0.0) & (angle.abs() < torch.pi / 2)
+        self.delta = angle * valid
+        self.winding, self.turn = advance_turn(self.winding, self.delta, valid)
+        self.previous.copy_(self.unit * good.unsqueeze(-1))
+
+        forces = env._contact_sensor.data.net_normal_forces_w_history.torch[:, 0, env._feet_sensor_ids]
+        support = forces.norm(dim=-1) > 10.0
+        vx = data.root_lin_vel_w.torch[:, 0:1] - data.body_lin_vel_w.torch[:, env._feet_body_ids, 0]
+        self.push = (vx.clamp(0.0, 1.0) * support * (self.delta > 0) * (z < 0)).amax(1)
+        self.lift = torch.zeros_like(self.peak)
+        self.stand_event = torch.zeros_like(self.down)
+        self.resume_event = torch.zeros_like(self.down)
+        if not cfg.recovery_training:
+            return
+
+        height = root[:, 2] - env._terrain.env_origins[:, 2] - 0.04
+        up = -data.projected_gravity_b.torch[:, 2]
+        self.down = (height < 0.60) | (up < 0.85)
+        # Credit only new supported height gains, never repeated bouncing.
+        loaded = support.any(1)
+        rising = data.root_lin_vel_w.torch[:, 2] > 0.05
+        # Require a recent clockwise sweep on the supporting side, not a spawn bounce.
+        self.drive = (self.drive * (1.0 - env.step_dt / 0.4) + self.delta).clamp_min(0.0)
+        drive_contact = (support & (self.drive > 0.5)).any(1)
+        pushing = drive_contact & rising & self.down & (env.episode_length_buf * env.step_dt > 0.3)
+        self.pushed |= pushing
+        gain = (height.clamp(max=0.72) - self.peak).clamp_min(0.0)
+        self.lift = gain * pushing / env.step_dt
+        self.peak = torch.maximum(self.peak, height.clamp(max=0.72))
+        stable = ~self.down & loaded & (data.root_lin_vel_w.torch[:, 2].abs() < 0.5)
+        self.hold = torch.where(stable, self.hold + 1, 0)
+        ready = self.pushed & (self.hold * env.step_dt >= 2.0)
+        self.stand_event = ready & ~self.stood
+        self.start_x = torch.where(ready & ~self.walking, root[:, 0], self.start_x)
+        self.walking = (self.walking | ready) & ~self.down
+        self.stood |= ready
+        self.resume_event = self.walking & ~self.resumed & loaded & (root[:, 0] - self.start_x >= 1.0)
+        self.resumed |= self.resume_event
 
 
 class HumanoidGaitRlEnv(DirectRLEnv):
@@ -81,6 +161,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._feet_sensor_ids, _ = self._contact_sensor.find_sensors(".*_ankle_roll_link")
         self._torso_sensor_ids, _ = self._contact_sensor.find_sensors("torso_link")
         self._feet_body_ids, _ = self._robot.find_bodies(".*_ankle_roll_link")
+
+        if cfg.rewards.recovery_training and (not cfg.rewards.bicycle_training or self.track.level != RaceLevel.LEVEL2):
+            raise ValueError("Recovery practice requires LEVEL2 and bicycle_training")
+        self._pedals = PedalState(self) if cfg.rewards.bicycle_training else None
 
         # logging: per-episode sum of each reward term, created the first time a term is seen
         self._episode_sums: dict[str, torch.Tensor] = {}
@@ -157,6 +241,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
     def _get_rewards(self) -> torch.Tensor:
         reward = torch.zeros(self.num_envs, device=self.device)
+        if self._pedals is not None:
+            self._pedals.update(self)
         metrics = {}
         for name, value in compute_rewards(self, self.cfg.rewards, metrics).items():
             weight = getattr(self.cfg.rewards, name, None)
@@ -215,7 +301,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._finished[:] = crossed & ~self._failed
         else:
             self._finished[:] = self.race.update(self._position())
-            if not self.cfg.rewards.startup_training:
+            if self.cfg.rewards.recovery_training or not self.cfg.rewards.startup_training:
                 return self._finished.clone(), time_out & ~self._finished
             data = self._robot.data
             height = data.root_pos_w.torch[:, 2] - self._terrain.env_origins[:, 2]
@@ -239,6 +325,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         root_pose[:, :3] += self._terrain.env_origins[env_ids]
         root_pose[:, 2] += 0.04
         root_pose[:, 3:7] = self.race.spawn_quat
+        if self.cfg.rewards.recovery_training:
+            # LEVEL2 starts along +X. Nearly supine, face up, with clearance to settle.
+            root_pose[:, 2] = self._terrain.env_origins[env_ids, 2] + 0.36
+            pitch = torch.empty_like(root_pose[:, 2]).uniform_(-1.57, -1.45)
+            root_pose[:, 3:7] = 0.0
+            root_pose[:, 4] = (pitch * 0.5).sin()
+            root_pose[:, 6] = (pitch * 0.5).cos()
         root_vel = self._robot.data.default_root_vel.torch[env_ids].clone()
         # joints: default pose at rest
         joint_pos = self._robot.data.default_joint_pos.torch[env_ids].clone()
@@ -263,6 +356,15 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             if self.num_envs == 1 and episode_steps.numel() and episode_steps[0] > 1:
                 print(f"sprint finished={bool(self._finished[0])} max_lateral_m={float(deviation[0]):.3f}")
             self._max_lateral[env_ids] = 0.0
+        if self._pedals is not None:
+            if self.cfg.rewards.recovery_training:
+                stood = self._pedals.stood[env_ids].float().mean()
+                resumed = self._pedals.resumed[env_ids].float().mean()
+                extras["Metrics/recovery_stood"] = stood
+                extras["Metrics/recovery_resumed"] = resumed
+                if self.num_envs == 1 and env_ids.numel():
+                    print(f"recovery stood={float(stood):.0f} resumed={float(resumed):.0f}")
+            self._pedals.reset(env_ids)
         for name, total in self._hip_metric_sums.items():
             rate = (total[env_ids] / episode_steps).mean()
             extras["Metrics/" + name] = rate
