@@ -63,15 +63,19 @@ class RaceProgress:
         self.previous[ids] = 0
         self.gate[ids] = 0
 
-    def commands(self, xy, yaw):
+    def straight_commands(self, xy, yaw):
+        """LEVEL1 reference for the same position and heading."""
         cmd = xy.new_zeros(len(xy), 3)
+        error = torch.atan2(-xy[:, 1], torch.full_like(yaw, 1.5)) - yaw
+        error = torch.atan2(error.sin(), error.cos())
+        cmd[:, 0] = self.speed[0] * steering_scale(error)
+        cmd[:, 2] = (2 * error).clamp(-1, 1)
+        return cmd
+
+    def commands(self, xy, yaw):
         if not self.closed:
-            # Aim 1.5 m ahead on the centre line, including after lateral drift.
-            error = torch.atan2(-xy[:, 1], torch.full_like(yaw, 1.5)) - yaw
-            error = torch.atan2(error.sin(), error.cos())
-            cmd[:, 0] = self.speed[0] * steering_scale(error)
-            cmd[:, 2] = (2 * error).clamp(-1, 1)
-            return cmd
+            return self.straight_commands(xy, yaw)
+        cmd = xy.new_zeros(len(xy), 3)
         # Search only near the next ordered gate to avoid switching to an adjacent lane.
         gate_end = ((self.gate + 1) * len(self.center) / len(self.gates)).long()
         offsets = torch.arange(-math.ceil(4 / self.ds), math.ceil(1 / self.ds) + 1, device=xy.device)

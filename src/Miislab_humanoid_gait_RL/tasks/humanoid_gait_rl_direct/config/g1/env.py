@@ -92,7 +92,28 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         return self._robot.data.root_pos_w.torch[:, :2] - self._terrain.env_origins[:, :2]
 
     def _update_commands(self):
-        self._commands[:] = self.race.commands(self._position(), self._robot.data.heading_w.torch)
+        data = self._robot.data
+        xy, yaw = self._position(), data.heading_w.torch
+        self._commands[:] = self.race.commands(xy, yaw)
+        if self.num_envs != 1 or not (self.cfg.log_startup or self.cfg.replay_straight_start):
+            return
+        step = int(self.episode_length_buf[0])
+        if step * self.step_dt >= 2.0:
+            return
+        straight = self.race.straight_commands(xy, yaw)
+        if self.cfg.log_startup and (step < 10 or step % 5 == 0):
+            forces = self._contact_sensor.data.net_normal_forces_w_history.torch[0, :, self._feet_sensor_ids]
+            feet = forces.norm(dim=-1).amax(dim=0)
+            height = data.root_pos_w.torch[0, 2] - self._terrain.env_origins[0, 2]
+            print(
+                f"startup step={step} xy={xy[0].tolist()} yaw={yaw[0]:.5f} "
+                f"route={self._commands[0].tolist()} straight={straight[0].tolist()} "
+                f"override={self.cfg.replay_straight_start} height={height:.4f} "
+                f"up={-data.projected_gravity_b.torch[0, 2]:.4f} feet_peak_N={feet.tolist()} "
+                f"action_norm={self._actions[0].norm():.3f}"
+            )
+        if self.cfg.replay_straight_start:
+            self._commands[:] = straight
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._actions = actions.clone()

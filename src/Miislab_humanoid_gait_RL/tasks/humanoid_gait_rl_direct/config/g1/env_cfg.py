@@ -131,6 +131,8 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     forward_speed = 0.0
     torso_contact_threshold = 1.0
     log_height_scan = False
+    log_startup = False
+    replay_straight_start = False  # single-world diagnostic, first 2 seconds
     rewards: RewardsCfg = RewardsCfg()
 
     def configure_race(self, track: RaceTrack):

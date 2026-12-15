@@ -50,3 +50,19 @@ uv run isaaclab play --rl_library skrl --task "$task" --num_envs 1 \
 ```
 
 單環境每回合看 sprint finished 與 max_lateral_m。各記錄 20 回合，另註記滑行、跳躍或交替步行。TensorBoard 的 Metrics/straight_finish_rate 是重設批次的平均值，驗收以回放為準。保存 SHA、設定、事件檔、模型與逐回合紀錄。LEVEL1 沿用原本的軀幹碰撞、觸欄及傾倒判定。
+
+## 12/15 跨關卡起步方向對照
+
+固定 1.2 m/s 後 LEVEL2、LEVEL3 仍在起步前跌倒。用同一個實際回放模型，先看 LEVEL1 基準，再比較各關原指令與前 2 秒套用直道指令的結果。每次回放觀察起步後關閉視窗進入下一組。
+
+```bash
+read -r -p '原回放 checkpoint 路徑 ' model
+for pair in LEVEL1:false LEVEL2:false LEVEL2:true LEVEL3:false LEVEL3:true; do
+  uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
+    --visualizer newton_gl --num_envs 1 --checkpoint "$model" --seed 42 \
+    env.race_level="${pair%:*}" env.forward_speed=1.2 env.log_startup=true \
+    env.replay_straight_start="${pair#*:}" 2>&1 | tee "startup-${pair%:*}-${pair#*:}.log"
+done
+```
+
+route 和 straight 分別是同一姿態下的賽道與直道指令，依序為前進、側向速度及偏航角速度。override=true 時前 2 秒使用 straight。先看跌倒前指令是否已分歧，再比較腳部接觸峰值、骨盆高度、直立程度與前次動作大小。只有直道組能起步才支持引導方式影響穩定性的推測。診斷開關預設關閉，僅單環境生效。
