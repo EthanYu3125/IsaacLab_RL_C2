@@ -9,7 +9,7 @@ import tempfile
 from copy import copy
 from dataclasses import dataclass
 from enum import StrEnum
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +31,7 @@ class PillarShape(StrEnum):
 
 
 FENCE_INNER_OVERHANG_M = 0.005
+FENCE_OUTSIDE_OFFSET_M = 0.125
 
 
 # Counterclockwise top polygon, followed by its lower four vertices.
@@ -57,6 +58,8 @@ RAISED_TERRAIN_FRACTIONS = {
     "Stair": (0.62, 0.66),
     "Box": (0.68, 0.71),
 }
+STAIR_PLATFORM_HEIGHT_M = 0.4455
+STAIR_COUNTS = (3, 4, 5, 6)
 TRACK_VARIATION = 0.20
 WIDTH_MULTIPLIERS = (0.8, 0.9, 1.0, 1.1, 1.2)
 
@@ -96,16 +99,27 @@ def combine_piece_meshes(pieces: list[Piece]) -> tuple[np.ndarray, np.ndarray]:
     return np.concatenate(vertices), np.concatenate(faces)
 
 
+@cache
+def _asset_builder_digest() -> bytes:
+    """Invalidate cached USD when the geometry or authoring code changes."""
+    return hashlib.sha256(Path(__file__).read_bytes()).digest()
+
+
 class RaceTrack:
     surface_height = 0.04
     pillar_depth = 0.32
+    pillar_row_spacing = 1.275
+    level3_length = 200.0
     pillar_rows = ((-1, 1), (0,), (-1, 0, 1), (-1, 1), (0,))
     small_pillar_rows = ((-1, 0, 1), (-1, 1), (0,))
 
-    def __init__(self, level=RaceLevel.LEVEL1, width=2.5, sprint_length=10.0, oval_length=50.0):
+    def __init__(self, level=RaceLevel.LEVEL1, width=None, sprint_length=10.0, oval_length=50.0):
         self.level = RaceLevel(level)
+        width = (3.5 if self.level == RaceLevel.LEVEL3 else 2.5) if width is None else width
         self.width = width
         self.pillar_shape = PillarShape.SQUARE
+        self.stair_count = 4
+        self.terrain_height_scales = dict.fromkeys(RAISED_TERRAIN_FRACTIONS, 1.0)
         self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 50, RaceLevel.LEVEL3: 180}[self.level]
         if not all(math.isfinite(v) and v > 0 for v in (width, sprint_length, oval_length)):
             raise ValueError("Track dimensions must be finite and positive")
@@ -156,22 +170,32 @@ class RaceTrack:
             samples = np.linspace(0, t[-1], 3001)
             points = CubicSpline(t, anchors, axis=0, bc_type="periodic")(samples)
         distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
-        self.length = float(oval_length if self.level == RaceLevel.LEVEL2 else distance[-1])
         if self.level == RaceLevel.LEVEL3:
-            row_spacing = 0.85 * width / 2.5
-            self.pillar_starts = 0.28 * self.length + row_spacing * np.arange(len(self.pillar_rows))
-            self.pillar_bounds = (self.pillar_starts[0], self.pillar_starts[-1] + self.pillar_depth)
-            # Red boxes in the overview: the straight after the start and the
-            # opposite straight between the hairpin and the rough terrain.
-            small_row_offsets = row_spacing * (np.arange(len(self.small_pillar_rows)) - 1)
-            added_rows = [
+            scale = self.level3_length / distance[-1]
+            points *= scale
+            distance *= scale
+        self.length = {
+            RaceLevel.LEVEL1: float(sprint_length),
+            RaceLevel.LEVEL2: float(oval_length),
+            RaceLevel.LEVEL3: self.level3_length,
+        }[self.level]
+        if self.level == RaceLevel.LEVEL3:
+            layouts = (
+                (0.296809, self.pillar_rows),
+                (0.036, self.small_pillar_rows),
+                (0.518, self.small_pillar_rows[::-1]),
+            )
+            self.pillar_sections = [
                 (
-                    fraction * self.length - self.pillar_depth / 2 + small_row_offsets,
+                    fraction * self.length
+                    - self.pillar_depth / 2
+                    + self.pillar_row_spacing * (np.arange(len(rows)) - (len(rows) - 1) / 2),
                     rows,
                 )
-                for fraction, rows in ((0.036, self.small_pillar_rows), (0.518, self.small_pillar_rows[::-1]))
+                for fraction, rows in layouts
             ]
-            self.pillar_sections = [(self.pillar_starts, self.pillar_rows), *added_rows]
+            self.pillar_starts, _ = self.pillar_sections[0]
+            self.pillar_bounds = (self.pillar_starts[0], self.pillar_starts[-1] + self.pillar_depth)
             self.pillar_section_bounds = np.array(
                 [(starts[0], starts[-1] + self.pillar_depth) for starts, _ in self.pillar_sections]
             )
@@ -225,6 +249,31 @@ class RaceTrack:
         track.__dict__.pop("pieces", None)
         return track
 
+    def with_terrain_height_scales(self, scales) -> RaceTrack:
+        track = copy(self)
+        track.terrain_height_scales = dict(zip(RAISED_TERRAIN_FRACTIONS, scales, strict=True))
+        track.__dict__.pop("pieces", None)
+        return track
+
+    def with_stair_count(self, count: int) -> RaceTrack:
+        if count not in STAIR_COUNTS:
+            raise ValueError(f"Stair count must be one of {STAIR_COUNTS}")
+        track = copy(self)
+        track.stair_count = int(count)
+        track.__dict__.pop("pieces", None)
+        return track
+
+    def fence_footprint(self):
+        """Flat strip bounded by the outer faces of the fence posts."""
+        frames = [self.frame(s) for s in self._panel_breaks]
+        points, normals = np.stack(frames).transpose(1, 0, 2)
+        offsets = (self.width / 2 + FENCE_OUTSIDE_OFFSET_M + 1e-4) * normals
+        edges = np.stack((points - offsets, points + offsets), axis=1).reshape(-1, 2)
+        vertices = np.column_stack((edges, np.zeros(len(edges))))
+        panel = np.arange(0, len(edges) - 2, 2)[:, None, None]
+        faces = panel + np.array([[0, 1, 2], [1, 3, 2]])
+        return vertices, faces.reshape(-1, 3)
+
     def with_pillar_shape(self, shape: PillarShape) -> RaceTrack:
         """Use one cross-section for every pillar in this track prototype."""
         track = copy(self)
@@ -272,8 +321,10 @@ class RaceTrack:
         half = self.width / 2
         complex_track = self.level == RaceLevel.LEVEL3
 
-        def add(prefix, *args, **kwargs):
-            pieces.append(self.strip(f"{prefix}_{len(pieces)}", *args, **kwargs))
+        def add(prefix, a, b, lo, hi, top, material, **kwargs):
+            if prefix in self.terrain_height_scales:
+                top = self.surface_height + (np.asarray(top) - self.surface_height) * self.terrain_height_scales[prefix]
+            pieces.append(self.strip(f"{prefix}_{len(pieces)}", a, b, lo, hi, top, material, **kwargs))
 
         for panel, (a, b) in enumerate(zip(self._panel_breaks[:-1], self._panel_breaks[1:], strict=True)):
             material = "road"
@@ -319,23 +370,8 @@ class RaceTrack:
                         else:
                             heights = self.surface_height + 0.200 * (0.125, 0.5, 1.0)[index % 3]
                         add(terrain, left_s, right_s, y, z, heights, "obstacle", bottom=0.04)
-            if terrain == "Stair":
-                steps = np.linspace(a, b, 4)
-                low, high = RAISED_TERRAIN_FRACTIONS[terrain]
-                for left_s, right_s in zip(steps[:-1], steps[1:], strict=False):
-                    u = np.clip(((left_s + right_s) / (2 * self.length) - low) / (high - low), 0, 1)
-                    add(
-                        "Stair",
-                        left_s,
-                        right_s,
-                        -half,
-                        half,
-                        0.045 + 0.08125 * min(4, int(min(u, 1 - u) * 12)),
-                        "obstacle",
-                        bottom=0.04,
-                    )
             for side in (-1, 1):
-                y = side * (half + 0.06)
+                y = side * (half + FENCE_OUTSIDE_OFFSET_M - 0.065)
                 for z in (0.32, 0.67):
                     add("Fence", a, b, y - 0.055, y + 0.055, z + 0.11, "fence", bottom=z)
                 add("Fence", a, min(a + 0.10, b), y - 0.065, y + 0.065, 0.91, "fence")
@@ -352,19 +388,17 @@ class RaceTrack:
                     collision=False,
                 )
         if complex_track:
+            self._add_stairs(add)
             for starts, rows in self.pillar_sections:
                 for s, offsets in zip(starts, rows, strict=True):
                     size = min(0.20 if len(offsets) == 3 else self.pillar_depth, self.width * 0.16)
                     center = s + self.pillar_depth / 2
-                    if len(offsets) == 2:
-                        # Narrow lanes use smaller columns to preserve three passable, equal gaps.
-                        inside_width = self.width - 2 * min(FENCE_INNER_OVERHANG_M, self.width * 0.05)
-                        min_gap = min(0.50, inside_width / 4)
-                        size = min(size, (inside_width - 3 * min_gap) / 2)
-                        gap = (inside_width - 2 * size) / 3
-                        outside_offset = (gap + size) / 2
-                    else:
-                        outside_offset = half - min(0.125, self.width * 0.10) - size / 2
+                    count = len(offsets)
+                    inside_width = self.width - 2 * min(FENCE_INNER_OVERHANG_M, self.width * 0.05)
+                    min_gap = min(0.50, inside_width / (count + 2))
+                    size = min(size, (inside_width - (count + 1) * min_gap) / count)
+                    gap = (inside_width - count * size) / (count + 1)
+                    outside_offset = (gap + size) * (count - 1) / 2
                     for side in offsets:
                         pieces.append(self._pillar(f"Pillar_{len(pieces)}", center, side * outside_offset, size))
         finish = self.length if self.level == RaceLevel.LEVEL1 else 0.0
@@ -385,7 +419,52 @@ class RaceTrack:
             add("Start", -0.10, 0.0, -half, half, 0.046, "white", bottom=0.044, collision=False)
         return pieces
 
+    def _add_stairs(self, add):
+        entry, exit = self.raised_sections["Stair"]
+        approach = (exit - entry) / 3
+        # Newton's articulation batches require the same number of collision shapes
+        # in every world. All variants use the union of possible riser locations.
+        breaks = [self._panel_breaks[(self._panel_breaks >= entry) & (self._panel_breaks <= exit)]]
+        for count in STAIR_COUNTS:
+            breaks.extend((np.linspace(entry, entry + approach, count), np.linspace(exit - approach, exit, count)))
+        edges = np.unique(np.round(np.concatenate(breaks), decimals=10))
+        midpoints = (edges[:-1] + edges[1:]) / 2
+        distance = np.minimum(midpoints - entry, exit - midpoints)
+        levels = np.minimum(1 + np.floor(distance * (self.stair_count - 1) / approach), self.stair_count)
+        half = self.width / 2
+        for start, end, level in zip(edges[:-1], edges[1:], levels, strict=True):
+            height = self.surface_height + STAIR_PLATFORM_HEIGHT_M * level / self.stair_count
+            add("Stair", start, end, -half, half, height, "obstacle", bottom=self.surface_height)
+
+    def _usd_cache_key(self, swap_bend_materials: bool, prioritize_friction: bool) -> str:
+        recipe = (self.level.value, self.length, self.width, swap_bend_materials, prioritize_friction)
+        digest = hashlib.sha256(_asset_builder_digest())
+        digest.update(repr(recipe).encode())
+        digest.update(self.center.tobytes())
+        digest.update(self._panel_breaks.tobytes())
+        if self.level == RaceLevel.LEVEL3:
+            variants = (
+                self.pillar_shape.value,
+                self.stair_count,
+                tuple(sorted(self.terrain_height_scales.items())),
+                tuple(rows for _, rows in self.pillar_sections),
+            )
+            digest.update(repr(variants).encode())
+            digest.update(self.surface_bends.tobytes())
+            for section in self.raised_sections.values():
+                digest.update(section.tobytes())
+            for starts, _ in self.pillar_sections:
+                digest.update(starts.tobytes())
+        return digest.hexdigest()[:24]
+
     def usd_path(self, *, swap_bend_materials: bool = False, prioritize_friction: bool = False):
+        directory = Path(tempfile.gettempdir()) / "miislab_race_tracks"
+        path = directory / f"recipe-{self._usd_cache_key(swap_bend_materials, prioritize_friction)}.usda"
+        if path.is_file():
+            return str(path)
+        return self._build_usd(path, swap_bend_materials, prioritize_friction)
+
+    def _build_usd(self, path: Path, swap_bend_materials: bool, prioritize_friction: bool):
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
         stage = Usd.Stage.CreateInMemory()
@@ -436,11 +515,13 @@ class RaceTrack:
                 vertices, indices = combine_piece_meshes(parts)
                 make_mesh("Visual_" + material, vertices, indices, material)
         content = stage.GetRootLayer().ExportToString().encode()
-        cache = Path(tempfile.gettempdir()) / "miislab_race_tracks"
-        cache.mkdir(exist_ok=True)
-        path = cache / (hashlib.sha256(content).hexdigest()[:24] + ".usda")
-        if not path.exists():
-            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
+        path.parent.mkdir(exist_ok=True, parents=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            source = Path(out.name)
+            try:
                 out.write(content)
-            os.replace(out.name, path)
+                out.close()
+                os.replace(source, path)
+            finally:
+                source.unlink(missing_ok=True)
         return str(path)

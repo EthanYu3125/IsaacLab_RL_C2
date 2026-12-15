@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import math
+from functools import partial
+
 import numpy as np
 
 import isaaclab.sim as sim_utils
@@ -34,22 +37,26 @@ from isaaclab_tasks.utils import PresetCfg
 from isaaclab_assets import G1_MINIMAL_CFG
 
 from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
-from Miislab_humanoid_gait_RL.assets.race_track import WIDTH_MULTIPLIERS, PillarShape, RaceLevel, RaceTrack
+from Miislab_humanoid_gait_RL.assets.race_track import (
+    RAISED_TERRAIN_FRACTIONS,
+    STAIR_COUNTS,
+    WIDTH_MULTIPLIERS,
+    PillarShape,
+    RaceLevel,
+    RaceTrack,
+)
 
 from .rewards import RewardsCfg
-
-
-def _alternate_bend_layouts(weights: np.ndarray, count: int) -> np.ndarray:
-    """Alternate the road layout by environment ID, independently of race direction."""
-    return np.arange(count) % len(weights)
 
 
 def _sample_geometry_layouts(weights: np.ndarray, count: int) -> np.ndarray:
     return np.random.randint(len(weights), size=count)
 
 
-def _sample_geometry_and_bend_layouts(weights: np.ndarray, count: int) -> np.ndarray:
-    return 2 * np.random.randint(len(weights) // 2, size=count) + np.arange(count) % 2
+def _use_sampled_layouts(weights: np.ndarray, count: int, *, layout: np.ndarray) -> np.ndarray:
+    if len(layout) != count or len(weights) != int(layout.max()) + 1:
+        raise ValueError("The race clone plan does not match the sampled track prototypes")
+    return layout
 
 
 @configclass
@@ -168,7 +175,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     action_scale = 0.5
 
     race_level: RaceLevel = RaceLevel.LEVEL1
-    track_width = 2.5
+    track_width: float | None = None
     sprint_length = 10.0
     oval_length = 50.0
     # For Levels 1 and 2, zero selects a speed from the configured length and time budget.
@@ -178,6 +185,8 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     pillar_layout_randomization: bool = True
     pillar_shape_randomization: bool = True
     track_friction_randomization: bool = True
+    terrain_height_randomization: bool = True
+    stair_count_randomization: bool = True
     flat_ground_pushes: bool = True
     torso_contact_threshold = 1.0
     rewards: RewardsCfg = RewardsCfg()
@@ -196,7 +205,24 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
         self.pillar_layout_randomization = False
         self.pillar_shape_randomization = False
         self.track_friction_randomization = False
+        self.terrain_height_randomization = False
+        self.stair_count_randomization = False
         self.flat_ground_pushes = False
+
+    def _sample_terrain_variants(self, geometries, seed):
+        minimum = 5 if self.terrain_height_randomization else len(STAIR_COUNTS)
+        variants = geometries * math.ceil(minimum / len(geometries))
+        rng = np.random.default_rng(seed)
+        if self.terrain_height_randomization:
+            variants = [
+                variant.with_terrain_height_scales(rng.uniform(0.7, 1.3, len(RAISED_TERRAIN_FRACTIONS)))
+                for variant in variants
+            ]
+        if self.stair_count_randomization:
+            # Shuffle a balanced set rather than expanding the width/layout/shape combinations.
+            counts = rng.permutation(np.resize(rng.permutation(STAIR_COUNTS), len(variants)))
+            variants = [variant.with_stair_count(count) for variant, count in zip(variants, counts, strict=True)]
+        return variants
 
     def configure_race(self, track: RaceTrack) -> dict[str, tuple[RaceTrack, bool]]:
         """Apply the final CLI overrides before the scene is constructed."""
@@ -214,38 +240,37 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
         )
         if self.pillar_shape_randomization and track.level == RaceLevel.LEVEL3:
             geometries = [variant.with_pillar_shape(shape) for variant in geometries for shape in PillarShape]
+        seed = self.seed if self.seed is not None and self.seed >= 0 else None
+        if track.level == RaceLevel.LEVEL3 and (self.terrain_height_randomization or self.stair_count_randomization):
+            geometries = self._sample_terrain_variants(geometries, seed)
         varied_geometry = len(geometries) > 1
         swap_options = (False, True) if track.level == RaceLevel.LEVEL3 and self.scene.num_envs > 1 else (False,)
+        candidates = [(variant, swap) for variant in geometries for swap in swap_options]
+        if track.level == RaceLevel.LEVEL3:
+            count = self.scene.num_envs
+            samples = np.random.RandomState(seed).randint(len(geometries), size=count)
+            bend_order = np.arange(count) % len(swap_options)
+            used, layout = np.unique(len(swap_options) * samples + bend_order, return_inverse=True)
+            self.scene.clone_cfg.clone_strategy = partial(_use_sampled_layouts, layout=layout)
+            candidates = [candidates[index] for index in used]
+        elif len(candidates) > 1:
+            self.scene.clone_cfg.clone_strategy = _sample_geometry_layouts
+        elif self.scene.clone_cfg.clone_strategy is _sample_geometry_layouts:
+            self.scene.clone_cfg.clone_strategy = sequential
+
         layouts = {
             variant.usd_path(swap_bend_materials=swap, prioritize_friction=self.track_friction_randomization): (
                 variant,
                 swap,
             )
-            for variant in geometries
-            for swap in swap_options
+            for variant, swap in candidates
         }
         self.scene.env_spacing = max(variant.spacing for variant in widths)
         self.scene.terrain.env_spacing = self.scene.env_spacing
         spawns = [sim_utils.UsdFileCfg(usd_path=path) for path in layouts]
-        if len(spawns) > 1:
-            race_track_spawn = sim_utils.MultiAssetSpawnerCfg(
-                assets_cfg=spawns,
-                random_choice=False,
-            )
-            if not varied_geometry:
-                self.scene.clone_cfg.clone_strategy = _alternate_bend_layouts
-            elif len(swap_options) == 2:
-                self.scene.clone_cfg.clone_strategy = _sample_geometry_and_bend_layouts
-            else:
-                self.scene.clone_cfg.clone_strategy = _sample_geometry_layouts
-        else:
-            race_track_spawn = spawns[0]
-        if len(spawns) == 1 and self.scene.clone_cfg.clone_strategy in (
-            _alternate_bend_layouts,
-            _sample_geometry_layouts,
-            _sample_geometry_and_bend_layouts,
-        ):
-            self.scene.clone_cfg.clone_strategy = sequential
+        race_track_spawn = (
+            sim_utils.MultiAssetSpawnerCfg(assets_cfg=spawns, random_choice=False) if len(spawns) > 1 else spawns[0]
+        )
         self.scene.race_track = AssetBaseCfg(prim_path="{ENV_REGEX_NS}/RaceTrack", spawn=race_track_spawn)
         physics = self.sim.physics
         if isinstance(physics, HumanoidGaitRlPhysicsCfg):

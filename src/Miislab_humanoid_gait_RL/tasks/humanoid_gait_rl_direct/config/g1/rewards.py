@@ -60,8 +60,8 @@ class RewardsCfg:
     feet_slide = -0.3
     feet_toe_out_l2 = -0.05
     feet_toe_first_l2 = -7.5
-    upright_height = 3.0
-    knee_ground_contact = -8.0
+    upright_height = 6.0
+    knee_ground_contact = -20.0
 
     # Weights for progress per meter, event bonuses, and penalties per second.
     forward_progress = 6
@@ -74,7 +74,7 @@ class RewardsCfg:
     standstill = -2.0
     overspeed_l2 = -1.0
     underspeed_l2 = -1.0
-    push_recovery_bonus = 2.0
+    push_recovery_bonus = 15.0
     same_leading_foot_l2 = -0.5
     swing_hip_flexion = 0.35
     alternating_touchdown = 3.0
@@ -257,7 +257,8 @@ def compute_rewards(
     match = (-tracking_error).exp().nan_to_num(nan=0.0)
     # Distance and finish are event amounts. Undo the aggregate time-step multiplier.
     rewards["forward_progress"] = env.race.forward_progress * match / env.step_dt
-    rewards["finish_bonus"] = env._finished.float() / env.step_dt
+    finish_time = env.episode_length_buf.clamp_min(1) * env.step_dt
+    rewards["finish_bonus"] = env._finished.float() * (env.track.timeout / finish_time) / env.step_dt
     rewards["terrain_pass_bonus"] = env.race.terrain_passes.float() / env.step_dt
     rewards["pillar_pass_bonus"] = env.race.pillar_passed.float() / env.step_dt
     support = env._touchdowns.support
@@ -282,7 +283,8 @@ def compute_rewards(
         forward_speed = planar_velocity[:, 0]
     else:
         forward_speed = (planar_velocity * env.race.course_tangent).sum(dim=1)
-    rewards["overspeed_l2"] = ((forward_speed - commands[:, 0] - 0.5) / 0.5).clamp(0.0, 1.0).square()
+    overspeed = ((forward_speed - commands[:, 0] - 0.5) / 0.5).clamp(0.0, 1.0).square()
+    rewards["overspeed_l2"] = overspeed.masked_fill(~env.race.approaching_pillars, 0.0)
     speed_shortfall = (lin_delta * command_direction).sum(dim=1)
     tolerance = cfg.underspeed_tolerance
     rewards["underspeed_l2"] = (

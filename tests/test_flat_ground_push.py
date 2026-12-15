@@ -23,7 +23,7 @@ def test_push_samples_each_world_and_clears_after_five_steps(monkeypatch):
     env._commands = torch.tensor([[0.4, 0.0, 0.0]] * count)
     env._commands[6].zero_()
     road = torch.tensor([True, True, True, False, True, True, True])
-    env.race = SimpleNamespace(on_flat_road=lambda: road)
+    env.race = SimpleNamespace(can_receive_push=lambda: road)
     env._failure_active = torch.zeros(count, dtype=torch.bool)
     support = torch.ones(count, 2, dtype=torch.bool)
     support[5] = False
@@ -42,7 +42,7 @@ def test_push_samples_each_world_and_clears_after_five_steps(monkeypatch):
             add_forces_and_torques_index=lambda **kwargs: calls.append(kwargs | {"forces": kwargs["forces"].clone()})
         ),
     )
-    draws = torch.tensor([[0.1, 0.0, 0.5], [0.1, 0.25, 0.8], [0.2, 0.0, 0.5]] + [[0.1, 0.0, 0.5]] * 4)
+    draws = torch.tensor([[0.1, 0.0, 0.5], [0.1, 0.25, 0.8], [0.3, 0.0, 0.5]] + [[0.1, 0.0, 0.5]] * 4)
     monkeypatch.setattr(torch, "rand_like", lambda _: draws)
 
     for step in range(49, 57):
@@ -53,6 +53,7 @@ def test_push_samples_each_world_and_clears_after_five_steps(monkeypatch):
     expected = torch.zeros(count, 1, 3)
     expected[0, 0, 0] = 150
     expected[1, 0, 1] = 180
+    expected[5, 0, 0] = 150
     for call in calls:
         assert call["body_ids"] == [1] and call["is_global"]
         torch.testing.assert_close(call["forces"], expected, atol=1e-4, rtol=0.0)
@@ -61,7 +62,7 @@ def test_push_samples_each_world_and_clears_after_five_steps(monkeypatch):
     env.common_step_counter = 99
     env._pre_physics_step(actions)
     assert env._push_force_w.any()
-    road[0] = False
+    road[[0, 5]] = False
     env._failure_active[1] = True
     env.common_step_counter = 100
     env._pre_physics_step(actions)
@@ -107,14 +108,16 @@ def test_sprint_pushes_use_the_actual_lane_width():
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
-def test_push_road_mask_excludes_special_sections_in_both_directions(level):
+def test_push_road_mask_only_excludes_pillars_in_both_directions(level):
     track = RaceTrack(level)
     race = RaceProgress(track, 2, "cpu")
     # Sample an ordinary bend on the oval or the ordinary straight before the hill on Level 3.
-    stations = [(track.length * 0.15, True)] if level == RaceLevel.LEVEL2 else [(6.5, True)]
+    stations = [(track.length * 0.15, True)] if level == RaceLevel.LEVEL2 else [(2.0, True)]
     if level == RaceLevel.LEVEL3:
-        sections = [*track.raised_sections.values(), *track.surface_bends, *track.pillar_section_bounds]
-        stations += [(float(np.mean(bounds)), False) for bounds in sections]
+        stations += [
+            (float(np.mean(bounds)), True) for bounds in (*track.raised_sections.values(), *track.surface_bends)
+        ]
+        stations += [(float(np.mean(bounds)), False) for bounds in track.pillar_section_bounds]
     for station, flat in stations:
         travel = [station, station if level == RaceLevel.LEVEL2 else track.length - station]
         race.gate[:] = torch.tensor(travel).mul(len(race.gates) / track.length).floor().long()
@@ -122,4 +125,4 @@ def test_push_road_mask_excludes_special_sections_in_both_directions(level):
         clockwise_point = point * [-1, 1] if level == RaceLevel.LEVEL2 else point
         xy = race.center.new_tensor(np.stack([point, clockwise_point]))
         race.update(xy)
-        assert race.on_flat_road().tolist() == [flat, flat]
+        assert race.can_receive_push().tolist() == [flat, flat]
