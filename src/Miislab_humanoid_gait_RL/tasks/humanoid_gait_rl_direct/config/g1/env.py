@@ -35,6 +35,10 @@ class PedalState:
             raise ValueError("Pedal radii and frequency must be positive")
         self.previous = torch.zeros(env.num_envs, 2, 2, device=env.device)
         self.winding = torch.zeros_like(self.previous[..., 0])
+        self.paid_quarters = torch.zeros_like(self.winding, dtype=torch.long)
+        self.turn_counts = torch.zeros_like(self.paid_quarters)
+        self.rate = torch.zeros_like(self.winding)
+        self.last_push = torch.zeros(env.num_envs, device=env.device, dtype=torch.long)
         self.down = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
         self.stood = torch.zeros_like(self.down)
         self.resumed = torch.zeros_like(self.down)
@@ -46,7 +50,8 @@ class PedalState:
         self.peak = torch.zeros_like(self.start_x)
 
     def reset(self, ids):
-        for buffer in (self.previous, self.winding, self.down, self.stood, self.resumed,
+        for buffer in (self.previous, self.winding, self.paid_quarters, self.turn_counts, self.rate,
+                       self.last_push, self.down, self.stood, self.resumed,
                        self.pushed, self.drive, self.walking, self.hold, self.start_x, self.peak):
             buffer[ids] = 0
 
@@ -69,12 +74,30 @@ class PedalState:
         valid = good & (self.previous.square().sum(-1) > 0.0) & (angle.abs() < torch.pi / 2)
         self.delta = angle * valid
         self.winding, self.turn = advance_turn(self.winding, self.delta, valid)
+        if cfg.pedal_b2:
+            # A reversal or invalid sample can erase winding, but cannot repay a milestone.
+            quarter = (self.winding / (torch.pi / 2)).long().clamp_max(3)
+            self.milestone = torch.where(quarter > self.paid_quarters, quarter, 0)
+            self.paid_quarters = torch.where(self.turn, 0, torch.maximum(self.paid_quarters, quarter))
+            paired_before = self.turn_counts.amin(1)
+            self.turn_counts += self.turn.long()
+            self.paired = self.turn_counts.amin(1) > paired_before
+            # Smooth signed rates across the stance and swing portions of each stride.
+            self.rate.lerp_(self.delta / (2.0 * torch.pi * env.step_dt), min(env.step_dt * cfg.pedal_hz, 1.0))
         self.previous.copy_(self.unit * good.unsqueeze(-1))
 
         forces = env._contact_sensor.data.net_normal_forces_w_history.torch[:, 0, env._feet_sensor_ids]
         support = forces.norm(dim=-1) > 10.0
         vx = data.root_lin_vel_w.torch[:, 0:1] - data.body_lin_vel_w.torch[:, env._feet_body_ids, 0]
-        self.push = (vx.clamp(0.0, 1.0) * support * (self.delta > 0) * (z < 0)).amax(1)
+        drive = vx.clamp(0.0, 1.0) * support * (self.delta > 0) * (z < 0)
+        self.push = drive.amax(1)
+        if cfg.pedal_b2:
+            # Only count a handoff during single support. No repeated bonus for one foot.
+            side = (drive[:, 0] > 0.1).long() - (drive[:, 1] > 0.1).long()
+            side = side * (support.sum(1) == 1)
+            self.push_switch = (side * self.last_push) == -1
+            self.last_push = torch.where(side != 0, side, self.last_push)
+            self.push = drive.mean(1)
         self.lift = torch.zeros_like(self.peak)
         self.stand_event = torch.zeros_like(self.down)
         self.resume_event = torch.zeros_like(self.down)
@@ -162,6 +185,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._torso_sensor_ids, _ = self._contact_sensor.find_sensors("torso_link")
         self._feet_body_ids, _ = self._robot.find_bodies(".*_ankle_roll_link")
 
+        if cfg.rewards.pedal_b2 and (not cfg.rewards.bicycle_training or self.track.level != RaceLevel.LEVEL1):
+            raise ValueError("B2 requires LEVEL1 and bicycle_training")
         if cfg.rewards.recovery_training and (not cfg.rewards.bicycle_training or self.track.level != RaceLevel.LEVEL2):
             raise ValueError("Recovery practice requires LEVEL2 and bicycle_training")
         self._pedals = PedalState(self) if cfg.rewards.bicycle_training else None
@@ -244,7 +269,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         if self._pedals is not None:
             self._pedals.update(self)
         metrics = {}
-        for name, value in compute_rewards(self, self.cfg.rewards, metrics).items():
+        terms = compute_rewards(self, self.cfg.rewards, metrics)
+        if self.cfg.rewards.pedal_b2:
+            metrics["arm_deviation_rad"] = terms["joint_deviation_arms"]
+        for name, value in terms.items():
             weight = getattr(self.cfg.rewards, name, None)
             if weight is None:
                 raise KeyError(f"Reward term '{name}' has no weight: add `{name} = ...` to RewardsCfg in rewards.py")

@@ -13,7 +13,7 @@ def make_env():
     def field(*shape):
         return NS(torch=torch.zeros(2, *shape))
 
-    cfg = NS(pedal_x_m=0.18, pedal_z_m=0.075, pedal_center_z_m=-0.58, pedal_hz=1.0, recovery_training=False)
+    cfg = NS(pedal_x_m=0.18, pedal_z_m=0.075, pedal_center_z_m=-0.58, pedal_hz=1.0, pedal_b2=False, recovery_training=False)
     data = NS(root_pos_w=field(3), root_quat_w=field(4), body_pos_w=field(2, 3), root_lin_vel_w=field(3),
               body_lin_vel_w=field(2, 3), projected_gravity_b=field(3))
     data.root_quat_w.torch[:, 3] = 1.0
@@ -80,3 +80,52 @@ def test_contact_recovery():
     assert not state.resume_event.any()
     state.reset(torch.tensor([0]))
     assert not state.pushed.any() and not state.resumed.any()
+
+
+def test_b2_milestones_and_partial_reset():
+    env = make_env()
+    cfg = env.cfg.rewards
+    cfg.pedal_b2 = True
+    names = ("pedal_quarter", "pedal_half", "pedal_three_quarters", "pedal_turn", "pedal_pair")
+    totals = torch.zeros(2, len(names))
+    for i in range(103):
+        step(env, math.tau * i / 50)
+        scores = pedal_scores(env, cfg, {})
+        totals += torch.stack([scores[k] for k in names], dim=1) * env.step_dt
+    assert torch.allclose(totals[0], torch.full((5,), 2.0), atol=1e-4)
+    assert not totals[1].any()
+    env._pedals.reset(torch.tensor([1]))
+    assert env._pedals.turn_counts.tolist() == [[2, 2], [0, 0]]
+    assert not env._pedals.rate[1].any()
+    env._pedals.reset(torch.tensor([0]))
+    for i in range(18):
+        step(env, 0.1 * i)
+    for i in range(12):
+        step(env, 1.4 if i % 2 == 0 else 1.8)
+        assert not env._pedals.milestone[0].any()
+
+
+def test_b2_unilateral_motion_and_push_switch():
+    env = make_env()
+    cfg = env.cfg.rewards
+    cfg.pedal_b2 = True
+    state = env._pedals
+    feet = env._robot.data.body_pos_w.torch
+    force = env._contact_sensor.data.net_normal_forces_w_history.torch
+    for i in range(55):
+        a = math.tau * i / 50
+        feet[:, 0] = torch.tensor([0.18 * math.cos(a), 0.0, -0.58 - 0.075 * math.sin(a)])
+        feet[:, 1] = torch.tensor([-0.18, 0.0, -0.58])
+        force[:, 0, 0, 2] = 50.0
+        state.update(env)
+        scores = pedal_scores(env, cfg, {})
+        assert not scores["pedal_pair"].any() and not scores["pedal_alternate"].any()
+        assert not state.push_switch.any()
+    assert (scores["pedal_rate_gap"] > 0).all()
+    force.zero_()
+    force[:, 0, 1, 2] = 50.0
+    step(env, math.pi + 0.1)
+    step(env, math.pi + 0.2)
+    assert state.push_switch[0]
+    step(env, math.pi + 0.3)
+    assert not state.push_switch[0]

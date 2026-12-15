@@ -61,6 +61,13 @@ class RewardsCfg:
 
     bicycle_training = False
     recovery_training = False
+    pedal_b2 = False
+    pedal_quarter = 0.2
+    pedal_half = 0.3
+    pedal_three_quarters = 0.5
+    pedal_pair = 0.5
+    pedal_rate_gap = -0.25
+    pedal_push_switch = 0.1
     pedal_x_m = 0.18
     pedal_z_m = 0.075
     pedal_center_z_m = -0.58
@@ -135,6 +142,27 @@ def pedal_scores(env, cfg, metrics):
     if cfg.recovery_training:
         # Allow cycling while down, but make staying down less valuable than walking.
         gate = torch.where(state.down, torch.full_like(gate, 0.25), gate)
+    turn_credit = state.turn.float()
+    bonuses = {}
+    if cfg.pedal_b2:
+        # Require both legs for phase credit and discount implausibly fast small loops.
+        alternating = opposite.clamp_min(0.0) * motion.amin(1)
+        event_gate = gate / env.step_dt
+        quality = fit / (1.0 + (ratio - 1.0).square())
+        turn_credit = turn_credit * quality
+        gap = (state.rate[:, 0] - state.rate[:, 1]).abs() / cfg.pedal_hz
+        bonuses = {
+            "pedal_quarter": ((state.milestone == 1) * quality).mean(1) * event_gate,
+            "pedal_half": ((state.milestone == 2) * quality).mean(1) * event_gate,
+            "pedal_three_quarters": ((state.milestone == 3) * quality).mean(1) * event_gate,
+            "pedal_pair": state.paired.float() * quality.mean(1) * event_gate,
+            "pedal_rate_gap": gap.clamp_max(1.0),
+            "pedal_push_switch": state.push_switch.float() * event_gate,
+        }
+        if metrics is not None:
+            metrics["pedal_pairs_per_s"] = state.paired.float() / env.step_dt
+            metrics["pedal_rate_gap_hz"] = gap * cfg.pedal_hz
+            metrics["pedal_switches_per_s"] = state.push_switch.float() / env.step_dt
     if metrics is not None:
         metrics["pedal_left_hz"] = speed[:, 0]
         metrics["pedal_right_hz"] = speed[:, 1]
@@ -142,10 +170,11 @@ def pedal_scores(env, cfg, metrics):
         metrics["pedal_left_turns_per_s"] = state.turn[:, 0].float() / env.step_dt
         metrics["pedal_right_turns_per_s"] = state.turn[:, 1].float() / env.step_dt
     return {
+        **bonuses,
         "pedal_motion": motion.mean(1) * gate,
         "pedal_alternate": alternating * gate,
         "pedal_reverse": (-ratio).clamp(0.0, 1.0).mean(1),
-        "pedal_turn": state.turn.float().mean(1) * gate / env.step_dt,
+        "pedal_turn": turn_credit.mean(1) * gate / env.step_dt,
         "pedal_push": state.push * gate,
         "recovery_lift": state.lift,
         "recovery_stand": state.stand_event.float() / env.step_dt,
