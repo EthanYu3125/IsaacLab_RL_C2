@@ -44,26 +44,26 @@ class RewardsCfg:
     turning_command_error = -0.4
     ang_vel_xy_l2 = -0.2
     flat_orientation_l2 = -2.0
-    torso_backward_lean_l2 = -0.7
+    torso_backward_lean_l2 = -2.0
     torso_heading_error_l2 = -2.5
     torso_lateral_lean_l2 = -5.0
     dof_torques_l2 = -1.5e-7
     dof_acc_l2 = -1.25e-7
-    action_rate_l2 = -0.0005
+    action_rate_l2 = -0.001
     dof_pos_limits = -1.0
-    joint_deviation_hip = -0.1
+    joint_deviation_hip = -1.0
     joint_deviation_arms = -0.001
     joint_deviation_fingers = -0.05
-    joint_deviation_torso = -0.1
+    joint_deviation_torso = -1.0
     feet_air_time = 0.25
     feet_slide = -0.3
     feet_toe_out_l2 = -0.05
     feet_toe_first_l2 = -1.0
-    upright_height = 6.0
+    upright_height = 1.0
     knee_ground_contact = -1.0
 
     # Weights for progress per meter, event bonuses, and penalties per second.
-    forward_progress = 6
+    forward_progress = 10
     finish_bonus = 800.0
     terrain_pass_bonus = 40.0
     pillar_pass_bonus = 80.0
@@ -76,10 +76,10 @@ class RewardsCfg:
     same_leading_foot_l2 = -0.5
     swing_hip_flexion = 0.35
     alternating_touchdown = 3.0
-    swing_foot_forward = 0.1
-    stance_foot_backward = 0.05
-    swing_foot_forward_relative = 0.1
-    swing_foot_speed_cap = 1.0  # m/s projected along the translation command
+    swing_foot_forward = 0.0
+    stance_foot_backward = 0.0
+    swing_foot_forward_relative = 0.0
+    swing_foot_speed_cap = 1.0  # m/s projected along the translation commandjoint_deviation_hip
     relative_foot_speed_cap = 1.0  # m/s along the torso's forward axis
     touchdown_min_step_length = 0.20  # m ahead of the other foot, along the course
     touchdown_target_step_length = 0.30  # m

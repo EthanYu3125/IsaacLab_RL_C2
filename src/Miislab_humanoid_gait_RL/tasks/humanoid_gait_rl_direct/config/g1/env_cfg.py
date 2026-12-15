@@ -38,7 +38,6 @@ from isaaclab_assets import G1_MINIMAL_CFG
 from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
 from Miislab_humanoid_gait_RL.assets.race_track import (
     WIDTH_MULTIPLIERS,
-    PillarShape,
     RaceLevel,
     RaceTrack,
 )
@@ -190,8 +189,6 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     level3_speed_randomization: bool = True
     batch_track_clones: bool = True
     track_width_randomization: bool = True
-    pillar_layout_randomization: bool = True
-    pillar_shape_randomization: bool = True
     track_friction_randomization: bool = True
     flat_ground_pushes: bool = True
     torso_contact_threshold = 1.0
@@ -209,8 +206,6 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
         self.level3_speed_randomization = False
         self.batch_track_clones = False
         self.track_width_randomization = False
-        self.pillar_layout_randomization = False
-        self.pillar_shape_randomization = False
         self.track_friction_randomization = False
         self.flat_ground_pushes = False
 
@@ -222,21 +217,13 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             if self.track_width_randomization
             else [track]
         )
-        randomize_pillars = self.pillar_layout_randomization and track.level == RaceLevel.LEVEL3
-        geometries = (
-            [variant for width in widths for variant in (width, width.with_swapped_small_pillar_layouts())]
-            if randomize_pillars
-            else widths
-        )
-        if self.pillar_shape_randomization and track.level == RaceLevel.LEVEL3:
-            geometries = [variant.with_pillar_shape(shape) for variant in geometries for shape in PillarShape]
         seed = self.seed if self.seed is not None and self.seed >= 0 else None
-        varied_geometry = len(geometries) > 1
+        varied_geometry = len(widths) > 1
         swap_options = (False, True) if track.level == RaceLevel.LEVEL3 and self.scene.num_envs > 1 else (False,)
-        candidates = [(variant, swap) for variant in geometries for swap in swap_options]
+        candidates = [(variant, swap) for variant in widths for swap in swap_options]
         if track.level == RaceLevel.LEVEL3:
             count = self.scene.num_envs
-            samples = np.random.RandomState(seed).randint(len(geometries), size=count)
+            samples = np.random.RandomState(seed).randint(len(widths), size=count)
             bend_order = np.arange(count) % len(swap_options)
             used, layout = np.unique(len(swap_options) * samples + bend_order, return_inverse=True)
             if self.batch_track_clones:

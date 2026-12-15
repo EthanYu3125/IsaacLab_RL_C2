@@ -225,7 +225,7 @@ def test_persistent_lead_and_hip_flexion_reward_follow_the_swing_foot():
     )
 
 
-def test_progress_reward_follows_landing_step_length_and_requires_forward_motion():
+def test_progress_reward_follows_same_foot_stride_and_requires_forward_motion():
     track = RaceTrack()
     race = RaceProgress(track, 4, "cpu")
     data = SimpleNamespace(
@@ -244,9 +244,14 @@ def test_progress_reward_follows_landing_step_length_and_requires_forward_motion
     add_neutral_gait_state(env, torch.zeros(4, 1, 3, 3))
     weights = RewardsCfg()
     env._touchdowns.support.zero_()
-    left_step_length = torch.tensor([0.15, 0.3, -0.3, -0.4])
     landings = torch.tensor([[10, 0], [10, 0], [0, 10], [0, 10]], dtype=torch.float32)
-    env._touchdowns.update(landings, torch.full((4,), 2), left_step_length, env._failed, weights)
+    previous_x = torch.tensor([[-0.15, 0.0], [-0.2, 0.0], [0.0, -0.2], [0.0, -0.2]])
+    current_x = torch.tensor([[0.15, 0.0], [0.3, 0.0], [0.0, 0.3], [0.0, 0.4]])
+    previous_xy = torch.stack((previous_x, torch.zeros_like(previous_x)), dim=-1)
+    current_xy = torch.stack((current_x, torch.zeros_like(current_x)), dim=-1)
+    env._touchdowns.update(landings, torch.full((4,), 2), previous_xy, env._failed, weights)
+    env._touchdowns.update(torch.zeros_like(landings), torch.full((4,), 3), previous_xy, env._failed, weights)
+    env._touchdowns.update(landings, torch.full((4,), 4), current_xy, env._failed, weights)
     terms = compute_rewards(env, weights)
     assert set(terms) == GAIT_TERMS | {
         "forward_progress",
@@ -269,7 +274,7 @@ def test_progress_reward_follows_landing_step_length_and_requires_forward_motion
     assert all(value.shape == (4,) for value in terms.values())
     assert not terms["terrain_pass_bonus"].any()
     assert not terms["pillar_pass_bonus"].any()
-    expected = torch.tensor([0.90, 0.0, 0.0, 2.40])
+    expected = torch.tensor([1.80, 0.0, 0.0, 3.60])
     torch.testing.assert_close(terms["forward_progress"] * env.step_dt * weights.forward_progress, expected)
     touchdown_bonus = terms["alternating_touchdown"] * env.step_dt * weights.alternating_touchdown
     torch.testing.assert_close(touchdown_bonus, weights.alternating_touchdown * torch.tensor([0.0, 1.0, 1.0, 0.5]))
@@ -529,7 +534,9 @@ def test_airborne_penalty_requires_no_current_support_from_either_foot():
     forces[:, 1:3, 2] = torch.tensor([[0.0, 1.0], [1.1, 0.0], [0.0, 1.1], [5.0, 5.0]])
     forces[0, 1, 1] = 50.0  # A lateral contact does not support the foot.
     weights = RewardsCfg()
-    env._touchdowns.update(forces[:, 1:3, 2], torch.ones(4, dtype=torch.long), torch.zeros(4), env._failed, weights)
+    env._touchdowns.update(
+        forces[:, 1:3, 2], torch.ones(4, dtype=torch.long), torch.zeros(4, 2, 2), env._failed, weights
+    )
     errors = torch.zeros(4, 2), torch.zeros(4)
     term = compute_rewards(env, weights, command_errors=errors)["both_feet_airborne"]
     torch.testing.assert_close(term, torch.tensor([1.0, 0.0, 0.0, 0.0]))
@@ -551,19 +558,20 @@ def test_prolonged_double_support_penalty_starts_on_step_eleven_and_clears():
     add_neutral_gait_state(env, torch.zeros(2, 1, 3, 3))
     tracker = env._touchdowns
     forces = torch.full((2, 2), 5.0)
+    foot_xy = torch.zeros(2, 2, 2)
     errors = torch.zeros(2, 2), speed
     for step in range(1, 13):
-        tracker.update(forces, torch.full((2,), step), speed, failed, cfg)
+        tracker.update(forces, torch.full((2,), step), foot_xy, failed, cfg)
         term = compute_rewards(env, cfg, command_errors=errors)["prolonged_double_support"]
         expected = float(step > 10)
         torch.testing.assert_close(term, torch.full((2,), expected))
 
     forces[0, 1] = 0.0
-    tracker.update(forces, torch.full((2,), 13), speed, failed, cfg)
+    tracker.update(forces, torch.full((2,), 13), foot_xy, failed, cfg)
     term = compute_rewards(env, cfg, command_errors=errors)["prolonged_double_support"]
     assert term.tolist() == [0, 1]
     forces[0, 1] = 5.0
-    tracker.update(forces, torch.full((2,), 14), speed, failed, cfg)
+    tracker.update(forces, torch.full((2,), 14), foot_xy, failed, cfg)
     assert tracker.double_support_steps.tolist() == [1, 14]
     tracker.reset(torch.tensor([1]))
     assert tracker.double_support_steps.tolist() == [1, 0]
@@ -685,7 +693,11 @@ def test_touchdown_requires_alternation_spacing_and_forward_step_length():
         (49, (5.0, 5.0), -0.4, False, 0.5),  # Exactly eighteen steps qualifies.
     ):
         touchdowns.update(
-            torch.tensor([forces]), torch.tensor([step]), torch.tensor([left_ahead]), torch.tensor([failed]), cfg
+            torch.tensor([forces]),
+            torch.tensor([step]),
+            torch.tensor([[[left_ahead, 0.0], [0.0, 0.0]]]),
+            torch.tensor([failed]),
+            cfg,
         )
         assert touchdowns.awarded.item() == (expected > 0.0)
         assert touchdowns.reward_scale.item() == pytest.approx(expected)
@@ -694,36 +706,73 @@ def test_touchdown_requires_alternation_spacing_and_forward_step_length():
 def test_simultaneous_touchdown_awards_once_and_reset_is_per_environment():
     touchdowns = AlternatingTouchdowns(2, "cpu")
     cfg = RewardsCfg()
-    left_ahead = torch.tensor([0.3, -0.3])
+    foot_xy = torch.zeros(2, 2, 2)
+    foot_xy[:, 0, 0] = torch.tensor([0.3, -0.3])
     failed = torch.zeros(2, dtype=torch.bool)
-    touchdowns.update(torch.zeros(2, 2), torch.ones(2, dtype=torch.long), left_ahead, failed, cfg)
-    touchdowns.update(torch.full((2, 2), 5.0), torch.full((2,), 2), left_ahead, failed, cfg)
+    touchdowns.update(torch.zeros(2, 2), torch.ones(2, dtype=torch.long), foot_xy, failed, cfg)
+    touchdowns.update(torch.full((2, 2), 5.0), torch.full((2,), 2), foot_xy, failed, cfg)
     assert touchdowns.awarded.tolist() == [True, True]
-    torch.testing.assert_close(touchdowns.forward_step_length, torch.tensor([0.3, 0.3]))
     touchdowns.reset(torch.tensor([0]))
     assert touchdowns.awarded.tolist() == [False, True]
     assert touchdowns.reward_scale.tolist() == [0.0, 1.0]
-    torch.testing.assert_close(touchdowns.forward_step_length, torch.tensor([0.0, 0.3]))
-    touchdowns.update(torch.zeros(2, 2), torch.tensor([1, 16]), left_ahead, failed, cfg)
-    touchdowns.update(torch.tensor([[5.0, 0.0], [5.0, 0.0]]), torch.tensor([2, 17]), left_ahead.abs(), failed, cfg)
+    touchdowns.update(torch.zeros(2, 2), torch.tensor([1, 16]), foot_xy, failed, cfg)
+    foot_xy[:, 0, 0] = 0.3
+    touchdowns.update(torch.tensor([[5.0, 0.0], [5.0, 0.0]]), torch.tensor([2, 17]), foot_xy, failed, cfg)
     assert touchdowns.awarded.tolist() == [True, False]
-    torch.testing.assert_close(touchdowns.forward_step_length, torch.tensor([0.3, 0.3]))
+    torch.testing.assert_close(touchdowns.forward_step_length, torch.tensor([0.0, 0.6]))
 
 
-def test_step_length_ignores_spawn_contacts_repeated_support_rear_landings_and_failed_steps():
-    touchdowns = AlternatingTouchdowns(4, "cpu")
+def test_stride_requires_the_other_foot_strictly_between_forward_landings():
+    count = 8
+    touchdowns = AlternatingTouchdowns(count, "cpu")
     cfg = RewardsCfg()
-    failed = torch.tensor([False, False, False, True])
-    left_ahead = torch.tensor([0.2, 0.3, -0.4, 0.5])
-    left_landing = torch.tensor([[5.0, 0.0]] * 4)
-    touchdowns.update(left_landing, torch.ones(4, dtype=torch.long), left_ahead, failed, cfg)
+    failed = torch.zeros(count, dtype=torch.bool)
+    landing = torch.tensor([[5.0, 0.0]] * count)
+    previous_xy = torch.zeros(count, 2, 2)
+    spawn_xy = previous_xy.clone()
+    spawn_xy[:, 0, 0] = -1.0
+    spawn_xy[:, 1, 0] = -0.5
+    no_contact = torch.zeros_like(landing)
+
+    def update(forces, step, xy):
+        touchdowns.update(forces, torch.full((count,), step), xy, failed, cfg)
+
+    update(landing, 1, spawn_xy)
+    update(no_contact, 2, spawn_xy)
+    previous_xy[:, 1, 0] = -0.5
+    update(landing, 3, previous_xy)
     assert not touchdowns.forward_step_length.any()
-    lift_off = left_landing.clone()
-    lift_off[1, 0] = 0.0
-    lift_off[2:, 0] = 0.0
-    touchdowns.update(lift_off, torch.full((4,), 2), left_ahead, failed, cfg)
-    touchdowns.update(left_landing, torch.full((4,), 3), left_ahead, failed, cfg)
-    torch.testing.assert_close(touchdowns.forward_step_length, torch.tensor([0.0, 0.3, 0.0, 0.0]))
+
+    update(no_contact, 4, previous_xy)
+    foot_x = torch.tensor(
+        [
+            [0.6, 0.3],
+            [0.6, -0.2],
+            [0.6, 0.8],
+            [0.6, 0.0],
+            [0.6, 0.6],
+            [-0.6, -0.3],
+            [0.6, 0.3],
+            [0.6, 0.3],
+        ]
+    )
+    foot_xy = torch.stack((foot_x, torch.full_like(foot_x, 3.0)), dim=-1)
+    failed[6] = True
+    touchdowns.reset(torch.tensor([7]))
+    update(landing, 5, foot_xy)
+    torch.testing.assert_close(touchdowns.forward_step_length, torch.tensor([0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+
+    # Ongoing support cannot score or update the recorded touchdown.
+    later_xy = foot_xy.clone()
+    later_xy[:, 0, 0] = 1.5
+    update(landing, 6, later_xy)
+    assert not touchdowns.forward_step_length.any()
+    update(no_contact, 7, later_xy)
+    failed[6] = False
+    later_xy[:, 0, 0] = 1.0
+    later_xy[:, 1, 0] = 0.8
+    update(landing, 8, later_xy)
+    torch.testing.assert_close(touchdowns.forward_step_length, torch.tensor([0.4, 0.4, 0.4, 0.4, 0.4, 1.6, 1.0, 0.4]))
 
 
 @pytest.mark.parametrize("finish_time", [15.0, 12.0, 9.0])
@@ -884,12 +933,21 @@ def test_circuit_rewards_forward_touchdown_failure_onset_and_finish(level):
         env._fallen_steps = torch.zeros(1, dtype=torch.long)
     env._touchdowns.support[0, 1] = False
     data = env._robot.data
+    data.body_pos_w.torch[0, 2, :2] = -0.3 * tangent
+    get_dones()
+    assert not env._touchdowns.forward_step_length.any()
+    contact = env._contact_sensor.data.net_normal_forces_w.torch
+    contact[0, 2, 2] = 0.0
+    env.episode_length_buf += 1
+    get_dones()
+    contact[0, 2, 2] = 5.0
+    env.episode_length_buf += 1
     data.body_pos_w.torch[0, 2, :2] = 0.3 * tangent
     terminated, truncated = get_dones()
     assert not (terminated | truncated).item()
     HumanoidGaitRlEnv._get_rewards(env)
     assert env._episode_sums["alternating_touchdown"].item() == pytest.approx(cfg.rewards.alternating_touchdown)
-    assert env._episode_sums["forward_progress"].item() == pytest.approx(0.3 * cfg.rewards.forward_progress)
+    assert env._episode_sums["forward_progress"].item() == pytest.approx(0.6 * cfg.rewards.forward_progress)
 
     for current, previous in ((5.0, 0.0), (5.0, 5.0), (0.0, 5.0), (5.0, 0.0)):
         forces = torch.tensor([current, previous])

@@ -87,6 +87,20 @@ def test_track_scan_detects_each_worlds_small_pillar_layout(shape):
     torch.testing.assert_close(actual, torch.tensor([[-0.94, 0.16, -0.94, 0.16], [0.16, 0.16, -0.94, -0.94]]))
 
 
+def test_track_scan_hits_the_simplified_fence_between_posts():
+    track = RaceTrack().with_lane_width(2.0)
+    vertices, faces = combine_piece_meshes([piece for piece in track.pieces if piece.collision])
+    mesh = convert_to_warp_mesh(vertices, faces, "cpu")
+    # At mid-panel, a ray over the old rail now hits the full-height collider.
+    starts = torch.tensor([[[0.5, -1.06, 2.0], [0.5, 0.0, 2.0], [0.5, 1.06, 2.0]]])
+    directions = torch.tensor([[[0.0, 0.0, -1.0]] * 3])
+    scanner = torch.tensor([[0.0, 0.0, 0.7]])
+    actual = compute_track_heights(
+        mesh, torch.zeros_like(starts), starts, directions, scanner, torch.zeros_like(scanner)
+    )
+    torch.testing.assert_close(actual, torch.tensor([[-0.71, 0.16, -0.71]]))
+
+
 def test_track_scan_matches_fixed_hill_height_at_different_widths():
     track = RaceTrack(RaceLevel.LEVEL3)
     variants = [track.with_lane_width(width) for width in (2.8, 4.2)]

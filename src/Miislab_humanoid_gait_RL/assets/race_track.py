@@ -76,6 +76,7 @@ class Piece:
     vertices: np.ndarray
     material: str
     collision: bool = True
+    visible: bool = True
 
     @cached_property
     def faces(self) -> np.ndarray:
@@ -287,7 +288,7 @@ class RaceTrack:
         vertices = np.vstack((np.column_stack((xy, np.full(sides, 1.14))), np.column_stack((xy, np.full(sides, 0.04)))))
         return Piece(name, vertices, "obstacle")
 
-    def strip(self, name, a, b, lo, hi, top, material, bottom=0.0, collision=True):
+    def strip(self, name, a, b, lo, hi, top, material, bottom=0.0, collision=True, visible=True):
         pa, na = self.frame(a)
         pb, nb = self.frame(b)
         xy = np.array([pa + lo * na, pb + lo * nb, pb + hi * nb, pa + hi * na])
@@ -297,6 +298,7 @@ class RaceTrack:
             np.vstack([np.column_stack([xy, [za, zb, zb, za]]), np.column_stack([xy, np.full(4, bottom)])]),
             material,
             collision,
+            visible,
         )
 
     @cached_property
@@ -353,10 +355,23 @@ class RaceTrack:
                             heights = self.surface_height + 0.200 * (0.125, 0.5, 1.0)[index % 3]
                         add(terrain, left_s, right_s, y, z, heights, "obstacle", bottom=0.04)
             for side in (-1, 1):
-                y = side * (half + FENCE_OUTSIDE_OFFSET_M - 0.065)
+                post_half_width = 0.065
+                post_height = 0.91
+                y = side * (half + FENCE_OUTSIDE_OFFSET_M - post_half_width)
+                # One convex collider per side and panel. Shared end frames keep the wall continuous on bends.
+                add("Fence", a, b, y - post_half_width, y + post_half_width, post_height, "fence", visible=False)
                 for z in (0.32, 0.67):
-                    add("Fence", a, b, y - 0.055, y + 0.055, z + 0.11, "fence", bottom=z)
-                add("Fence", a, min(a + 0.10, b), y - 0.065, y + 0.065, 0.91, "fence")
+                    add("FenceRail", a, b, y - 0.055, y + 0.055, z + 0.11, "fence", bottom=z, collision=False)
+                add(
+                    "FencePost",
+                    a,
+                    min(a + 0.10, b),
+                    y - post_half_width,
+                    y + post_half_width,
+                    post_height,
+                    "fence",
+                    collision=False,
+                )
                 edge = side * (half - 0.07)
                 add(
                     "Edge",
@@ -483,7 +498,8 @@ class RaceTrack:
         visuals = {name: [] for name in materials}
         for part in self.pieces:
             material = track_material(part.material, swap_bend_materials)
-            visuals[material].append(part)
+            if part.visible:
+                visuals[material].append(part)
             if part.collision:
                 mesh, binding = make_mesh(part.name, part.vertices, part.faces, material)
                 mesh.CreatePurposeAttr(UsdGeom.Tokens.guide)

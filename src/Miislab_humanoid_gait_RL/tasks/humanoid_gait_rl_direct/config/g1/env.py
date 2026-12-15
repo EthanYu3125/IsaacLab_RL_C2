@@ -457,11 +457,14 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
         foot_pos = data.body_pos_w.torch[:, self._feet_body_ids]
         foot_separation = foot_pos[:, 0] - foot_pos[:, 1]
-        if level == RaceLevel.LEVEL1:
-            left_step_length = foot_separation[:, 0]
-        else:
-            left_step_length = (foot_separation[:, :2] * self.race.course_tangent).sum(dim=1)
-        self._touchdowns.update(foot_forces_z, self.episode_length_buf, left_step_length, failure, rewards_cfg)
+        self._touchdowns.update(
+            foot_forces_z,
+            self.episode_length_buf,
+            foot_pos[..., :2],
+            failure,
+            rewards_cfg,
+            course_tangent=None if level == RaceLevel.LEVEL1 else self.race.course_tangent,
+        )
         torso_yaw = yaw_quat(data.body_quat_w.torch[:, self._torso_body_id])
         left_ahead = quat_apply_inverse(torso_yaw, foot_separation)[:, 0]
         forward_gait = (

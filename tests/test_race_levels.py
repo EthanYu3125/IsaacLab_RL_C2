@@ -52,14 +52,10 @@ def test_play_mode_shows_all_environments_and_enables_outcome_report():
     cfg = HumanoidGaitRlEnvCfg()
     cfg.scene.num_envs = 128
     assert cfg.level3_speed_randomization
-    assert cfg.pillar_layout_randomization
-    assert cfg.pillar_shape_randomization
     assert cfg.flat_ground_pushes
     assert cfg.sim.default_visualizer_cfg.max_visible_envs == 1
     cfg.play_mode()
     assert not cfg.level3_speed_randomization
-    assert not cfg.pillar_layout_randomization
-    assert not cfg.pillar_shape_randomization
     assert not cfg.flat_ground_pushes
     assert cfg.scene.num_envs == 128
     assert cfg.sim.default_visualizer_cfg.max_visible_envs is None
@@ -300,7 +296,7 @@ def test_level3_assigns_alternating_bend_material_layouts(count):
 
 
 @pytest.mark.parametrize("randomize_width", [False, True])
-def test_training_swaps_complementary_small_pillar_layouts(monkeypatch, randomize_width):
+def test_training_uses_fixed_square_pillar_layouts(monkeypatch, randomize_width):
     def asset_path(track, *, swap_bend_materials, prioritize_friction):
         choices = tuple(len(rows[0]) for _, rows in track.pillar_sections[1:])
         return f"track-{track.width}-{choices}-{track.pillar_shape}-{swap_bend_materials}.usda"
@@ -312,15 +308,14 @@ def test_training_swaps_complementary_small_pillar_layouts(monkeypatch, randomiz
     cfg.seed = 42
     cfg.scene.num_envs = 4000
     layouts = list(cfg.configure_race(track).values())
-    assert len(layouts) == (80 if randomize_width else 16)
-    assert not cfg.sim.physics.solver_cfg.use_mujoco_contacts
+    assert len(layouts) == (10 if randomize_width else 2)
+    assert cfg.sim.physics.solver_cfg.use_mujoco_contacts is not randomize_width
     choices = cfg.scene.clone_cfg.clone_strategy(np.ones(len(layouts)), cfg.scene.num_envs)
     assert np.count_nonzero(choices % 2) == cfg.scene.num_envs // 2
     assert (np.bincount(choices, minlength=len(layouts)) > 0).all()
-    assert {t.pillar_shape for t, _ in layouts} == set(PillarShape)
-    assert {tuple(tuple(map(len, rows)) for _, rows in t.pillar_sections[1:]) for t, _ in layouts} == {
-        ((3, 2, 1), (1, 2, 3)),
-        ((1, 2, 3), (3, 2, 1)),
+    assert {t.pillar_shape for t, _ in layouts} == {PillarShape.SQUARE}
+    assert {tuple(tuple(map(len, rows)) for _, rows in t.pillar_sections) for t, _ in layouts} == {
+        ((2, 1, 3, 2, 1), (3, 2, 1), (1, 2, 3)),
     }
 
 
