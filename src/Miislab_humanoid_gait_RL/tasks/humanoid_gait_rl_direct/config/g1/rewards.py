@@ -67,7 +67,12 @@ class RewardsCfg:
     recovery_impact = -1.0
     pedal_b2 = False
     level3_pedal_b2 = True
-    level3_reset_on_fall = False  # A.1 resets immediately. A.2 continues while fallen.
+    level3_reset_on_fall = False  # True forces A.1 for all worlds.
+    level3_gait_fraction = 0.70  # A.2 reserves this share for A.1 gait practice.
+    fallen_motion_scale = 0.20
+    recovery_push = 0.5
+    level3_stand_seconds = 0.5
+    level3_resume_m = 1.0
     fallen_time = -4.0  # A.2 reward per second, integrated by _get_rewards.
     pedal_quarter = 0.2
     pedal_half = 0.3
@@ -109,6 +114,14 @@ class RewardsCfg:
 def startup_failed(height, up):
     """Detect a low pelvis or a tilt beyond 60 degrees."""
     return (height < 0.45) | (up < 0.5)
+
+
+def level3_reset_mask(count, device, cfg):
+    """Fixed cohorts prevent short gait episodes from displacing recovery practice."""
+    if not 0 <= cfg.level3_gait_fraction <= 1 or not 0 <= cfg.fallen_motion_scale <= 1:
+        raise ValueError("LEVEL3 gait fraction and fallen motion scale must be in [0, 1]")
+    gait_count = round(count * cfg.level3_gait_fraction) if count > 1 else 0
+    return torch.arange(count, device=device) < (count if cfg.level3_reset_on_fall else gait_count)
 
 
 def level3_fall_masks(height, up, reset_on_fall):
@@ -191,6 +204,8 @@ def pedal_scores(env, cfg, metrics):
             metrics["pedal_pairs_per_s"] = state.paired.float() / env.step_dt
             metrics["pedal_rate_gap_hz"] = gap * cfg.pedal_hz
             metrics["pedal_switches_per_s"] = state.push_switch.float() / env.step_dt
+    if env.track.level.name == "LEVEL3":
+        bonuses["recovery_push"] = state.push_event.float() / env.step_dt
     if metrics is not None:
         metrics["pedal_left_hz"] = speed[:, 0]
         metrics["pedal_right_hz"] = speed[:, 1]
@@ -271,8 +286,13 @@ def compute_rewards(
     level3 = env.track.level.name == "LEVEL3"
     startup = cfg.startup_training
     fallen_time = torch.zeros_like(lin_vel_error)
-    if level3 and not cfg.level3_reset_on_fall:
-        fallen_time = env._fallen.float()
+    if level3:
+        # Only continuing worlds pay the time penalty. A.1 keeps its terminal cost.
+        recovering = env._fallen & ~env._failed
+        fallen_time = recovering.float()
+        motion_scale = torch.where(recovering, cfg.fallen_motion_scale, 1.0)
+        action_rate = action_rate * motion_scale
+        joint_accel = joint_accel * motion_scale
     if level3 and metrics is not None:
         metrics["fallen_fraction"] = env._fallen.float()
     base_height = upright_score = pitch_excess = torch.zeros_like(lin_vel_error)
@@ -289,6 +309,7 @@ def compute_rewards(
         tracking_gate = base_height * upright_score * ~env._failed
         if level3:
             tracking_gate = tracking_gate * ~env._fallen
+            upright_score = upright_score * ~recovering
 
     arm_deviation = joint_deviation(env._arm_joint_ids)
     if cfg.recovery_training:

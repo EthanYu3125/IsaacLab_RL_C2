@@ -5,9 +5,10 @@ from types import SimpleNamespace as NS
 
 import torch
 
+from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import PedalState
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import (
-    RewardsCfg, level3_fall_masks, pedal_scores,
+    RewardsCfg, compute_rewards, level3_fall_masks, level3_reset_mask, pedal_scores,
 )
 
 
@@ -22,7 +23,7 @@ def make_env():
     data.root_lin_vel_w.torch[:, 0] = 1.2
     data.projected_gravity_b.torch[:, 2] = -1.0
     contact = NS(net_normal_forces_w_history=field(3, 2, 3))
-    env = NS(cfg=NS(rewards=cfg), track=NS(level=NS(name="LEVEL1")), num_envs=2,
+    env = NS(cfg=NS(rewards=cfg), track=NS(level=RaceLevel.LEVEL1), num_envs=2,
              device="cpu", step_dt=0.02, _robot=NS(data=data),
              _contact_sensor=NS(data=contact), _feet_sensor_ids=[0, 1], _feet_body_ids=[0, 1],
              _terrain=NS(env_origins=torch.zeros(2, 3)), _failed=torch.zeros(2, dtype=torch.bool),
@@ -56,11 +57,100 @@ def test_level3_falls_and_recovery():
     assert not down.any() and not failed.any()
 
 
-def test_level3_pedal_gate_follows_heading():
+def make_level3():
     env = make_env()
-    env.track.level.name = "LEVEL3"
+    env.track.level = RaceLevel.LEVEL3
     env._fallen = torch.zeros_like(env._failed)
+    env._pelvis_clearance = torch.full((2,), 0.74)
+    env.race.tangents = torch.tensor([[0.0, 1.0]])
+    env.race.gate = torch.zeros(2, dtype=torch.long)
+    env.cfg.rewards = RewardsCfg()
     env.cfg.rewards.pedal_b2 = True
+    env._robot.data.heading_w = NS(torch=torch.zeros(2))
+    return env
+
+
+def test_level3_fallen_rewards():
+    env = make_level3()
+    data = env._robot.data
+    data.root_ang_vel_w = data.root_ang_vel_b = NS(torch=torch.zeros(2, 3))
+    data.joint_pos = data.default_joint_pos = NS(torch=torch.zeros(2, 4))
+    data.joint_acc = NS(torch=torch.ones(2, 4))
+    data.soft_joint_pos_limits = NS(torch=torch.zeros(2, 4, 2))
+    env._robot.actuators = NS(applied_effort=NS(torch=torch.zeros(2, 4)))
+    contact = env._contact_sensor.data
+    contact.current_air_time = contact.current_contact_time = NS(torch=torch.zeros(2, 2))
+    env._commands = torch.zeros(2, 3)
+    env._actions = torch.ones(2, 4)
+    env._previous_actions = torch.zeros_like(env._actions)
+    env._round_hip_joint_ids = [0, 1, 2, 3]
+    env._leg_torque_joint_ids = env._leg_acc_joint_ids = env._ankle_joint_ids = [0]
+    env._hip_joint_ids = env._arm_joint_ids = env._finger_joint_ids = env._torso_joint_ids = [0]
+    env._fallen.fill_(True)
+    env._failed[0] = True
+    env._pelvis_clearance.fill_(0.25)
+    step(env, 0.0)
+    scores = compute_rewards(env, env.cfg.rewards, {})
+    assert scores["termination"].tolist() == [1, 0]
+    assert scores["fallen_time"].tolist() == [0, 1]
+    assert scores["upright"].tolist() == [1, 0]
+    assert torch.allclose(scores["action_rate_l2"], torch.tensor([4.0, 0.8]))
+    assert torch.allclose(scores["dof_acc_l2"], torch.tensor([1.0, 0.2]))
+    env._fallen.zero_()
+    env._failed.zero_()
+    env._pelvis_clearance.fill_(0.74)
+    step(env, 0.0)
+    scores = compute_rewards(env, env.cfg.rewards, {})
+    assert scores["action_rate_l2"].tolist() == [4, 4]
+    assert not scores["fallen_time"].any()
+
+
+def test_level3_mixed_recovery():
+    env = make_level3()
+    cfg = env.cfg.rewards
+    assert level3_reset_mask(512, "cpu", cfg).sum() == 358
+    assert not level3_reset_mask(1, "cpu", cfg).any()
+    mask = level3_reset_mask(2, "cpu", cfg)
+    assert mask.tolist() == [True, False]
+    state = env._pedals
+    data = env._robot.data
+    env._contact_sensor.data.net_normal_forces_w_history.torch[:, 0, 0, 2] = 50
+    step(env, 0.0)
+    assert not state.recovery_trial.any()
+    env._pelvis_clearance.fill_(0.25)
+    env._fallen.fill_(True)
+    env._failed[:] = mask
+    step(env, 0.0)
+    assert state.recovery_trial.tolist() == [False, True]
+    data.root_lin_vel_w.torch[:, 2] = 0.3
+    env._pelvis_clearance.fill_(0.35)
+    step(env, 0.0)
+    scores = pedal_scores(env, cfg, {})
+    assert torch.allclose(scores["recovery_push"] * env.step_dt, torch.tensor([0.0, 1.0]))
+    assert torch.allclose(scores["recovery_lift"] * env.step_dt, torch.tensor([0.0, 0.10]))
+    step(env, 0.0)
+    assert not state.push_event.any() and not state.lift.any()
+    env._fallen.zero_()
+    env._failed.zero_()
+    env._pelvis_clearance.fill_(0.74)
+    data.root_lin_vel_w.torch[:, 2] = 0
+    for _ in range(math.ceil(cfg.level3_stand_seconds / env.step_dt)):
+        step(env, 0.0)
+    assert state.stand_event.tolist() == [False, True]
+    data.root_pos_w.torch[:, 0] = 2
+    step(env, 0.0)
+    assert not state.resume_event.any() and not state.stand_event.any()
+    data.root_pos_w.torch[:, 1] = 1.1
+    step(env, 0.0)
+    assert state.resume_event.tolist() == [False, True]
+    step(env, 0.0)
+    assert not state.resume_event.any()
+    state.reset(torch.tensor([1]))
+    assert not state.recovery_trial.any() and not state.stood.any() and not state.resumed.any()
+
+
+def test_level3_pedal_gate_follows_heading():
+    env = make_level3()
     data = env._robot.data
     data.heading_w = NS(torch=torch.tensor([math.pi / 2, math.pi]))
     data.root_lin_vel_w.torch[:, :2] = torch.tensor([[0.0, 1.2], [-1.2, 0.0]])

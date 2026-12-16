@@ -5,7 +5,7 @@
 | 階段 | 訓練方式 | 成功條件 |
 |---|---|---|
 | A.1 跌倒重設 | 從 22:39 續訓，跌倒立即重設，不推擠 | 保留交替踩踏，站立穿過柱林並繼續前進 |
-| A.2 跌倒不重設 | 從通過 A.1 的模型續訓，倒地按秒扣分，不推擠 | 保留柱林通過率，另記倒地秒數、起身及續行次數 |
+| A.2 混合訓練 | 從 A.1 續訓，七成環境保留步態，三成練習起身，不推擠 | 保留柱林通過率，另記倒地秒數、起身及續行次數 |
 | B 完成 LEVEL3 | 從 A 續訓，保留柱林，練習完整賽道，不加推擠 | 在回合時限內依序通過檢查點並觸發完賽判定 |
 | C 受推後恢復 | 從 B 續訓，規劃在 LEVEL3 每隔固定時間施加方向和力道隨機的水平推擠 | 受推後保持平衡或跌倒後自行站起，恢復沿賽道前進並完賽 |
 
@@ -13,11 +13,15 @@ C 階段分開記錄受推未倒、跌倒後成功續跑及跌倒後未恢復的
 
 ## A｜保留 22:39 步態並穿過柱林
 
-### A.2｜跌倒不重設，按倒地時間扣分（目前預設）
+### A.2｜保留步態與跌倒恢復（目前預設）
 
-A.1 回報約七成成功，尚未達原訂八成門檻。本輪先測試持續扣分能否改善跌倒後的恢復。A.1 的 `best_agent.pt` 與 `agent_108000.pt` 模型及 optimizer 張量相同。
+17:08 模型末期約 99.73% 的時間倒地。本輪回到 16:15 A.1 的 `best_agent.pt`，以回報的約七成柱林通過率作為對照。維持 B2、1.2 m/s 巡航速度及原 PPO 設定，不加推擠。
 
-在伺服器專案根目錄依序執行，所有指令共用同一個 Bash 終端。`RewardsCfg` 已設 `level3_reset_on_fall = False`，倒地每秒扣 4 分，每步扣 0.08 分，站起即停止，不另扣終止分。回合長 140 秒。維持 B2、1.2 m/s 巡航速度及原 PPO 設定，不加推擠。
+- `RewardsCfg` 已設 `level3_reset_on_fall = False`、`level3_gait_fraction = 0.70`。512 個環境中 358 個沿用 A.1，跌倒立即重設。其餘 154 個及單環境回放都保留 140 秒回合。
+- 恢復組倒地時每秒扣 4 分，停發直立分。動作變化與關節加速度懲罰降至 20%，有效權重分別為 −0.0006、−2.5×10⁻⁸。站起恢復原權重。
+- 每回合首次跌倒後，腳接地且骨盆上升速度超過 0.1 m/s 給 0.5 分，隨後骨盆每抬高 1 m 給 3 分，只計新增高度至 0.72 m。腳支撐、骨盆距地至少 0.60 m、直立投影至少 0.85、垂直速率低於 0.5 m/s 持續 0.5 秒給 6 分，再沿賽道切線前進 1 m 給 8 分。每項事件每回合最多一次。
+
+在伺服器專案根目錄依序執行，所有指令共用同一個 Bash 終端。
 
 **1. 核對原模型並回放基準。** 記錄 Git SHA，確認下方輸出為 OK。若使用本機紀錄，把路徑前綴改成 `logs/`。關閉回放後在同一個終端繼續。
 
@@ -31,7 +35,7 @@ uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct
   env.race_level=LEVEL3 env.forward_speed=1.2
 ```
 
-**2. 短訓 300 次更新。** 共 7,200 步，足以涵蓋一個 140 秒的完整回合。確認載入 16:15，跌倒後回合繼續，獎勵無 NaN。倒地時 `Episode_Reward/fallen_time` 應為負，`Episode_Termination/failed` 應為零。檢查 `Metrics/pedal_left_turns_per_s`、`Metrics/pedal_right_turns_per_s`、`Metrics/fallen_fraction` 和 `Episode_Reward/upright`。用下方回放指令比較起步前三秒及柱林前的姿態。
+**2. 短訓 300 次更新。** 共 7,200 步，涵蓋恢復組一個完整回合。核對 16:15 載入紀錄及 `params/env.yaml`，確認無 NaN。步態組仍會產生 `Episode_Termination/failed`。在恢復組超時時查看 `Metrics/recovery_trials`（有跌倒的回合數）、`Metrics/recovery_down_seconds`（全恢復組平均倒地秒數），以及跌倒回合中 `Metrics/recovery_pushed`、`Metrics/recovery_stood`、`Metrics/recovery_resumed` 的比例。無跌倒樣本時不判斷起身能力。另看 `Metrics/pedal_pairs_per_s` 與回放，確認踩踏仍在。
 
 ```bash
 printf '%s  %s\n' "$sha" "$base" | sha256sum -c - &&
@@ -49,7 +53,7 @@ uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direc
   env.race_level=LEVEL3 env.forward_speed=1.2 agent.agent.learning_rate=0.0001
 ```
 
-**4. 回放驗收。** 短訓先回放最後一個 checkpoint。正式訓練後分別測試 `agent_12000.pt`、`agent_24000.pt` 和 `best_agent.pt`。每組記錄 20 回合的起步跌倒、首次跌倒位置、雙腳踩踏與柱林通過次數。若踩踏接近零或反覆開局跌倒，保留 A.1 模型。另記跌倒後自行站起並續行的比例。完整回合的 `Metrics/fallen_fraction` 乘以 140 即平均倒地秒數。沒有跌倒樣本時，起身能力仍待驗證。帶回完整輸出目錄、啟動指令、Git SHA 和回放紀錄。
+**4. 回放驗收。** 短訓先回放最後一個 checkpoint。正式訓練後分別測試 `agent_12000.pt`、`agent_24000.pt` 和 `best_agent.pt`。每組記錄 20 回合的起步跌倒、首次跌倒位置、雙腳踩踏與柱林通過次數。若踩踏接近零或反覆開局跌倒，保留 A.1 模型。另記跌倒後自行站起並續行的比例。分組後請使用 `Metrics/recovery_down_seconds`，整體跌倒比例混合了兩種回合。沒有跌倒樣本時，起身能力仍待驗證。帶回完整輸出目錄、啟動指令、Git SHA 和回放紀錄。
 
 ```bash
 read -r -p '回放模型路徑 ' model

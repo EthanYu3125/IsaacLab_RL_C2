@@ -21,7 +21,7 @@ from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
 from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel, RaceTrack
 
 from .race import RaceProgress, finish_vertices
-from .rewards import advance_turn, compute_rewards, heading_forward, level3_fall_masks, startup_failed
+from .rewards import advance_turn, compute_rewards, heading_forward, level3_fall_masks, level3_reset_mask, startup_failed
 
 if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
@@ -53,13 +53,52 @@ class PedalState:
         self.hold = torch.zeros_like(self.down, dtype=torch.long)
         self.start_x = torch.zeros_like(self.down, dtype=torch.float32)
         self.peak = torch.zeros_like(self.start_x)
+        self.recovery_trial = torch.zeros_like(self.down)
+        self.stand_xy = torch.zeros_like(self.winding)
+        self.stand_direction = torch.zeros_like(self.winding)
 
     def reset(self, ids):
         for buffer in (self.previous, self.winding, self.paid_quarters, self.turn_counts, self.rate,
                        self.last_push, self.down, self.stood, self.resumed,
                        self.pushed, self.launched, self.landed, self.push_height, self.window,
-                       self.walking, self.hold, self.start_x, self.peak):
+                       self.walking, self.hold, self.start_x, self.peak,
+                       self.recovery_trial, self.stand_xy, self.stand_direction):
             buffer[ids] = 0
+
+    def update_level3_recovery(self, env, loaded):
+        """Reward one recovery per episode, only after a real, non-terminal fall."""
+        cfg = env.cfg.rewards
+        data = env._robot.data
+        height = env._pelvis_clearance
+        up = -data.projected_gravity_b.torch[:, 2]
+        vz = data.root_lin_vel_w.torch[:, 2]
+        self.down = env._fallen & ~env._failed
+        first = self.down & ~self.recovery_trial
+        self.recovery_trial |= self.down
+        active = self.recovery_trial & ~self.stood
+        # Track the low point before push-off, then pay only new height gains.
+        self.peak = torch.where(first | (active & ~self.pushed & (height < self.peak)), height, self.peak)
+        self.push_event = active & ~self.pushed & loaded & (vz > 0.1) & ~first
+        self.pushed |= self.push_event
+        gain = (height.clamp(max=0.72) - self.peak).clamp_min(0.0) * active * self.pushed
+        self.peak += gain
+        self.lift = gain / env.step_dt
+
+        stable = self.recovery_trial & (height >= 0.60) & (up >= 0.85) & loaded & (vz.abs() < 0.5)
+        self.hold = torch.where(stable, self.hold + 1, 0)
+        ready = self.hold >= math.ceil(cfg.level3_stand_seconds / env.step_dt)
+        self.stand_event = ready & ~self.stood
+        self.stood |= ready
+        # Re-anchor after another fall so sliding while down cannot earn progress.
+        start = ready & ~self.walking
+        xy = data.root_pos_w.torch[:, :2]
+        direction = env.race.tangents[env.race.gate]
+        self.stand_xy = torch.where(start[:, None], xy, self.stand_xy)
+        self.stand_direction = torch.where(start[:, None], direction, self.stand_direction)
+        self.walking = (self.walking | ready) & ~self.down
+        distance = ((xy - self.stand_xy) * self.stand_direction).sum(1)
+        self.resume_event = self.walking & ~self.resumed & stable & (distance >= cfg.level3_resume_m)
+        self.resumed |= self.resume_event
 
     def sample_starts(self, ids, root_pose, origins, fraction):
         # LEVEL2 starts along +X. Randomize only the supine subset.
@@ -120,6 +159,9 @@ class PedalState:
         self.lift = torch.zeros_like(self.peak)
         self.stand_event = torch.zeros_like(self.down)
         self.resume_event = torch.zeros_like(self.down)
+        if env.track.level == RaceLevel.LEVEL3:
+            self.update_level3_recovery(env, support.any(1))
+            return
         if not cfg.recovery_training:
             return
 
@@ -183,6 +225,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._finished = self._failed.clone()
         if self.track.level == RaceLevel.LEVEL3:
             self._fallen = self._failed.clone()
+            self._reset_on_fall = level3_reset_mask(self.num_envs, self.device, cfg.rewards)
             self._down_rays = self._commands.new_zeros((self.num_envs, 1, 3))
             self._down_rays[..., 2] = -1.0
         if self.track.level == RaceLevel.LEVEL1:
@@ -339,7 +382,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             ground = torch.where(hit_z.isfinite(), hit_z.clamp_min(0.0), 0.0)
             self._pelvis_clearance = root[:, 2] - ground
             self._fallen[:], self._failed[:] = level3_fall_masks(
-                self._pelvis_clearance, -data.projected_gravity_b.torch[:, 2], self.cfg.rewards.level3_reset_on_fall
+                self._pelvis_clearance, -data.projected_gravity_b.torch[:, 2], self._reset_on_fall
             )
             self._finished |= self.race.update(self._position()) & ~self._fallen
             return self._failed.clone(), time_out & ~self._failed
@@ -437,6 +480,18 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                         summary.append(f"{name}={float(rate):.0f}")
                 if self.num_envs == 1 and count.item():
                     print("recovery " + " ".join(summary))
+            if self.track.level == RaceLevel.LEVEL3:
+                # Only report recovery cohorts at their timeout, never mix in gait resets.
+                cohort = ~self._reset_on_fall[env_ids] & (episode_steps >= self.max_episode_length)
+                if cohort.any():
+                    ids = env_ids[cohort]
+                    trials = self._pedals.recovery_trial[ids].sum()
+                    extras["Metrics/recovery_trials"] = trials.float()
+                    for name in ("pushed", "stood", "resumed"):
+                        count = getattr(self._pedals, name)[ids].sum()
+                        extras["Metrics/recovery_" + name] = count.float() / trials.clamp_min(1)
+                    down_steps = self._hip_metric_sums["fallen_fraction"][ids]
+                    extras["Metrics/recovery_down_seconds"] = down_steps.mean() * self.step_dt
             self._pedals.reset(env_ids)
         for name, total in self._hip_metric_sums.items():
             rate = (total[env_ids] / episode_steps).mean()
