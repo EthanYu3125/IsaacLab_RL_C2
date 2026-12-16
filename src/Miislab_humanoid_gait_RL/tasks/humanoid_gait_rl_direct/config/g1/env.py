@@ -226,6 +226,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         if self.track.level == RaceLevel.LEVEL3:
             self._fallen = self._failed.clone()
             self._finish_seconds = self._commands.new_zeros(self.num_envs)
+            self._replay_times: list[float] = []
             self._reset_on_fall = level3_reset_mask(self.num_envs, self.device, cfg.rewards)
             self._down_rays = self._commands.new_zeros((self.num_envs, 1, 3))
             self._down_rays[..., 2] = -1.0
@@ -365,6 +366,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             if name not in self._hip_metric_sums:
                 self._hip_metric_sums[name] = torch.zeros_like(value)
             self._hip_metric_sums[name] += value
+
+        # Stop before a non-finite batch reaches PPO and corrupts subsequent checkpoints.
+        if self.track.level == RaceLevel.LEVEL3 and not torch.isfinite(reward).all():
+            bad = (~torch.isfinite(reward)).nonzero().flatten()[:8]
+            raise FloatingPointError(
+                f"Non-finite LEVEL3 reward: envs={bad.tolist()}, steps={self.episode_length_buf[bad].tolist()}"
+            )
 
         # tracking errors for logging only, they do not enter the reward
         data = self._robot.data
@@ -512,6 +520,18 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._failed[env_ids] = False
         if self.track.level == RaceLevel.LEVEL3:
             times = self._finish_seconds[env_ids]
+            if self.num_envs == 1 and times.numel() and episode_steps[0] > 1:
+                self._replay_times.append(times.item())
+                print(f"LEVEL3 trial={len(self._replay_times)} finish_s={times.item():.2f} (0 = DNF)")
+                if len(self._replay_times) == 20:
+                    valid = [t for t in self._replay_times if t > 0]
+                    mean = sum(valid) / len(valid) if valid else math.nan
+                    best = min(valid, default=math.nan)
+                    print(
+                        f"LEVEL3 finished={len(valid)}/20 mean_s={mean:.2f} best_s={best:.2f} "
+                        f"under40={sum(t < 40 for t in valid)}/20 under30={sum(t < 30 for t in valid)}/20"
+                    )
+                    self._replay_times.clear()
             completed = times[times > 0]
             if completed.numel():
                 extras["Metrics/first_finish_s"] = completed.mean()

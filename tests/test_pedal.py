@@ -104,7 +104,12 @@ def test_level3_speed_bonus():
     scores = compute_rewards(env, cfg, {})
     assert torch.all(env._commands[:, 0] == 1.0)
     assert scores["track_lin_vel_xy_exp"][0] == 1.0
-    assert torch.allclose(scores["level3_forward_speed"], torch.tensor([1.3, 1.8]))
+    assert torch.allclose(scores["level3_forward_speed"], torch.tensor([1.3, 2.2]))
+    data.root_lin_vel_w.torch[:, 0] = torch.tensor([3.7, 5.0])
+    for weight in (1.0, 2.5, 5.0):
+        cfg.level3_forward_speed = weight
+        scores = compute_rewards(env, cfg, {})
+        assert torch.allclose(scores["level3_forward_speed"], torch.tensor([3.7, 4.5]))
     env._fallen[0] = True
     data.root_pos_w.torch[1, 1] = 2.0
     assert not compute_rewards(env, cfg, {})["level3_forward_speed"].any()

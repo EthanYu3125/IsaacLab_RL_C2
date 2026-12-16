@@ -54,7 +54,7 @@ class RewardsCfg:
     pillar_proximity = 0.0
     level3_forward_speed = 1.0
     speed_multiplier = 1.3  # LEVEL3 reward target only
-    level3_speed_cap = 1.8  # m/s, cap the bonus only
+    level3_speed_cap = 4.5  # m/s, common bonus ceiling for the B.1 weight comparison
 
     startup_training = True
     base_height = 1.5
