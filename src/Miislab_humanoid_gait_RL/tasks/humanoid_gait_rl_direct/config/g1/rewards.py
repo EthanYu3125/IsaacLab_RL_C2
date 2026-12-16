@@ -52,7 +52,9 @@ class RewardsCfg:
     sprint_lateral = -1.0
     sprint_heading = -1.0
     pillar_proximity = 0.0
-    level3_forward_speed = 0.0
+    level3_forward_speed = 1.0
+    speed_multiplier = 1.3  # LEVEL3 reward target only
+    level3_speed_cap = 1.8  # m/s, cap the bonus only
 
     startup_training = True
     base_height = 1.5
@@ -243,7 +245,15 @@ def compute_rewards(
 
     # velocity tracking: linear in the gravity-aligned (yaw) frame, yaw rate in world frame
     vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch), data.root_lin_vel_w.torch[:, :3])
-    lin_vel_error = torch.sum(torch.square(commands[:, :2] - vel_yaw[:, :2]), dim=1)
+    level3 = env.track.level.name == "LEVEL3"
+    target_xy = commands[:, :2]
+    if level3:
+        # Preserve the original short-lookahead slowdown in pillars, bends and sharp turns.
+        cruise = env.cfg.forward_speed or env.race.speed[0]
+        accelerate = (commands[:, 0] >= cruise - 1e-5) & (commands[:, 0] > 0.1)
+        target_xy = target_xy.clone()
+        target_xy[:, 0] *= torch.where(accelerate, cfg.speed_multiplier, 1.0)
+    lin_vel_error = torch.sum(torch.square(target_xy - vel_yaw[:, :2]), dim=1)
     yaw_rate_error = torch.square(commands[:, 2] - data.root_ang_vel_w.torch[:, 2])
 
     # base stability
@@ -283,7 +293,6 @@ def compute_rewards(
     feet_vel = data.body_lin_vel_w.torch[:, env._feet_body_ids, :2]
     feet_slide = torch.sum(feet_vel.norm(dim=-1) * feet_contact, dim=1)
 
-    level3 = env.track.level.name == "LEVEL3"
     startup = cfg.startup_training
     fallen_time = torch.zeros_like(lin_vel_error)
     if level3:
@@ -401,11 +410,13 @@ def compute_rewards(
         sprint_finish = env._finished.float() / env.step_dt
 
     level3_forward_speed = torch.zeros_like(lin_vel_error)
-    if cfg.level3_forward_speed and env.track.level.name == "LEVEL3":
-        forward_command = commands[:, 0]
-        speed_ratio = vel_yaw[:, 0] / forward_command.clamp_min(0.1)
-        upright = (-data.projected_gravity_b.torch[:, 2] - 0.5).clamp(0.0, 0.5) * 2.0
-        level3_forward_speed = speed_ratio.clamp(0.0, 1.0) * upright * (forward_command > 0.1)
+    if level3:
+        speed, inside = env.race.lane_speed(env._position(), data.root_lin_vel_w.torch[:, :2])
+        eligible = inside & ~env._fallen & ~env._finished & accelerate
+        level3_forward_speed = speed.clamp(-1.0, cfg.level3_speed_cap) * eligible
+        if metrics is not None:
+            metrics["lane_speed_mps"] = speed * inside
+            metrics["target_error_xy"] = lin_vel_error.sqrt()
 
     pillar_proximity = torch.zeros_like(lin_vel_error)
     if cfg.pillar_proximity and env.race.pillar_bounds is not None:

@@ -225,6 +225,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._finished = self._failed.clone()
         if self.track.level == RaceLevel.LEVEL3:
             self._fallen = self._failed.clone()
+            self._finish_seconds = self._commands.new_zeros(self.num_envs)
             self._reset_on_fall = level3_reset_mask(self.num_envs, self.device, cfg.rewards)
             self._down_rays = self._commands.new_zeros((self.num_envs, 1, 3))
             self._down_rays[..., 2] = -1.0
@@ -384,7 +385,11 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._fallen[:], self._failed[:] = level3_fall_masks(
                 self._pelvis_clearance, -data.projected_gravity_b.torch[:, 2], self._reset_on_fall
             )
-            self._finished |= self.race.update(self._position()) & ~self._fallen
+            first = self.race.update(self._position()) & ~self._fallen & ~self._finished
+            self._finish_seconds[:] = torch.where(first, self.episode_length_buf * self.step_dt, self._finish_seconds)
+            self._finished |= first
+            if self.num_envs == 1 and first.item():
+                print(f"LEVEL3 first_finish_s={self._finish_seconds[0].item():.2f}")
             return self._failed.clone(), time_out & ~self._failed
         if self.track.level == RaceLevel.LEVEL1:
             data = self._robot.data
@@ -506,6 +511,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         extras["Episode_Termination/finished"] = self._finished[env_ids].sum()
         self._failed[env_ids] = False
         if self.track.level == RaceLevel.LEVEL3:
+            times = self._finish_seconds[env_ids]
+            completed = times[times > 0]
+            if completed.numel():
+                extras["Metrics/first_finish_s"] = completed.mean()
+                extras["Metrics/lap_speed_mps"] = (self.track.length / completed).mean()
+            self._finish_seconds[env_ids] = 0
             self._fallen[env_ids] = False
         self._finished[env_ids] = False
         extras["Episode_Termination/time_out"] = torch.count_nonzero(self.reset_time_outs[env_ids])

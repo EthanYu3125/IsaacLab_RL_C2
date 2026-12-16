@@ -63,6 +63,25 @@ class RaceProgress:
         self.previous[ids] = 0
         self.gate[ids] = 0
 
+    def _nearby(self, xy):
+        # Use the same neighborhood for steering and scoring to exclude adjacent lanes.
+        gate_end = ((self.gate + 1) * len(self.center) / len(self.gates)).long()
+        offsets = torch.arange(-math.ceil(4 / self.ds), math.ceil(1 / self.ds) + 1, device=xy.device)
+        return (gate_end[:, None] + offsets) % len(self.center)
+
+    def lane_speed(self, xy, velocity_xy):
+        """Project velocity onto the closest local centerline segment."""
+        indices = self._nearby(xy)
+        start = self.center[indices]
+        segment = self.center[(indices + 1) % len(self.center)] - start
+        delta = xy[:, None, :] - start
+        fraction = (delta * segment).sum(-1) / segment.square().sum(-1).clamp_min(1e-8)
+        offset = delta - fraction.clamp(0, 1).unsqueeze(-1) * segment
+        distance_sq, nearest = offset.square().sum(-1).min(1)
+        direction = segment[torch.arange(len(xy), device=xy.device), nearest]
+        tangent = torch.nn.functional.normalize(direction, dim=1)
+        return (velocity_xy * tangent).sum(1), distance_sq <= (self.track.width / 2) ** 2
+
     def commands(self, xy, yaw):
         cmd = xy.new_zeros(len(xy), 3)
         if not self.closed:
@@ -72,10 +91,7 @@ class RaceProgress:
             cmd[:, 0] = self.speed[0] * steering_scale(error)
             cmd[:, 2] = (2 * error).clamp(-1, 1)
             return cmd
-        # Search only near the next ordered gate to avoid switching to an adjacent lane.
-        gate_end = ((self.gate + 1) * len(self.center) / len(self.gates)).long()
-        offsets = torch.arange(-math.ceil(4 / self.ds), math.ceil(1 / self.ds) + 1, device=xy.device)
-        candidates = (gate_end[:, None] + offsets) % len(self.center)
+        candidates = self._nearby(xy)
         i = (self.center[candidates] - xy[:, None, :]).square().sum(-1).argmin(1)
         nearest = candidates.gather(1, i[:, None]).flatten()
         delta = self.center[(nearest + round(1.5 / self.ds)) % len(self.center)] - xy

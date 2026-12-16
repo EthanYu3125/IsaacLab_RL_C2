@@ -7,6 +7,7 @@ import torch
 
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import PedalState
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import (
     RewardsCfg, compute_rewards, level3_fall_masks, level3_reset_mask, pedal_scores,
 )
@@ -70,8 +71,9 @@ def make_level3():
     return env
 
 
-def test_level3_fallen_rewards():
+def make_reward_env():
     env = make_level3()
+    env.cfg.forward_speed = 1.0
     data = env._robot.data
     data.root_ang_vel_w = data.root_ang_vel_b = NS(torch=torch.zeros(2, 3))
     data.joint_pos = data.default_joint_pos = NS(torch=torch.zeros(2, 4))
@@ -86,6 +88,77 @@ def test_level3_fallen_rewards():
     env._round_hip_joint_ids = [0, 1, 2, 3]
     env._leg_torque_joint_ids = env._leg_acc_joint_ids = env._ankle_joint_ids = [0]
     env._hip_joint_ids = env._arm_joint_ids = env._finger_joint_ids = env._torso_joint_ids = [0]
+    env._finished = torch.zeros_like(env._failed)
+    env._position = lambda: data.root_pos_w.torch[:, :2]
+    env.race.lane_speed = lambda xy, vel: (vel[:, 0], xy[:, 1].abs() <= 1.25)
+    return env
+
+
+def test_level3_speed_bonus():
+    env = make_reward_env()
+    cfg = env.cfg.rewards
+    env._commands[:, 0] = 1.0
+    data = env._robot.data
+    data.root_lin_vel_w.torch[:, 0] = torch.tensor([1.3, 2.2])
+    step(env, 0.0)
+    scores = compute_rewards(env, cfg, {})
+    assert torch.all(env._commands[:, 0] == 1.0)
+    assert scores["track_lin_vel_xy_exp"][0] == 1.0
+    assert torch.allclose(scores["level3_forward_speed"], torch.tensor([1.3, 1.8]))
+    env._fallen[0] = True
+    data.root_pos_w.torch[1, 1] = 2.0
+    assert not compute_rewards(env, cfg, {})["level3_forward_speed"].any()
+    env._fallen.zero_()
+    env._finished[0] = True
+    data.root_pos_w.torch[1, 1] = 0.0
+    data.root_lin_vel_w.torch[1, 0] = -2.0
+    assert compute_rewards(env, cfg, {})["level3_forward_speed"].tolist() == [0.0, -1.0]
+
+
+def test_level3_slowdowns_keep_original_targets():
+    env = make_reward_env()
+    for commands in (torch.tensor([0.65, 0.87]), torch.tensor([0.0, 0.5])):
+        env._commands[:, 0] = commands
+        env._robot.data.root_lin_vel_w.torch[:, 0] = commands
+        step(env, 0.0)
+        scores = compute_rewards(env, env.cfg.rewards, {})
+        assert torch.equal(env._commands[:, 0], commands)
+        assert torch.all(scores["track_lin_vel_xy_exp"] == 1)
+        assert not scores["level3_forward_speed"].any()
+
+
+def test_lane_speed_uses_local_direction():
+    race = RaceProgress.__new__(RaceProgress)
+    race.center = torch.tensor([[0., 0.], [4., 0.], [4., 4.], [0., 4.]])
+    race.track = NS(width=2.5)
+    race.ds = 4.0
+    race.gates = race.center
+    race.gate = torch.tensor([0, 1, 2])
+    speed, inside = race.lane_speed(torch.tensor([[2., 0.], [4., 2.], [2., 6.]]),
+                                    torch.tensor([[1., 2.], [1., 2.], [1., 2.]]))
+    assert speed.tolist() == [1, 2, -1]
+    assert inside.tolist() == [True, True, False]
+
+
+def test_level3_commands_preserve_local_speed_and_heading_limits():
+    race = RaceProgress.__new__(RaceProgress)
+    race.track = NS(level=RaceLevel.LEVEL3)
+    race.closed = True
+    race.ds = 0.5
+    race.center = torch.stack((torch.arange(24) * race.ds, torch.zeros(24)), dim=1)
+    race.gates = race.center[3::4]
+    race.gate = torch.tensor([0, 1, 2, 3])
+    race.speed = torch.ones(24)
+    race.speed[6] = 0.65
+    race.speed[10] = 0.82
+    xy = race.center[[2, 6, 10, 14]]
+    cmd = race.commands(xy, torch.tensor([0., 0., 0., 1.2]))
+    assert torch.allclose(cmd[:, 0], torch.tensor([1., 0.65, 0.82, 0.]))
+    assert cmd[-1, 2] == -1
+
+
+def test_level3_fallen_rewards():
+    env = make_reward_env()
     env._fallen.fill_(True)
     env._failed[0] = True
     env._pelvis_clearance.fill_(0.25)
