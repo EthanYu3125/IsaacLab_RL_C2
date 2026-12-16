@@ -54,7 +54,8 @@ class RewardsCfg:
     pillar_proximity = 0.0
     level3_forward_speed = 1.0
     speed_multiplier = 1.3  # LEVEL3 reward target only
-    level3_speed_cap = 4.5  # m/s, common bonus ceiling for the B.1 weight comparison
+    level3_speed_cap = 4.5  # W1 fallback. Calibrate from agent_6000 replay before training.
+    level3_overspeed = -1.0
 
     startup_training = True
     base_height = 1.5
@@ -70,7 +71,20 @@ class RewardsCfg:
     pedal_b2 = False
     level3_pedal_b2 = True
     level3_reset_on_fall = False  # True forces A.1 for all worlds.
-    level3_gait_fraction = 0.70  # A.2 reserves this share for A.1 gait practice.
+    level3_gait_fraction = 0.60
+    level3_drill_fraction = 0.20
+    level3_drill_seconds = 8.0
+    level3_drill_replay = False
+    recovery_settle_s = 0.30
+    recovery_upright_progress = 3.0
+    recovery_feet_under_base = 2.0
+    recovery_push_progress = 2.0
+    recovery_height_35 = 2.0
+    recovery_height_45 = 3.0
+    recovery_height_55 = 4.0
+    level3_recovery_stand = 8.0
+    level3_recovery_resume = 10.0
+    fallen_action_scale = 0.10
     fallen_motion_scale = 0.20
     recovery_push = 0.5
     level3_stand_seconds = 0.5
@@ -124,6 +138,16 @@ def level3_reset_mask(count, device, cfg):
         raise ValueError("LEVEL3 gait fraction and fallen motion scale must be in [0, 1]")
     gait_count = round(count * cfg.level3_gait_fraction) if count > 1 else 0
     return torch.arange(count, device=device) < (count if cfg.level3_reset_on_fall else gait_count)
+
+
+def level3_drill_mask(count, device, cfg):
+    """Keep dedicated short recovery episodes separate from normal starts."""
+    if not 0 <= cfg.level3_drill_fraction <= 1 - cfg.level3_gait_fraction:
+        raise ValueError("LEVEL3 gait and drill fractions must sum to at most one")
+    if not (0 <= cfg.recovery_settle_s < cfg.level3_drill_seconds and cfg.level3_speed_cap > 0):
+        raise ValueError("Invalid LEVEL3 recovery duration or speed cap")
+    drills = round(count * cfg.level3_drill_fraction) if count > 1 else int(cfg.level3_drill_replay)
+    return (torch.arange(count, device=device) >= count - drills) & (not cfg.level3_reset_on_fall)
 
 
 def level3_fall_masks(height, up, reset_on_fall):
@@ -208,6 +232,18 @@ def pedal_scores(env, cfg, metrics):
             metrics["pedal_switches_per_s"] = state.push_switch.float() / env.step_dt
     if env.track.level.name == "LEVEL3":
         bonuses["recovery_push"] = state.push_event.float() / env.step_dt
+        bonuses["recovery_upright_progress"] = state.up_gain / env.step_dt
+        bonuses["recovery_feet_under_base"] = state.foot_gain / env.step_dt
+        bonuses["recovery_push_progress"] = state.push_gain / env.step_dt
+        for i, cm in enumerate((35, 45, 55)):
+            bonuses[f"recovery_height_{cm}"] = state.crossed[:, i].float() / env.step_dt
+        bonuses["level3_recovery_stand"] = state.stand_event.float() / env.step_dt
+        bonuses["level3_recovery_resume"] = state.resume_event.float() / env.step_dt
+        if cfg.pedal_b2:
+            bonuses["pedal_rate_gap"] *= ~state.down
+    else:
+        bonuses["recovery_stand"] = state.stand_event.float() / env.step_dt
+        bonuses["recovery_resume"] = state.resume_event.float() / env.step_dt
     if metrics is not None:
         metrics["pedal_left_hz"] = speed[:, 0]
         metrics["pedal_right_hz"] = speed[:, 1]
@@ -222,8 +258,6 @@ def pedal_scores(env, cfg, metrics):
         "pedal_turn": turn_credit.mean(1) * gate / env.step_dt,
         "pedal_push": state.push * gate,
         "recovery_lift": state.lift,
-        "recovery_stand": state.stand_event.float() / env.step_dt,
-        "recovery_resume": state.resume_event.float() / env.step_dt,
     }
 
 
@@ -300,8 +334,9 @@ def compute_rewards(
         recovering = env._fallen & ~env._failed
         fallen_time = recovering.float()
         motion_scale = torch.where(recovering, cfg.fallen_motion_scale, 1.0)
-        action_rate = action_rate * motion_scale
+        action_rate = action_rate * torch.where(recovering, cfg.fallen_action_scale, 1.0)
         joint_accel = joint_accel * motion_scale
+        ang_vel_xy = ang_vel_xy * motion_scale
     if level3 and metrics is not None:
         metrics["fallen_fraction"] = env._fallen.float()
     base_height = upright_score = pitch_excess = torch.zeros_like(lin_vel_error)
@@ -321,6 +356,12 @@ def compute_rewards(
             upright_score = upright_score * ~recovering
 
     arm_deviation = joint_deviation(env._arm_joint_ids)
+    hip_deviation = joint_deviation(env._hip_joint_ids)
+    torso_deviation = joint_deviation(env._torso_joint_ids)
+    if level3:
+        arm_deviation = arm_deviation * ~recovering
+        hip_deviation = hip_deviation * motion_scale
+        torso_deviation = torso_deviation * motion_scale
     if cfg.recovery_training:
         down = env._pedals.down
         pitch_excess = pitch_excess * ~down
@@ -410,11 +451,16 @@ def compute_rewards(
         sprint_finish = env._finished.float() / env.step_dt
 
     level3_forward_speed = torch.zeros_like(lin_vel_error)
+    overspeed = torch.zeros_like(lin_vel_error)
     if level3:
         speed, inside = env.race.lane_speed(env._position(), data.root_lin_vel_w.torch[:, :2])
-        eligible = inside & ~env._fallen & ~env._finished & accelerate
-        level3_forward_speed = speed.clamp(-1.0, cfg.level3_speed_cap) * eligible
+        valid = inside & ~env._fallen & ~env._finished
+        # Plateau at the tracking target. Faster motion cannot earn more speed credit.
+        ceiling = target_xy[:, 0].clamp(0.0, cfg.level3_speed_cap)
+        level3_forward_speed = torch.minimum(speed.clamp_min(-1.0), ceiling) * valid * accelerate
+        overspeed = (speed - cfg.level3_speed_cap).clamp_min(0.0).square() * valid
         if metrics is not None:
+            metrics["valid_forward_mps"] = speed.clamp_min(0.0) * valid
             metrics["lane_speed_mps"] = speed * inside
             metrics["target_error_xy"] = lin_vel_error.sqrt()
 
@@ -439,10 +485,10 @@ def compute_rewards(
         "dof_acc_l2": joint_accel,
         "action_rate_l2": action_rate,
         "dof_pos_limits": joint_pos_limits,
-        "joint_deviation_hip": joint_deviation(env._hip_joint_ids),
+        "joint_deviation_hip": hip_deviation,
         "joint_deviation_arms": arm_deviation,
         "joint_deviation_fingers": joint_deviation(env._finger_joint_ids),
-        "joint_deviation_torso": joint_deviation(env._torso_joint_ids),
+        "joint_deviation_torso": torso_deviation,
         "feet_air_time": feet_air_time,
         "feet_slide": feet_slide,
         "sprint_progress": sprint_progress,
@@ -451,6 +497,7 @@ def compute_rewards(
         "sprint_heading": sprint_heading,
         "pillar_proximity": pillar_proximity,
         "level3_forward_speed": level3_forward_speed,
+        "level3_overspeed": overspeed,
         "round_hip_motion": round_hip_motion,
         "round_hip_phase": round_hip_phase,
         "round_hip_reverse": round_hip_reverse,

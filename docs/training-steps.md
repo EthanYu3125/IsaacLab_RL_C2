@@ -1,6 +1,81 @@
 # G1 LEVEL3 訓練計畫
 
-## B.1｜三組巡航速度權重比較
+## C.1｜從 W1 第 6,000 步練習跌倒起身
+
+從 `2026-12-16_21-33-53_ppo_torch/checkpoints/agent_6000.pt` 續訓。先驗證翻正、收腿和反覆推蹬，再看站起與續行。暫不加入推擠。以下指令在伺服器專案根目錄的同一個 Bash 終端執行。
+
+| 組別 | 數量 | 開局與重設 |
+|---|---:|---|
+| 步態維持 | 307 | 正常起步，跌倒立即重設 |
+| 自然跌倒 | 103 | 正常起步，跌倒繼續，140 秒重設 |
+| 起身專練 | 102 | 仰躺、趴姿、左側躺、右側躺、坐姿隨機選一，每 8 秒重設 |
+
+### 1. 量測 W1 速度
+
+W1 的 4.5 m/s 是獎勵封頂值，舊紀錄只保留平均速度。以下回放會逐回合記錄在賽道內且未倒地時，沿賽道切線的最大前進速度。至少觀察一個正常完賽回合，建議跑滿 20 回合再關閉視窗。若有穿模或異常尖峰，先排除該回合再用其餘完賽資料。沒有完賽紀錄時不要啟動續訓。
+
+```bash
+root=logs/skrl/humanoid_gait_rl_g1
+base="$root/2026-12-16_21-33-53_ppo_torch/checkpoints/agent_6000.pt"
+sha=d679112ed265e43209ff5c4b41d2031fb11a6db6a96b77673f8b3a31e515c7a6
+task=Miislab-Humanoid-Gait-Rl-G1-Direct-v1
+git rev-parse HEAD
+unset cap
+log=$(mktemp "$root/c1-w1-XXXXXX")
+printf '%s  %s\n' "$sha" "$base" | sha256sum -c - &&
+PYTHONUNBUFFERED=1 uv run isaaclab play --rl_library skrl --task "$task" \
+  --visualizer newton_gl --num_envs 1 --seed 42 --checkpoint "$base" \
+  env.race_level=LEVEL3 env.forward_speed=1.0 2>&1 | tee "$log"
+```
+
+```bash
+cap=$(awk -F 'peak_mps=' '/LEVEL3 first_finish_s=/ && $2+0 > peak {peak=$2+0} END {if (peak>0) printf "%.6f", peak}' "$log")
+printf 'W1 peak = %s m/s, log = %s\n' "$cap" "$log"
+```
+
+C.1 保留 1 m/s 巡航提示與原有柱林、彎道減速。前進加分在 1.3 m/s 或實測上限中較低者封頂，降速路段不給前進加分。超過 W1 回放峰值時，按超出速度的平方扣分。這是軟限制，沒有截斷物理速度。下列命令都沿用同一個實測值，實際值記在 `params/env.yaml`。
+
+### 2. 短訓 300 次更新
+
+```bash
+test -n "$cap" && printf '%s  %s\n' "$sha" "$base" | sha256sum -c - &&
+uv run isaaclab train --rl_library skrl --task "$task" --viz none \
+  --num_envs 512 --seed 42 --max_iterations 300 --checkpoint "$base" \
+  env.race_level=LEVEL3 env.forward_speed=1.0 "env.rewards.level3_speed_cap=$cap" \
+  agent.agent.learning_rate=0.0001 agent.agent.experiment.checkpoint_interval=1200 \
+  agent.agent.experiment.write_interval=240
+```
+
+先用第 4 節回放短訓的 `agent_7200.pt`。觀察五種起始姿態是否穿地、反彈或卡住，確認沒有 NaN，正常回放仍能起步。TensorBoard 以 `Metrics/drill_*` 與 `Metrics/recovery_*` 分別檢查專練及自然跌倒。記錄 trials、pushed、height_35、height_45、height_55、stood、resumed 和 down_seconds。沒有跌倒樣本時不判定成功率。
+
+### 3. 從同一個 W1 模型正式續訓
+
+```bash
+test -n "$cap" && printf '%s  %s\n' "$sha" "$base" | sha256sum -c - &&
+uv run isaaclab train --rl_library skrl --task "$task" --viz none \
+  --num_envs 512 --seed 42 --max_iterations 5000 --checkpoint "$base" \
+  env.race_level=LEVEL3 env.forward_speed=1.0 "env.rewards.level3_speed_cap=$cap" \
+  agent.agent.learning_rate=0.0001 agent.agent.experiment.checkpoint_interval=1200 \
+  agent.agent.experiment.write_interval=240
+```
+
+### 4. 分別驗收起身與跑步
+
+輸入候選模型路徑，先看起身專練，關閉視窗後再看正常起跑。兩組各觀察 20 回合。對 W1 原模型及 C.1 候選採用同一流程。
+
+```bash
+read -r -p '候選模型路徑 ' model
+test -n "$cap" && test -f "$model" &&
+for drill in true false; do
+  uv run isaaclab play --rl_library skrl --task "$task" --visualizer newton_gl \
+    --num_envs 1 --seed 42 --checkpoint "$model" env.race_level=LEVEL3 env.forward_speed=1.0 \
+    "env.rewards.level3_speed_cap=$cap" "env.rewards.level3_drill_replay=$drill"
+done
+```
+
+C.1 先看失敗後是否再推蹬、能否收腿與抬升。另記站穩 0.5 秒、續行 1 m、柱林通過率、有效完賽時間和速度峰值。保留測速日誌、Git SHA、命令、完整訓練輸出與逐回合結果。C.2 驗收可靠起身與續行，C.3 再加入定時推擠。
+
+## 附錄 B.1｜三組巡航速度權重比較（重現請用 3cd8770）
 
 12/16 五影格測速紀錄為 18:06 組 66.44 秒、20:41 組 57.84 秒。三組從 20:41 的 `agent_120000.pt` 獨立續訓。該次 `best_agent.pt` 對應 12,000 步，最後 12,000 步的完賽時間紀錄平均 52.55 秒。兩種量測方式不同，請先回放共同起點。
 
@@ -74,10 +149,6 @@ uv run isaaclab play --rl_library skrl --task "$task" --visualizer newton_gl \
 | W5 | — | — | — | — | — | — |
 
 保留三次訓練目錄、終端日誌、Git SHA、指令和逐回合結果。TensorBoard 的 `Metrics/first_finish_s` 只統計完賽回合，搭配 `Metrics/lane_speed_mps`、`Metrics/pedal_pairs_per_s` 與實際回放判讀。
-
-## C｜定時隨機推擠
-
-待環境支援定時隨機推擠後，從通過 B 驗收的模型續訓。目前上述指令均不會觸發推擠。
 
 ## 附錄 A.2｜保留步態與跌倒恢復（歷史重現）
 

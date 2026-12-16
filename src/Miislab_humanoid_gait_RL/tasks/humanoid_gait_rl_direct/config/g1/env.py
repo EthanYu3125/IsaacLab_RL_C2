@@ -21,10 +21,29 @@ from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
 from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel, RaceTrack
 
 from .race import RaceProgress, finish_vertices
-from .rewards import advance_turn, compute_rewards, heading_forward, level3_fall_masks, level3_reset_mask, startup_failed
+from .rewards import (
+    advance_turn, compute_rewards, heading_forward, level3_drill_mask, level3_fall_masks, level3_reset_mask, startup_failed,
+)
 
 if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
+
+
+def place_drill_starts(pose, joints, rows, kinds, hip_pitch, knees, ankles):
+    """Place supine, prone, left/right side and seated starts relative to track yaw."""
+    # The original pose is upright and includes the 4 cm road height.
+    roll = ((kinds == 2).float() - (kinds == 3).float()) * (math.pi / 4)
+    pitch = ((kinds == 1).float() - (kinds == 0).float()) * (math.pi / 4)
+    z, w = pose[rows, 5].clone(), pose[rows, 6].clone()
+    c = roll.cos() * pitch.cos()
+    pose[rows, 3] = w * roll.sin() - z * pitch.sin()
+    pose[rows, 4] = z * roll.sin() + w * pitch.sin()
+    pose[rows, 5] = z * c
+    pose[rows, 6] = w * c
+    pose[rows, 2] = torch.where(kinds == 4, 0.30, 0.40)
+    joints[rows[:, None], hip_pitch] = -1.5 * (kinds == 4).float()[:, None]
+    joints[rows[:, None], knees] = 0.0
+    joints[rows[:, None], ankles] = 0.0
 
 
 class PedalState:
@@ -56,16 +75,22 @@ class PedalState:
         self.recovery_trial = torch.zeros_like(self.down)
         self.stand_xy = torch.zeros_like(self.winding)
         self.stand_direction = torch.zeros_like(self.winding)
+        self.recovery_age = torch.zeros_like(self.hold)
+        self.best_up = torch.zeros_like(self.peak)
+        self.best_foot = torch.zeros_like(self.peak)
+        self.paid = torch.zeros(env.num_envs, 3, dtype=torch.bool, device=env.device)
+        self.thresholds = self.peak.new_tensor([0.35, 0.45, 0.55])
 
     def reset(self, ids):
         for buffer in (self.previous, self.winding, self.paid_quarters, self.turn_counts, self.rate,
                        self.last_push, self.down, self.stood, self.resumed,
                        self.pushed, self.launched, self.landed, self.push_height, self.window,
                        self.walking, self.hold, self.start_x, self.peak,
-                       self.recovery_trial, self.stand_xy, self.stand_direction):
+                       self.recovery_trial, self.stand_xy, self.stand_direction,
+                       self.recovery_age, self.best_up, self.best_foot, self.paid):
             buffer[ids] = 0
 
-    def update_level3_recovery(self, env, loaded):
+    def update_level3_recovery(self, env, support, relative):
         """Reward one recovery per episode, only after a real, non-terminal fall."""
         cfg = env.cfg.rewards
         data = env._robot.data
@@ -73,18 +98,34 @@ class PedalState:
         up = -data.projected_gravity_b.torch[:, 2]
         vz = data.root_lin_vel_w.torch[:, 2]
         self.down = env._fallen & ~env._failed
-        first = self.down & ~self.recovery_trial
+        loaded = support.any(1)
         self.recovery_trial |= self.down
-        active = self.recovery_trial & ~self.stood
-        # Track the low point before push-off, then pay only new height gains.
-        self.peak = torch.where(first | (active & ~self.pushed & (height < self.peak)), height, self.peak)
-        self.push_event = active & ~self.pushed & loaded & (vz > 0.1) & ~first
+        self.recovery_age += self.recovery_trial.long()
+        settle = max(1, math.ceil(cfg.recovery_settle_s / env.step_dt))
+        baseline = self.recovery_age == settle
+        active = (self.recovery_age > settle) & ~self.stood
+        # Anchor progress after the initial impact. Repeating a motion cannot repay it.
+        foot = ((1 - relative[..., :2].norm(dim=-1) / 0.6).clamp(0, 1) * support).mean(1)
+        self.best_up = torch.where(baseline, up, self.best_up)
+        self.best_foot = torch.where(baseline, foot, self.best_foot)
+        self.up_gain = (up - self.best_up).clamp_min(0.0) * active
+        self.foot_gain = (foot - self.best_foot).clamp_min(0.0) * active
+        self.best_up += self.up_gain
+        self.best_foot += self.foot_gain
+        self.peak = torch.where(baseline | (active & ~self.pushed & (height < self.peak)), height, self.peak)
+        pushing = active & loaded & (vz > 0.1) & (height > self.peak)
+        self.push_event = pushing & ~self.pushed
         self.pushed |= self.push_event
-        gain = (height.clamp(max=0.72) - self.peak).clamp_min(0.0) * active * self.pushed
+        gain = (height.clamp(max=0.72) - self.peak).clamp_min(0.0) * active * self.pushed * loaded
+        self.push_gain = gain * pushing
+        reached = height[:, None] >= self.thresholds
+        self.crossed = reached & ~self.paid & (self.peak[:, None] < self.thresholds)
+        self.crossed &= ((gain > 0) & (up >= 0.5))[:, None]
+        self.paid |= self.crossed
         self.peak += gain
         self.lift = gain / env.step_dt
 
-        stable = self.recovery_trial & (height >= 0.60) & (up >= 0.85) & loaded & (vz.abs() < 0.5)
+        stable = (self.recovery_age > settle) & (height >= 0.60) & (up >= 0.85) & loaded & (vz.abs() < 0.5)
         self.hold = torch.where(stable, self.hold + 1, 0)
         ready = self.hold >= math.ceil(cfg.level3_stand_seconds / env.step_dt)
         self.stand_event = ready & ~self.stood
@@ -160,7 +201,7 @@ class PedalState:
         self.stand_event = torch.zeros_like(self.down)
         self.resume_event = torch.zeros_like(self.down)
         if env.track.level == RaceLevel.LEVEL3:
-            self.update_level3_recovery(env, support.any(1))
+            self.update_level3_recovery(env, support, relative)
             return
         if not cfg.recovery_training:
             return
@@ -228,6 +269,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._finish_seconds = self._commands.new_zeros(self.num_envs)
             self._replay_times: list[float] = []
             self._reset_on_fall = level3_reset_mask(self.num_envs, self.device, cfg.rewards)
+            self._drill = level3_drill_mask(self.num_envs, self.device, cfg.rewards)
+            self._drill_steps = math.ceil(cfg.rewards.level3_drill_seconds / self.step_dt)
+            self._peak_speed = torch.zeros_like(self._finish_seconds)
             self._down_rays = self._commands.new_zeros((self.num_envs, 1, 3))
             self._down_rays[..., 2] = -1.0
         if self.track.level == RaceLevel.LEVEL1:
@@ -246,6 +290,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         round_hip_ids, matched_names = self._robot.find_joints(list(round_hip_names))
         hip_id_by_name = dict(zip(matched_names, round_hip_ids, strict=True))
         self._round_hip_joint_ids = [hip_id_by_name[name] for name in round_hip_names]
+        self._knees, _ = self._robot.find_joints([".*_knee_joint"])
         self._arm_joint_ids, _ = self._robot.find_joints(
             [
                 ".*_shoulder_pitch_joint",
@@ -350,6 +395,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._pedals.update(self)
         metrics = {}
         terms = compute_rewards(self, self.cfg.rewards, metrics)
+        if self.track.level == RaceLevel.LEVEL3:
+            self._peak_speed[:] = torch.maximum(self._peak_speed, metrics["valid_forward_mps"])
         if self.cfg.rewards.pedal_b2:
             metrics["arm_deviation_rad"] = terms["joint_deviation_arms"]
         for name, value in terms.items():
@@ -385,6 +432,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         time_out = self.episode_length_buf >= self.max_episode_length
         if self.track.level == RaceLevel.LEVEL3:
             # Sample the local surface under the pelvis without changing policy observations.
+            time_out |= self._drill & (self.episode_length_buf >= self._drill_steps)
             data = self._robot.data
             root = data.root_pos_w.torch[:, :3] - self._terrain.env_origins
             hit_z = raycast_mesh(root[:, None, :], self._down_rays, self._track_mesh)[0][:, 0, 2]
@@ -397,7 +445,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._finish_seconds[:] = torch.where(first, self.episode_length_buf * self.step_dt, self._finish_seconds)
             self._finished |= first
             if self.num_envs == 1 and first.item():
-                print(f"LEVEL3 first_finish_s={self._finish_seconds[0].item():.2f}")
+                print(f"LEVEL3 first_finish_s={self._finish_seconds[0].item():.2f} peak_mps={self._peak_speed[0].item():.6f}")
             return self._failed.clone(), time_out & ~self._failed
         if self.track.level == RaceLevel.LEVEL1:
             data = self._robot.data
@@ -460,6 +508,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # joints: default pose at rest
         joint_pos = self._robot.data.default_joint_pos.torch[env_ids].clone()
         joint_vel = torch.zeros_like(joint_pos)
+        if self.track.level == RaceLevel.LEVEL3:
+            rows = self._drill[env_ids].nonzero().flatten()
+            kinds = torch.randint(5, (len(rows),), device=self.device)
+            place_drill_starts(root_pose, joint_pos, rows, kinds, self._round_hip_joint_ids[::2],
+                               self._knees, self._ankle_joint_ids)
+            root_pose[rows, 2] += self._terrain.env_origins[env_ids[rows], 2] + 0.04
         self._robot.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=env_ids)
         self._robot.write_root_velocity_to_sim_index(root_velocity=root_vel, env_ids=env_ids)
         self._robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
@@ -494,17 +548,25 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 if self.num_envs == 1 and count.item():
                     print("recovery " + " ".join(summary))
             if self.track.level == RaceLevel.LEVEL3:
-                # Only report recovery cohorts at their timeout, never mix in gait resets.
-                cohort = ~self._reset_on_fall[env_ids] & (episode_steps >= self.max_episode_length)
-                if cohort.any():
+                # Keep short drills separate from natural falls and ordinary gait resets.
+                for prefix, cohort in (
+                    ("recovery", ~self._reset_on_fall[env_ids] & ~self._drill[env_ids]
+                     & (episode_steps >= self.max_episode_length)),
+                    ("drill", self._drill[env_ids] & (episode_steps >= self._drill_steps)),
+                ):
+                    if not cohort.any():
+                        continue
                     ids = env_ids[cohort]
                     trials = self._pedals.recovery_trial[ids].sum()
-                    extras["Metrics/recovery_trials"] = trials.float()
+                    extras[f"Metrics/{prefix}_trials"] = trials.float()
                     for name in ("pushed", "stood", "resumed"):
                         count = getattr(self._pedals, name)[ids].sum()
-                        extras["Metrics/recovery_" + name] = count.float() / trials.clamp_min(1)
+                        extras[f"Metrics/{prefix}_{name}"] = count.float() / trials.clamp_min(1)
+                    for i, cm in enumerate((35, 45, 55)):
+                        count = self._pedals.paid[ids, i].sum()
+                        extras[f"Metrics/{prefix}_height_{cm}"] = count.float() / trials.clamp_min(1)
                     down_steps = self._hip_metric_sums["fallen_fraction"][ids]
-                    extras["Metrics/recovery_down_seconds"] = down_steps.mean() * self.step_dt
+                    extras[f"Metrics/{prefix}_down_seconds"] = down_steps.mean() * self.step_dt
             self._pedals.reset(env_ids)
         for name, total in self._hip_metric_sums.items():
             rate = (total[env_ids] / episode_steps).mean()
@@ -520,7 +582,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._failed[env_ids] = False
         if self.track.level == RaceLevel.LEVEL3:
             times = self._finish_seconds[env_ids]
-            if self.num_envs == 1 and times.numel() and episode_steps[0] > 1:
+            if self.num_envs == 1 and times.numel() and episode_steps[0] > 1 and not self._drill[0]:
                 self._replay_times.append(times.item())
                 print(f"LEVEL3 trial={len(self._replay_times)} finish_s={times.item():.2f} (0 = DNF)")
                 if len(self._replay_times) == 20:
@@ -537,6 +599,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 extras["Metrics/first_finish_s"] = completed.mean()
                 extras["Metrics/lap_speed_mps"] = (self.track.length / completed).mean()
             self._finish_seconds[env_ids] = 0
+            self._peak_speed[env_ids] = 0
             self._fallen[env_ids] = False
         self._finished[env_ids] = False
         extras["Episode_Termination/time_out"] = torch.count_nonzero(self.reset_time_outs[env_ids])

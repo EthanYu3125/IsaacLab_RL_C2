@@ -6,10 +6,10 @@ from types import SimpleNamespace as NS
 import torch
 
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel
-from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import PedalState
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import PedalState, place_drill_starts
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import (
-    RewardsCfg, compute_rewards, level3_fall_masks, level3_reset_mask, pedal_scores,
+    RewardsCfg, compute_rewards, level3_drill_mask, level3_fall_masks, level3_reset_mask, pedal_scores,
 )
 
 
@@ -104,12 +104,13 @@ def test_level3_speed_bonus():
     scores = compute_rewards(env, cfg, {})
     assert torch.all(env._commands[:, 0] == 1.0)
     assert scores["track_lin_vel_xy_exp"][0] == 1.0
-    assert torch.allclose(scores["level3_forward_speed"], torch.tensor([1.3, 2.2]))
+    assert torch.allclose(scores["level3_forward_speed"], torch.tensor([1.3, 1.3]))
+    assert not scores["level3_overspeed"].any()
     data.root_lin_vel_w.torch[:, 0] = torch.tensor([3.7, 5.0])
-    for weight in (1.0, 2.5, 5.0):
-        cfg.level3_forward_speed = weight
-        scores = compute_rewards(env, cfg, {})
-        assert torch.allclose(scores["level3_forward_speed"], torch.tensor([3.7, 4.5]))
+    cfg.level3_speed_cap = 3.7
+    scores = compute_rewards(env, cfg, {})
+    assert torch.allclose(scores["level3_forward_speed"], torch.tensor([1.3, 1.3]))
+    assert torch.allclose(scores["level3_overspeed"], torch.tensor([0., 1.69]))
     env._fallen[0] = True
     data.root_pos_w.torch[1, 1] = 2.0
     assert not compute_rewards(env, cfg, {})["level3_forward_speed"].any()
@@ -172,7 +173,7 @@ def test_level3_fallen_rewards():
     assert scores["termination"].tolist() == [1, 0]
     assert scores["fallen_time"].tolist() == [0, 1]
     assert scores["upright"].tolist() == [1, 0]
-    assert torch.allclose(scores["action_rate_l2"], torch.tensor([4.0, 0.8]))
+    assert torch.allclose(scores["action_rate_l2"], torch.tensor([4.0, 0.4]))
     assert torch.allclose(scores["dof_acc_l2"], torch.tensor([1.0, 0.2]))
     env._fallen.zero_()
     env._failed.zero_()
@@ -183,10 +184,27 @@ def test_level3_fallen_rewards():
     assert not scores["fallen_time"].any()
 
 
+def test_drill_starts_and_cohorts():
+    cfg = RewardsCfg()
+    gait = level3_reset_mask(512, "cpu", cfg)
+    drills = level3_drill_mask(512, "cpu", cfg)
+    assert gait.sum() == 307 and drills.sum() == 102 and not (gait & drills).any()
+    assert not level3_drill_mask(1, "cpu", cfg).any()
+    cfg.level3_drill_replay = True
+    assert level3_drill_mask(1, "cpu", cfg).all()
+    pose = torch.zeros(6, 7)
+    pose[:, 5:] = math.sqrt(0.5)
+    joint = torch.ones(6, 6)
+    for n in (0, 5):
+        place_drill_starts(pose, joint, torch.arange(n), torch.arange(n), [0, 1], [2, 3], [4, 5])
+    assert torch.allclose(pose[:, 3:].norm(dim=1), torch.ones(6))
+    assert (joint[4, :2] == -1.5).all() and (joint[5] == 1).all()
+    assert (pose[:4, 2] < 0.45).all() and pose[5, 2] == 0
+
+
 def test_level3_mixed_recovery():
     env = make_level3()
     cfg = env.cfg.rewards
-    assert level3_reset_mask(512, "cpu", cfg).sum() == 358
     assert not level3_reset_mask(1, "cpu", cfg).any()
     mask = level3_reset_mask(2, "cpu", cfg)
     assert mask.tolist() == [True, False]
@@ -200,14 +218,28 @@ def test_level3_mixed_recovery():
     env._failed[:] = mask
     step(env, 0.0)
     assert state.recovery_trial.tolist() == [False, True]
+    data.projected_gravity_b.torch[:, 2] = 0
+    for _ in range(math.ceil(cfg.recovery_settle_s / env.step_dt) - 1):
+        step(env, 0.0)
+    assert not state.push_event.any() and not state.up_gain.any()
+    data.projected_gravity_b.torch[:, 2] = -1
     data.root_lin_vel_w.torch[:, 2] = 0.3
     env._pelvis_clearance.fill_(0.35)
     step(env, 0.0)
     scores = pedal_scores(env, cfg, {})
     assert torch.allclose(scores["recovery_push"] * env.step_dt, torch.tensor([0.0, 1.0]))
     assert torch.allclose(scores["recovery_lift"] * env.step_dt, torch.tensor([0.0, 0.10]))
+    assert state.crossed[1].tolist() == [True, False, False]
+    assert state.up_gain.tolist() == [0, 1]
     step(env, 0.0)
     assert not state.push_event.any() and not state.lift.any()
+    assert not state.up_gain.any() and not state.crossed.any()
+    env._pelvis_clearance.fill_(0.25)
+    step(env, 0.0)
+    env._pelvis_clearance.fill_(0.5)
+    step(env, 0.0)
+    assert state.crossed[1].tolist() == [False, True, False]
+    assert torch.allclose(state.push_gain, torch.tensor([0., 0.15]))
     env._fallen.zero_()
     env._failed.zero_()
     env._pelvis_clearance.fill_(0.74)
