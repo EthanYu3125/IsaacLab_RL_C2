@@ -21,7 +21,7 @@ from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
 from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel, RaceTrack
 
 from .race import RaceProgress, finish_vertices
-from .rewards import advance_turn, compute_rewards, startup_failed
+from .rewards import advance_turn, compute_rewards, heading_forward, level3_fall_masks, startup_failed
 
 if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
@@ -104,7 +104,10 @@ class PedalState:
 
         forces = env._contact_sensor.data.net_normal_forces_w_history.torch[:, 0, env._feet_sensor_ids]
         support = forces.norm(dim=-1) > 10.0
-        vx = data.root_lin_vel_w.torch[:, 0:1] - data.body_lin_vel_w.torch[:, env._feet_body_ids, 0]
+        relative_vel = data.root_lin_vel_w.torch[:, None, :2] - data.body_lin_vel_w.torch[:, env._feet_body_ids, :2]
+        vx = relative_vel[..., 0]
+        if env.track.level == RaceLevel.LEVEL3:
+            vx = heading_forward(relative_vel, data.heading_w.torch[:, None])
         drive = vx.clamp(0.0, 1.0) * support * (self.delta > 0) * (z < 0)
         self.push = drive.amax(1)
         if cfg.pedal_b2:
@@ -178,6 +181,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self.race = RaceProgress(self.track, self.num_envs, self.device, cfg.forward_speed)
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._finished = self._failed.clone()
+        if self.track.level == RaceLevel.LEVEL3:
+            self._fallen = self._failed.clone()
+            self._down_rays = self._commands.new_zeros((self.num_envs, 1, 3))
+            self._down_rays[..., 2] = -1.0
         if self.track.level == RaceLevel.LEVEL1:
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
             self._max_lateral = torch.zeros(self.num_envs, device=self.device)
@@ -211,8 +218,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._torso_sensor_ids, _ = self._contact_sensor.find_sensors("torso_link")
         self._feet_body_ids, _ = self._robot.find_bodies(".*_ankle_roll_link")
 
-        if cfg.rewards.pedal_b2 and (not cfg.rewards.bicycle_training or self.track.level != RaceLevel.LEVEL1):
-            raise ValueError("B2 requires LEVEL1 and bicycle_training")
+        if cfg.rewards.pedal_b2 and (not cfg.rewards.bicycle_training or self.track.level == RaceLevel.LEVEL2):
+            raise ValueError("B2 requires LEVEL1 or LEVEL3 and bicycle_training")
         if cfg.rewards.recovery_training and (not cfg.rewards.bicycle_training or self.track.level != RaceLevel.LEVEL2):
             raise ValueError("Recovery practice requires LEVEL2 and bicycle_training")
         if not 0.0 <= cfg.rewards.fallen_fraction <= 1.0:
@@ -325,9 +332,17 @@ class HumanoidGaitRlEnv(DirectRLEnv):
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self.max_episode_length
         if self.track.level == RaceLevel.LEVEL3:
-            # Record a finish once per episode without ending the practice run.
-            self._finished |= self.race.update(self._position())
-            return torch.zeros_like(time_out), time_out
+            # Sample the local surface under the pelvis without changing policy observations.
+            data = self._robot.data
+            root = data.root_pos_w.torch[:, :3] - self._terrain.env_origins
+            hit_z = raycast_mesh(root[:, None, :], self._down_rays, self._track_mesh)[0][:, 0, 2]
+            ground = torch.where(hit_z.isfinite(), hit_z.clamp_min(0.0), 0.0)
+            self._pelvis_clearance = root[:, 2] - ground
+            self._fallen[:], self._failed[:] = level3_fall_masks(
+                self._pelvis_clearance, -data.projected_gravity_b.torch[:, 2], self.cfg.rewards.level3_reset_on_fall
+            )
+            self._finished |= self.race.update(self._position()) & ~self._fallen
+            return self._failed.clone(), time_out & ~self._failed
         if self.track.level == RaceLevel.LEVEL1:
             data = self._robot.data
             points = (
@@ -435,6 +450,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         extras["Episode_Termination/failed"] = self._failed[env_ids].sum()
         extras["Episode_Termination/finished"] = self._finished[env_ids].sum()
         self._failed[env_ids] = False
+        if self.track.level == RaceLevel.LEVEL3:
+            self._fallen[env_ids] = False
         self._finished[env_ids] = False
         extras["Episode_Termination/time_out"] = torch.count_nonzero(self.reset_time_outs[env_ids])
         extras["Metrics/error_vel_xy"] = torch.mean(self._error_vel_xy_sum[env_ids] / episode_steps)

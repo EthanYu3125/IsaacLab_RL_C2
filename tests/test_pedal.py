@@ -6,7 +6,9 @@ from types import SimpleNamespace as NS
 import torch
 
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import PedalState
-from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import pedal_scores
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import (
+    RewardsCfg, level3_fall_masks, pedal_scores,
+)
 
 
 def make_env():
@@ -20,7 +22,8 @@ def make_env():
     data.root_lin_vel_w.torch[:, 0] = 1.2
     data.projected_gravity_b.torch[:, 2] = -1.0
     contact = NS(net_normal_forces_w_history=field(3, 2, 3))
-    env = NS(cfg=NS(rewards=cfg), num_envs=2, device="cpu", step_dt=0.02, _robot=NS(data=data),
+    env = NS(cfg=NS(rewards=cfg), track=NS(level=NS(name="LEVEL1")), num_envs=2,
+             device="cpu", step_dt=0.02, _robot=NS(data=data),
              _contact_sensor=NS(data=contact), _feet_sensor_ids=[0, 1], _feet_body_ids=[0, 1],
              _terrain=NS(env_origins=torch.zeros(2, 3)), _failed=torch.zeros(2, dtype=torch.bool),
              episode_length_buf=torch.full((2,), 30), race=NS(speed=torch.tensor([1.2])))
@@ -35,6 +38,40 @@ def step(env, angle):
             offset = torch.tensor([sign * 0.18 * math.cos(a), 0.0, -0.58 - sign * 0.075 * math.sin(a)])
             data.body_pos_w.torch[i, j] = data.root_pos_w.torch[i] + offset
     env._pedals.update(env)
+
+
+def test_level3_falls_and_recovery():
+    cfg = RewardsCfg()
+    height = torch.tensor([0.74, 0.44, 0.74, 0.45])
+    up = torch.tensor([1.0, 1.0, 0.49, 0.5])
+    down, failed = level3_fall_masks(height, up, cfg.level3_reset_on_fall)
+    assert down.tolist() == [False, True, True, False]
+    assert torch.equal(down, failed)
+    down, failed = level3_fall_masks(height, up, False)
+    assert not failed.any()
+    for dt in (0.01, 0.02):
+        total = down.float() * cfg.fallen_time * dt * int(2 / dt)
+        assert torch.allclose(total, torch.tensor([0.0, -8.0, -8.0, 0.0]))
+    down, failed = level3_fall_masks(torch.ones(4), torch.ones(4), False)
+    assert not down.any() and not failed.any()
+
+
+def test_level3_pedal_gate_follows_heading():
+    env = make_env()
+    env.track.level.name = "LEVEL3"
+    env._fallen = torch.zeros_like(env._failed)
+    env.cfg.rewards.pedal_b2 = True
+    data = env._robot.data
+    data.heading_w = NS(torch=torch.tensor([math.pi / 2, math.pi]))
+    data.root_lin_vel_w.torch[:, :2] = torch.tensor([[0.0, 1.2], [-1.2, 0.0]])
+    step(env, 0.0)
+    env._pedals.delta.fill_(math.tau * env.step_dt)
+    env._pedals.radius.fill_(1.0)
+    env._pedals.unit.zero_()
+    for fallen in (False, True):
+        env._fallen[1] = fallen
+        scores = pedal_scores(env, env.cfg.rewards, {})
+        assert torch.allclose(scores["pedal_motion"], torch.tensor([1.0, float(not fallen)]))
 
 
 def test_rotation_and_reset():

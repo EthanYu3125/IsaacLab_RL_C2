@@ -136,6 +136,8 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     def configure_race(self, track: RaceTrack):
         """Apply the final CLI overrides before the scene is constructed."""
         self.episode_length_s = 140.0 if track.level == RaceLevel.LEVEL3 else track.timeout
+        if track.level == RaceLevel.LEVEL3:
+            self.rewards.pedal_b2 = self.rewards.level3_pedal_b2
         self.scene.env_spacing = track.spacing
         self.scene.terrain.env_spacing = track.spacing
         self.scene.race_track = AssetBaseCfg(
