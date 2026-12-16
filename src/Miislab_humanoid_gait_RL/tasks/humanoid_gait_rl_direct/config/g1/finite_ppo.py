@@ -1,11 +1,14 @@
 """Numerical isolation for G1's skrl Torch PPO runner."""
 
+import math
 from functools import wraps
 
 import torch
 from skrl.agents.torch.ppo import PPO
 from skrl.memories.torch import RandomMemory
 from skrl.utils.runner.torch import Runner
+
+MAX_TENSORBOARD_SCALAR = torch.finfo(torch.float32).max
 
 
 class InvalidUpdate(FloatingPointError):
@@ -50,10 +53,22 @@ class FinitePPO(PPO):
         self.optimizer.register_step_pre_hook(check_gradients)
         self.invalid_worlds = torch.zeros(self.memory.num_envs, dtype=torch.bool, device=self.device)
         self.memory.invalid_worlds = self.invalid_worlds
+        self._numeric_window = {}
 
     def record_transition(self, **transition):
         if not self.training:
             return super().record_transition(**transition)
+        if self.write_interval > 0:
+            for name, sample in transition["infos"].get("numerics", {}).items():
+                previous = self._numeric_window.get(name)
+                if previous is None:
+                    self._numeric_window[name] = sample.clone()
+                elif name.endswith(" (min)"):
+                    torch.minimum(previous, sample, out=previous)
+                elif name.endswith(" (max)"):
+                    torch.maximum(previous, sample, out=previous)
+                else:
+                    previous.add_(sample)
         # skrl retains the original sampled action, even if the simulator replaced it.
         bad = torch.zeros_like(self.invalid_worlds)
         if "invalid_transition" in transition["infos"]:
@@ -71,6 +86,16 @@ class FinitePPO(PPO):
         transition["terminated"] = transition["terminated"] | bad[:, None]
         transition["truncated"] = transition["truncated"] & ~bad[:, None]
         super().record_transition(**transition)
+
+    def write_tracking_data(self, *, timestep, timesteps):
+        for name, value in self._numeric_window.items():
+            tag = name if name.endswith((" (min)", " (max)")) else name + " (count)"
+            scalar = value.item()
+            if not math.isfinite(scalar):
+                scalar = 0.0
+            self.track_data(f"Numerics / {tag}", max(-MAX_TENSORBOARD_SCALAR, min(scalar, MAX_TENSORBOARD_SCALAR)))
+        self._numeric_window.clear()
+        super().write_tracking_data(timestep=timestep, timesteps=timesteps)
 
     def update(self, **kwargs):
         memory = self.memory

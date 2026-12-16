@@ -108,7 +108,7 @@ def test_sprint_pushes_use_the_actual_lane_width():
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
-def test_push_road_mask_only_excludes_pillars_in_both_directions(level):
+def test_push_road_mask_only_excludes_pillars_on_assigned_routes(level):
     track = RaceTrack(level)
     race = RaceProgress(track, 2, "cpu")
     # Sample an ordinary bend on the oval or the ordinary straight before the hill on Level 3.
@@ -119,8 +119,8 @@ def test_push_road_mask_only_excludes_pillars_in_both_directions(level):
         ]
         stations += [(float(np.mean(bounds)), False) for bounds in track.pillar_section_bounds]
     for station, flat in stations:
-        travel = [station, station if level == RaceLevel.LEVEL2 else track.length - station]
-        race.gate[:] = torch.tensor(travel).mul(len(race.gates) / track.length).floor().long()
+        travel = station if level == RaceLevel.LEVEL2 else track.length - station
+        race.gate.fill_(int(travel * len(race.gates) / track.length))
         point = track.frame(station)[0]
         clockwise_point = point * [-1, 1] if level == RaceLevel.LEVEL2 else point
         xy = race.center.new_tensor(np.stack([point, clockwise_point]))

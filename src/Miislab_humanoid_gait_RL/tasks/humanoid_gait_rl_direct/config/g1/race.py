@@ -10,6 +10,7 @@ from Miislab_humanoid_gait_RL.assets.race_track import FENCE_INNER_OVERHANG_M
 STATIONARY_RADIUS_M = 0.30
 STATIONARY_TIMEOUT_S = 3.0
 FENCE_CORRECTION_DISTANCE_M = 0.50
+PILLAR_APPROACH_DISTANCE_M = 3.0
 
 
 class RaceProgress:
@@ -50,8 +51,11 @@ class RaceProgress:
         spawn_quat = self.center.new_tensor([0, 0, math.sin(yaw / 2), math.cos(yaw / 2)])
         self.spawn_quat = spawn_quat.expand(count, -1)
         if self.closed:
-            # Keep a fixed direction per environment, giving the extra world to CCW.
-            self._route = (torch.arange(count, device=device) >= (count + 1) // 2).long()
+            if self._level3:
+                self._route = torch.ones_like(self.gate)
+            else:
+                # The extra world on an odd-sized oval batch runs counterclockwise.
+                self._route = (torch.arange(count, device=device) >= (count + 1) // 2).long()
             self._prepare_lap_routes(gates)
             clockwise_yaw = math.pi - yaw if track.level.value == "LEVEL2" else yaw + math.pi
             clockwise_quat = self.center.new_tensor([0, 0, math.sin(clockwise_yaw / 2), math.cos(clockwise_yaw / 2)])
@@ -292,8 +296,8 @@ class RaceProgress:
         entry, exit = self._route_pillar_bounds[self._route].unbind(dim=-1)
         remaining = entry - station[:, None]
         inside = ((remaining <= 0.0) & (station[:, None] <= exit)).any(dim=1)
-        approach = (remaining > 0.0) & (remaining < 1.5)
-        ramp = 0.8 + 0.2 * remaining / 1.5
+        approach = (remaining > 0.0) & (remaining < PILLAR_APPROACH_DISTANCE_M)
+        ramp = 0.8 + 0.2 * remaining / PILLAR_APPROACH_DISTANCE_M
         speed = torch.where(approach, ramp, 1.0).amin(dim=1)
         return speed.masked_fill(inside, 0.8), approach.any(dim=1) & ~inside
 

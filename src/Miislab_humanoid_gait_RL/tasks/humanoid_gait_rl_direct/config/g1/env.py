@@ -29,8 +29,9 @@ from Miislab_humanoid_gait_RL.assets.race_track import (
 
 from .fence import FenceBoundary
 from .height_scan import compute_track_heights
+from .numerics import inspect_physics_state, inspect_rewards
 from .race import RaceProgress
-from .rewards import compute_rewards, velocity_command_errors
+from .rewards import compute_rewards, finish_bonus_scale, velocity_command_errors
 from .touchdown import AlternatingTouchdowns
 
 if TYPE_CHECKING:
@@ -86,6 +87,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
     def __init__(self, cfg: HumanoidGaitRlEnvCfg, render_mode: str | None = None, **kwargs):
         from .finite_ppo import install_gait_ppo
 
+        cfg.numerics.validate_limits()
         install_gait_ppo(HumanoidGaitRlEnv)
         self.track = RaceTrack(cfg.race_level, cfg.track_width, cfg.sprint_length, cfg.oval_length)
         layouts = cfg.configure_race(self.track)
@@ -105,6 +107,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # actions
         self._actions = torch.zeros(self.num_envs, self.cfg.action_space, device=self.device)
         self._invalid_transition = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._numerics_step: dict[str, torch.Tensor] = {}
+        self._reward_weight_cache: tuple[tuple[float, ...], torch.Tensor] | None = None
+        self._logged_step: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self._previous_actions = torch.zeros_like(self._actions)
 
         # Commands are refreshed for the next action in _get_observations.
@@ -238,7 +243,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._commands[:] = self.race.commands(self._position(), self._robot.data.heading_w.torch)
 
     def step(self, action: torch.Tensor):
+        self.extras.pop("log", None)
         result = super().step(action)
+        self.extras["numerics"] = self._numerics_step
+        self._logged_step = None
         if self._play_outcomes is not None:
             self._record_play_outcomes(result[2], result[3])
             if not self.sim.is_running():
@@ -248,6 +256,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._invalid_transition = ~torch.isfinite(actions).all(dim=1)
+        self._numerics_step = {"Non-finite action": self._invalid_transition.sum()}
         self._actions = actions.masked_fill(self._invalid_transition[:, None], 0.0)
         self._processed_actions = self.cfg.action_scale * self._actions + self._robot.data.default_joint_pos.torch
         if self._push_force_w is not None:
@@ -284,22 +293,6 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
     def _reset_envs_from_buffer(self):
         # DirectRLEnv has computed rewards but has not yet selected the reset indices.
-        data = self._robot.data
-        state = torch.cat(
-            (
-                data.root_pos_w.torch,
-                data.root_quat_w.torch,
-                data.root_lin_vel_w.torch,
-                data.root_ang_vel_w.torch,
-                data.joint_pos.torch,
-                data.joint_vel.torch,
-                data.joint_acc.torch,
-                data.projected_gravity_b.torch,
-                self._contact_sensor.data.net_normal_forces_w.torch.flatten(1),
-            ),
-            dim=1,
-        )
-        self._invalid_transition |= ~torch.isfinite(state).all(dim=1) | ~torch.isfinite(self.reward_buf)
         self._mark_invalid_transitions()
         self._capturing_final_obs = True
         try:
@@ -321,13 +314,19 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         obs = super()._compute_observations()
         bad = ~torch.isfinite(obs["policy"]).all(dim=1)
         if getattr(self, "_capturing_final_obs", False):
-            self._invalid_transition |= bad & self.reset_buf
+            terminal_bad = bad & self.reset_buf
+            self._numerics_step["Non-finite terminal observation"] = terminal_bad.sum()
+            self._discard_logged_step(terminal_bad.nonzero(as_tuple=True)[0])
+            self._invalid_transition |= terminal_bad
             self._mark_invalid_transitions()
             obs["policy"] = obs["policy"].masked_fill(bad[:, None], 0.0)
             return obs
+        self._numerics_step["Non-finite policy observation"] = bad.sum()
         ids = bad.nonzero(as_tuple=False).flatten().int()
         if len(ids):
             if hasattr(self, "reward_buf") and self.reward_buf is not None:
+                # The normal reset pass has already cleared the episode sums of its worlds.
+                self._discard_logged_step(ids[~self.reset_buf[ids]])
                 self._invalid_transition |= bad
                 self._mark_invalid_transitions()
             self._reset_idx(ids)
@@ -372,22 +371,50 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         return {"policy": obs}
 
     def _get_rewards(self) -> torch.Tensor:
+        data = self._robot.data
+        limits = self.cfg.numerics
+        bad_state, state_stats = inspect_physics_state(data, self._contact_sensor.data, limits)
         errors = velocity_command_errors(self)
-        reward = torch.zeros(self.num_envs, device=self.device)
-        for name, value in compute_rewards(self, self.cfg.rewards, command_errors=errors).items():
-            weight = getattr(self.cfg.rewards, name, None)
-            if weight is None:
-                raise KeyError(f"Reward term '{name}' has no weight: add `{name} = ...` to RewardsCfg in rewards.py")
-            value = value * weight * self.step_dt
-            if name not in self._episode_sums:
-                self._episode_sums[name] = torch.zeros(self.num_envs, device=self.device)
+        terms = compute_rewards(self, self.cfg.rewards, command_errors=errors)
+        values = torch.stack(tuple(terms.values()))
+        names = tuple(terms)
+        weights = tuple(getattr(self.cfg.rewards, name) for name in names)
+        if self._reward_weight_cache is None or self._reward_weight_cache[0] != weights:
+            self._reward_weight_cache = (weights, values.new_tensor(weights))
+        weight_tensor = self._reward_weight_cache[1]
+        expected_finish = self.cfg.rewards.finish_bonus * finish_bonus_scale(self)
+        weighted, reward, bad_reward, reward_stats = inspect_rewards(
+            values, weight_tensor, self.step_dt, names.index("finish_bonus"), expected_finish, limits.step_reward_limit
+        )
+        self._invalid_transition |= bad_state | bad_reward
+        self._numerics_step.update(state_stats)
+        self._numerics_step.update(reward_stats)
+
+        # Keep previous valid steps when an episode ends on an invalid transition.
+        bad = self._invalid_transition
+        logged_rewards = weighted.masked_fill(bad, 0.0)
+        if not self._episode_sums:
+            self._episode_sums = dict(zip(names, torch.zeros_like(logged_rewards), strict=True))
+        for name, value in zip(names, logged_rewards, strict=True):
             self._episode_sums[name] += value
-            reward += value
 
         lin_vel_error, yaw_rate_error = errors
-        self._error_vel_xy_sum += torch.linalg.norm(lin_vel_error, dim=1)
-        self._error_vel_yaw_sum += yaw_rate_error.abs()
-        return reward
+        xy_error = torch.linalg.vector_norm(lin_vel_error, dim=1).masked_fill(bad, 0.0)
+        yaw_error = yaw_rate_error.abs().masked_fill(bad, 0.0)
+        self._error_vel_xy_sum += xy_error
+        self._error_vel_yaw_sum += yaw_error
+        self._logged_step = logged_rewards, xy_error, yaw_error
+        return reward.masked_fill(bad, 0.0)
+
+    def _discard_logged_step(self, ids):
+        """Remove an invalid step discovered when computing observations."""
+        if self._logged_step is None or len(ids) == 0:
+            return
+        rewards, xy_error, yaw_error = self._logged_step
+        for total, value in zip(self._episode_sums.values(), rewards, strict=True):
+            total[ids] -= value[ids]
+        self._error_vel_xy_sum[ids] -= xy_error[ids]
+        self._error_vel_yaw_sum[ids] -= yaw_error[ids]
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self.max_episode_length
@@ -534,7 +561,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # logging
         extras = dict()
         for key in self._episode_sums:
-            extras["Episode_Reward/" + key] = torch.mean(self._episode_sums[key][env_ids]) / self.max_episode_length_s
+            totals = self._episode_sums[key][env_ids]
+            extras["Episode_Reward/" + key] = totals.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0).mean() / (
+                self.max_episode_length_s
+            )
             index_fill_(self._episode_sums[key], env_ids, 0.0)
         extras["Episode_Termination/failed"] = (self.reset_terminated[env_ids] & ~self._finished[env_ids]).sum()
         extras["Episode_Termination/finished"] = self._finished[env_ids].sum()

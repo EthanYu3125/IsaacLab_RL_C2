@@ -42,6 +42,7 @@ from Miislab_humanoid_gait_RL.assets.race_track import (
     RaceTrack,
 )
 
+from .numerics import NumericsCfg
 from .rewards import RewardsCfg
 
 
@@ -193,6 +194,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     flat_ground_pushes: bool = True
     torso_contact_threshold = 1.0
     rewards: RewardsCfg = RewardsCfg()
+    numerics: NumericsCfg = NumericsCfg()
     report_play_outcomes: bool = False
 
     def play_mode(self):
