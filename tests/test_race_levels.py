@@ -31,6 +31,9 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
     start_yaw = 2 * torch.atan2(race.spawn_quat[:, 2], race.spawn_quat[:, 3])
     commands = race.commands(torch.zeros(2, 2), start_yaw)
     assert torch.all(commands[:, 0] > 0) and torch.all(commands[:, 1] == 0)
+    opposite = race.commands(torch.zeros(2, 2), start_yaw + math.pi)
+    torch.testing.assert_close(opposite[:, :2], commands[:, :2])
+    torch.testing.assert_close(opposite[:, 2].abs(), torch.ones(2))
     if level == RaceLevel.LEVEL1:
         default_track = RaceTrack()
         default_race = RaceProgress(default_track, 2, "cpu")
@@ -41,21 +44,21 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
         manual = RaceProgress(track, 2, "cpu", speed=0.8)
         torch.testing.assert_close(manual.commands(torch.zeros(2, 2), torch.zeros(2))[:, 0], torch.full((2,), 0.8))
         assert commands[:, 2].abs().sum() == 0
-    else:
-        assert race.commands(torch.zeros(2, 2), start_yaw + math.pi)[:, 0].sum() == 0
-        if level == RaceLevel.LEVEL2:
-            default_race = RaceProgress(RaceTrack(level), 1, "cpu")
-            assert default_race.speed[0].item() == pytest.approx(1.25 * 50.0 / (0.9 * 25.0))
+    elif level == RaceLevel.LEVEL2:
+        default_race = RaceProgress(RaceTrack(level), 1, "cpu")
+        assert default_race.speed[0].item() == pytest.approx(1.25 * 50.0 / (0.9 * 25.0))
 
 
 def test_play_mode_shows_all_environments_and_enables_outcome_report():
     cfg = HumanoidGaitRlEnvCfg()
     cfg.scene.num_envs = 128
     assert cfg.level3_speed_randomization
+    assert cfg.pillar_route_guidance
     assert cfg.flat_ground_pushes
     assert cfg.sim.default_visualizer_cfg.max_visible_envs == 1
     cfg.play_mode()
     assert not cfg.level3_speed_randomization
+    assert not cfg.pillar_route_guidance
     assert not cfg.flat_ground_pushes
     assert cfg.scene.num_envs == 128
     assert cfg.sim.default_visualizer_cfg.max_visible_envs is None
@@ -147,7 +150,7 @@ def test_stationary_timeout_uses_fixed_radius_and_resets_only_selected_worlds():
 
 @pytest.mark.unit
 @pytest.mark.parametrize("section", [0, 1, 2])
-def test_pillar_membership_uses_the_clockwise_entry_and_exit(section):
+def test_pillar_membership_and_progress_blend_use_clockwise_boundaries(section):
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 2, "cpu")
     first, last = track.pillar_section_bounds[section]
@@ -155,25 +158,32 @@ def test_pillar_membership_uses_the_clockwise_entry_and_exit(section):
     def sample(stations):
         travel = track.length - torch.tensor(stations)
         race.gate[:] = (travel / track.length * len(race.gates)).floor().long()
-        positions = [point + 0.5 * normal for point, normal in (track.frame(s) for s in stations)]
+        positions = [track.frame(s)[0] for s in stations]
         race.update(torch.as_tensor(np.stack(positions), dtype=torch.float32))
         return race.in_pillars.clone()
 
-    assert not sample([last + 0.20, last + 0.40]).any()
-    assert sample([last - 0.20, last - 0.40]).all()
-    assert not sample([first - 0.20, first - 0.40]).any()
+    for stations, inside, expected in (
+        ([first - 0.01, last + 0.01], False, [0.0, 0.0]),
+        ([first + 0.01, last - 0.01], True, [0.01, 0.01]),
+        ([first + 0.25, last - 0.75], True, [0.25, 0.75]),
+        ([first + 1.10, last - 1.10], True, [1.0, 1.0]),
+    ):
+        assert sample(stations).tolist() == [inside, inside]
+        torch.testing.assert_close(race.pillar_progress_blend, torch.tensor(expected), atol=0.003, rtol=0.0)
+    race.reset(torch.tensor([0]))
+    torch.testing.assert_close(race.pillar_progress_blend, torch.tensor([0.0, 1.0]))
 
 
 @pytest.mark.unit
-def test_level3_awards_all_ten_sections_on_the_clockwise_route():
+def test_level3_awards_each_section_and_pillar_row_on_the_clockwise_route():
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 2, "cpu")
-    payouts = torch.zeros(2, 2, dtype=torch.long)
-    for station in np.linspace(0.0, track.length, 520):
+    payouts = torch.zeros(3, 2, dtype=torch.long)
+    for station in np.linspace(0.0, track.length, 1001):
         xy = torch.as_tensor(track.frame(-station)[0], dtype=torch.float32).expand(2, -1)
         race.update(xy)
-        payouts += torch.stack((race.terrain_passes, race.pillar_passed))
-    assert payouts.tolist() == [[7, 7], [3, 3]]
+        payouts += torch.stack((race.terrain_passes, race.pillar_passed, race.pillar_rows_passed))
+    assert payouts.tolist() == [[7, 7], [3, 3], [11, 11]]
     assert race._terrain_paid.all()
     race.reset(torch.tensor([0]))
     assert not race._terrain_paid[0].any()
@@ -181,11 +191,17 @@ def test_level3_awards_all_ten_sections_on_the_clockwise_route():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("kind", ["terrain", "pillar_row"])
 @pytest.mark.parametrize("interruption", ["skip", "start_inside", "off_course", "fall", "reverse", "collision"])
-def test_level3_terrain_pass_requires_continuous_traversal_and_pays_once(interruption):
+def test_level3_pass_requires_continuous_traversal_and_pays_once(interruption, kind):
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 1, "cpu")
-    entry, exit = track.length - track.raised_sections["Hill"][::-1]
+    if kind == "terrain":
+        entry, exit = track.raised_sections["Hill"]
+    else:
+        entry = track.pillar_sections[1][0][0]
+        exit = entry + track.pillar_depth
+    entry, exit = track.length - exit, track.length - entry
 
     def sample(station, *, collision=False, fallen=False, offset=0.0):
         race.gate[:] = math.floor(station / track.length * len(race.gates))
@@ -195,7 +211,7 @@ def test_level3_terrain_pass_requires_continuous_traversal_and_pays_once(interru
             torch.tensor([collision or fallen]),
             fallen=torch.tensor([fallen]),
         )
-        return race.terrain_passes.item()
+        return (race.terrain_passes if kind == "terrain" else race.pillar_rows_passed).item()
 
     if interruption == "reverse":
         for station in (exit + 0.3, exit - 0.2, entry + 0.2, entry - 0.3):
@@ -319,7 +335,7 @@ def test_training_uses_fixed_square_pillar_layouts(monkeypatch, randomize_width)
 
 @pytest.mark.unit
 @pytest.mark.parametrize("count", [1, 16, 65, 1600])
-def test_level3_batches_only_used_tracks_and_preserves_each_direction(monkeypatch, count):
+def test_level3_batches_only_used_tracks_across_the_whole_batch(monkeypatch, count):
     generated = []
 
     def asset_path(track, *, swap_bend_materials, prioritize_friction):
@@ -348,12 +364,9 @@ def test_level3_batches_only_used_tracks_and_preserves_each_direction(monkeypatc
     grouped = assignments(True)
     assert grouped == assignments(True)
     assert grouped[0] == original[0]
-    split = (count + 1) // 2
-    for direction in (slice(None, split), slice(split, None)):
-        tracks = grouped[direction]
-        assert sorted(tracks) == sorted(original[direction])
-        runs = [track for i, track in enumerate(tracks) if i == 0 or tracks[i - 1] != track]
-        assert runs == list(dict.fromkeys(original[direction]))
+    assert sorted(grouped) == sorted(original)
+    runs = [track for i, track in enumerate(grouped) if i == 0 or grouped[i - 1] != track]
+    assert runs == list(dict.fromkeys(original))
 
 
 @pytest.mark.unit
@@ -468,18 +481,17 @@ def test_sprint_commands_steer_to_centerline_and_keep_pointing_forward_after_fin
     race = RaceProgress(track, len(xy), "cpu", speed=0.8)
     commands = race.commands(xy, yaw)
 
-    left_correction = 2 * math.atan2(0.055, 1.5)
-    right_correction = 2 * math.atan2(0.155, 1.5)
+    left_correction = 2 * math.atan2(0.8, 1.5)
     torch.testing.assert_close(
         commands,
         torch.tensor(
             [
                 [0.8, 0.0, 0.0],
-                [0.8, -0.044, -left_correction],
-                [0.8, 0.124, right_correction],
-                [0.0, 0.0, -1.0],
+                [0.8, -0.4, -left_correction],
+                [0.8, 0.4, 1.0],
+                [0.8, -0.32 * math.cos(3.0), 1.0],
                 [0.8, 0.0, 0.5],
-                [0.8, 0.0, 0.0],
+                [0.8, -0.4, -1.0],
                 [0.8, 0.0, 0.0],
                 [0.8, 0.0, 0.0],
             ]
@@ -491,7 +503,7 @@ def test_sprint_environment_refreshes_commands_from_each_worlds_local_pose():
     track = RaceTrack()
     origins = torch.tensor([[0.0, 0.0, 0.0], [15.0, 10.0, 0.0]])
     data = SimpleNamespace(
-        root_pos_w=SimpleNamespace(torch=origins + torch.tensor([[3.0, 0.8, 0.8], [3.0, -0.8, 0.8]])),
+        root_pos_w=SimpleNamespace(torch=origins + torch.tensor([[3.0, 0.05, 0.8], [3.0, -0.05, 0.8]])),
         heading_w=SimpleNamespace(torch=torch.zeros(2)),
     )
     env = SimpleNamespace(
@@ -503,18 +515,18 @@ def test_sprint_environment_refreshes_commands_from_each_worlds_local_pose():
     )
     env._position = lambda: HumanoidGaitRlEnv._position(env)
     HumanoidGaitRlEnv._update_commands(env)
-    turn = 2 * math.atan2(0.055, 1.5)
-    torch.testing.assert_close(env._commands, torch.tensor([[0.8, -0.044, -turn], [0.8, 0.044, turn]]))
+    turn = 2 * math.atan2(0.05, 1.5)
+    torch.testing.assert_close(env._commands, torch.tensor([[0.8, -0.04, -turn], [0.8, 0.04, turn]]))
 
     data.heading_w.torch[0] = 0.2
     HumanoidGaitRlEnv._update_commands(env)
-    torch.testing.assert_close(env._commands[0], torch.tensor([0.8, -0.044 * math.cos(0.2), -turn - 0.4]))
+    torch.testing.assert_close(env._commands[0], torch.tensor([0.8, -0.04 * math.cos(0.2), -turn - 0.4]))
 
     data.root_pos_w.torch[0] = origins[0] + torch.tensor([0.0, 0.0, 0.8])
     data.heading_w.torch[0] = 0.0
     data.heading_w.torch[1] = -1.0
     HumanoidGaitRlEnv._update_commands(env)
-    torch.testing.assert_close(env._commands, torch.tensor([[0.8, 0.0, 0.0], [0.0, 0.0, 1.0]]))
+    torch.testing.assert_close(env._commands, torch.tensor([[0.8, 0.0, 0.0], [0.8, 0.04 * math.cos(1.0), 1.0]]))
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
@@ -536,30 +548,26 @@ def test_lap_sideways_commands_follow_the_assigned_centerline(level):
 
     nominal = race.commands(centers, yaw)
     for offset in (-0.49, 0.06, 0.49):
-        torch.testing.assert_close(race.commands(centers + offset * left, yaw), nominal, atol=1e-4, rtol=0.0)
-    near_fence = track.width / 2 - 0.45
-    for offset, expected in ((near_fence, -0.044), (-near_fence, 0.044)):
         commands = race.commands(centers + offset * left, yaw)
         assert (commands[:, 0] > 0.0).all()
-        torch.testing.assert_close(commands[:, 1], torch.full((2,), expected), atol=0.01, rtol=0.0)
+        torch.testing.assert_close(commands[:, 1], torch.full((2,), -0.8 * offset), atol=0.01, rtol=0.0)
         assert ((commands[:, 2] - nominal[:, 2]) * offset < 0.0).all()
 
 
-def test_fence_threshold_uses_each_worlds_actual_width():
+def test_centerline_commands_use_full_offset_at_different_lane_widths():
     race = RaceProgress(RaceTrack(), 2, "cpu", lane_widths=[2.0, 3.0])
     yaw = torch.zeros(2)
-    within_lane = torch.tensor([[4.0, 0.495], [4.0, -0.995]])
-    torch.testing.assert_close(race.commands(within_lane, yaw)[:, 1:], torch.zeros((2, 2)), atol=1e-6, rtol=0)
-    near_fence = within_lane + torch.tensor([[0.0, 0.10], [0.0, -0.10]])
-    torch.testing.assert_close(race.commands(near_fence, yaw)[:, 1], torch.tensor([-0.08, 0.08]))
+    same_offset = torch.tensor([[4.0, 0.1], [4.0, 0.1]])
+    commands = race.commands(same_offset, yaw)
+    torch.testing.assert_close(commands[:, 1], torch.full((2,), -0.08))
+    torch.testing.assert_close(commands[:, 2], torch.full((2,), -2 * math.atan2(0.1, 1.5)))
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
-def test_lap_turns_along_a_bend_without_pulling_toward_center(level):
+def test_lap_turns_along_a_bend_and_corrects_lateral_offsets(level):
     track = RaceTrack(level)
     race = RaceProgress(track, 2, "cpu")
-    bend = 0.25 * track.length if level == RaceLevel.LEVEL2 else np.mean(track.surface_bends[1])
-    station = bend if level == RaceLevel.LEVEL2 else track.length - bend
+    station = 0.25 * track.length if level == RaceLevel.LEVEL2 else track.length - np.mean(track.surface_bends[1])
     stations = torch.full((2,), station)
     race.gate.copy_((stations / track.length * len(race.gates)).floor().long())
     indices = (stations / race.ds).round().long()
@@ -570,8 +578,23 @@ def test_lap_turns_along_a_bend_without_pulling_toward_center(level):
 
     nominal = race.commands(centers, yaw)
     assert (nominal[:, 2].abs() > 0.01).all()
+    torch.testing.assert_close(nominal[:, 1], torch.zeros(2))
     for offset in (-0.40, 0.40):
-        torch.testing.assert_close(race.commands(centers + offset * left, yaw)[:, 1:], nominal[:, 1:])
+        assert (race.commands(centers + offset * left, yaw)[:, 1] * offset < 0.0).all()
+
+
+def test_no_lateral_correction_between_bend_samples_on_the_centerline():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 1, "cpu")
+    station = track.length - np.mean(track.surface_bends[1])
+    race.gate.fill_(math.floor(station / track.length * len(race.gates)))
+    index = round(station / race.ds)
+    before = race._route_centers[race._route, index - 1]
+    after = race._route_centers[race._route, index]
+    tangent = race._segment_tangent[race._route, index - 1]
+    yaw = torch.atan2(tangent[:, 1], tangent[:, 0])
+    commands = race.commands(torch.lerp(before, after, 0.75), yaw)
+    torch.testing.assert_close(commands[:, 1], torch.zeros(1), atol=1e-5, rtol=0)
 
 
 @pytest.mark.parametrize(("count", "counterclockwise"), [(1, 1), (4, 2), (5, 3)])
@@ -604,7 +627,7 @@ def test_level2_opposite_laps_have_matching_progress_and_mirrored_commands():
         credited += race.forward_progress
         yaw = math.atan2(-normal[0], normal[1])
         commands = race.commands(xy, torch.tensor([yaw, math.pi - yaw]))
-        torch.testing.assert_close(commands[0], commands[1] * torch.tensor([1.0, 1.0, -1.0]), atol=2e-6, rtol=0.0)
+        torch.testing.assert_close(commands[0], commands[1] * torch.tensor([1.0, -1.0, -1.0]), atol=2e-6, rtol=0.0)
         torch.testing.assert_close(race.course_tangent[0], race.course_tangent[1] * mirror[1])
         velocity = torch.tensor([normal[1], -normal[0]], dtype=torch.float32) * mirror
         assert ((race.course_tangent * velocity).sum(dim=1) > 0.99).all()
@@ -639,16 +662,17 @@ def test_level3_assigns_clockwise_direction_to_every_environment(count):
 
 
 @pytest.mark.unit
-def test_level3_clockwise_environments_follow_the_asymmetric_track_and_finish():
+@pytest.mark.parametrize("count", [1, 4])
+def test_level3_clockwise_environments_follow_the_asymmetric_track_and_finish(count):
     track = RaceTrack(RaceLevel.LEVEL3)
-    race = RaceProgress(track, 2, "cpu")
-    credited = torch.zeros(2)
-    finishes = torch.zeros(2, dtype=torch.long)
-    saw_turn = torch.zeros(2, dtype=torch.bool)
+    race = RaceProgress(track, count, "cpu")
+    credited = torch.zeros(count)
+    finishes = torch.zeros(count, dtype=torch.long)
+    saw_turn = torch.zeros(count, dtype=torch.bool)
     for station in np.linspace(0.1, track.length + 0.1, 450):
         point, normal = track.frame(-station)
-        xy = torch.as_tensor(point, dtype=torch.float32).expand(2, -1)
-        tangent = torch.tensor([-normal[1], normal[0]], dtype=torch.float32).expand(2, -1)
+        xy = torch.as_tensor(point, dtype=torch.float32).expand(count, -1)
+        tangent = torch.tensor([-normal[1], normal[0]], dtype=torch.float32).expand(count, -1)
         finishes += race.update(xy)
         credited += race.forward_progress
         yaw = torch.atan2(tangent[:, 1], tangent[:, 0])
@@ -657,13 +681,13 @@ def test_level3_clockwise_environments_follow_the_asymmetric_track_and_finish():
         assert ((race.course_tangent * tangent).sum(dim=1) > 0.99).all()
         saw_turn |= commands[:, 2].abs() > 0.1
     assert saw_turn.all()
-    assert finishes.tolist() == [1, 1]
-    torch.testing.assert_close(credited, torch.full((2,), track.length), atol=0.001, rtol=0.0)
+    assert finishes.tolist() == [1] * count
+    torch.testing.assert_close(credited, torch.full((count,), track.length), atol=0.001, rtol=0.0)
 
-    race.reset(torch.arange(2))
+    race.reset(torch.arange(count))
     for station in (-0.1, -1.0, 0.1, track.length - 2.0, 0.1):
         point = torch.as_tensor(track.frame(-station)[0], dtype=torch.float32)
-        assert not race.update(point.expand(2, -1)).any()
+        assert not race.update(point.expand(count, -1)).any()
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])

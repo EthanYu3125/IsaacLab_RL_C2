@@ -37,11 +37,10 @@ class RewardsCfg:
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
     termination = -150.0
     obstacle_collision = -15.0
-    track_lin_vel_x_exp = 5.0
     track_lin_vel_y_exp = 5.0
     track_ang_vel_z_exp = 7.5
-    sideways_command_error = -0.5
-    turning_command_error = -1.0
+    sideways_command_error = -1.5
+    turning_command_error = -3.0
     ang_vel_xy_l2 = -0.1
     flat_orientation_l2 = -2.0
     torso_backward_lean_l2 = -5.0
@@ -50,36 +49,32 @@ class RewardsCfg:
     dof_torques_l2 = -1.5e-6
     dof_acc_l2 = -1.25e-6
     action_rate_l2 = -0.001
-    dof_pos_limits = -0.5
-    joint_deviation_hip = -0.5
+    dof_pos_limits = -0.01
+    joint_deviation_hip = -0.01
     joint_deviation_arms = -0.01
-    joint_deviation_fingers = 0
-    joint_deviation_torso = -0.5
+    joint_deviation_torso = -0.1
     feet_air_time = 0.25
     feet_slide = -0.3
-    feet_toe_out_l2 = -0.5
+    feet_toe_out_l2 = -5.0
     feet_toe_first_l2 = -1.0
     upright_height = 1.0
     knee_ground_contact = -1.0
 
     # Weights for progress per meter, event bonuses, and penalties per second.
-    forward_progress = 30
+    forward_progress = 6
     finish_bonus = 800.0
     terrain_pass_bonus = 40.0
     pillar_pass_bonus = 80.0
+    pillar_row_pass_bonus = 20.0
     both_feet_airborne = -0.1
     prolonged_double_support = -0.5
     double_support_grace_steps = 1.0
     standstill = -2.0
-    overspeed_l2 = -6.0
+    overspeed_l2 = -3.0
     push_recovery_bonus = 10.0
     same_leading_foot_l2 = -0.5
     swing_hip_flexion = 0.1
     alternating_touchdown = 3.0
-    swing_foot_forward = 0.0
-    stance_foot_backward = 0.0
-    swing_foot_forward_relative = 0.0
-    swing_foot_speed_cap = 1.0  # m/s projected along the translation commandjoint_deviation_hip
     relative_foot_speed_cap = 1.0  # m/s along the torso's forward axis
     touchdown_min_step_length = 0.20  # m ahead of the other foot, along the course
     touchdown_target_step_length = 0.30  # m
@@ -164,15 +159,13 @@ def compute_rewards(
         "action_rate_l2": action_rate,
         "dof_pos_limits": joint_pos_limits,
     }
-    finger_deviation = joint_deviation(env._finger_joint_ids)
-
     contact = env._contact_sensor.data
     commands = env._commands
     command_speed = torch.linalg.norm(commands[:, :2], dim=1)
     moving = command_speed > 0.1
-    command_direction = commands[:, :2] / command_speed.clamp_min(0.1)[:, None]
     in_pillars = env.race.in_pillars
-    directional_scale = torch.where(in_pillars, cfg.pillar_tracking_scale, 1.0)
+    unguided_pillars = in_pillars & ~env.race.pillar_guidance_active
+    directional_scale = torch.where(unguided_pillars, cfg.pillar_tracking_scale, 1.0)
 
     def command_penalty(target, error, tolerance):
         actual = target - error
@@ -228,7 +221,6 @@ def compute_rewards(
     rewards = {
         "termination": env._new_fall.float(),
         "obstacle_collision": env._new_obstacle_collision.float() / env.step_dt,
-        "track_lin_vel_x_exp": torch.exp(-forward_error / cfg.tracking_std**2).masked_fill(~in_pillars, 0.0),
         "track_lin_vel_y_exp": torch.exp(-sideways_error / cfg.tracking_std**2) * directional_scale,
         "track_ang_vel_z_exp": torch.exp(-yaw_rate_error / cfg.tracking_std**2) * directional_scale,
         "sideways_command_error": sideways_penalty.masked_fill(in_pillars, 0.0),
@@ -243,7 +235,6 @@ def compute_rewards(
         **common,
         "joint_deviation_hip": joint_deviation(env._hip_joint_ids),
         "joint_deviation_arms": joint_deviation(env._arm_joint_ids),
-        "joint_deviation_fingers": finger_deviation,
         "joint_deviation_torso": joint_deviation(env._torso_joint_ids),
         "feet_air_time": feet_air_time,
         "feet_slide": feet_slide,
@@ -252,6 +243,7 @@ def compute_rewards(
     rewards["finish_bonus"] = finish_bonus_scale(env) / env.step_dt
     rewards["terrain_pass_bonus"] = env.race.terrain_passes.float() / env.step_dt
     rewards["pillar_pass_bonus"] = env.race.pillar_passed.float() / env.step_dt
+    rewards["pillar_row_pass_bonus"] = env.race.pillar_rows_passed.float() / env.step_dt
     support = env._touchdowns.support
     left_support, right_support = support.unbind(dim=1)
     stance_height = data.body_pos_w.torch[:, env._feet_body_ids, 2].masked_fill(~support, 0.0)
@@ -274,23 +266,24 @@ def compute_rewards(
         forward_speed = planar_velocity[:, 0]
     else:
         forward_speed = (planar_velocity * env.race.course_tangent).sum(dim=1)
-    rewards["forward_progress"] = (
-        env._touchdowns.forward_step_length.masked_fill(~(forward_speed > 0.0), 0.0) / env.step_dt
-    )
+    forward_progress = env._touchdowns.forward_step_length.masked_fill(~(forward_speed > 0.0), 0.0) / env.step_dt
+    if env.track.level == RaceLevel.LEVEL3:
+        # Over a full gait cycle both feet cover the distance travelled by the base.
+        matched_speed = torch.minimum(forward_speed, commands[:, 0]).clamp_min(0.0)
+        speed_progress = 2.0 * matched_speed * torch.exp(-forward_error / cfg.tracking_std**2)
+        blocked = env._failed | env._failure_active | env._fence_contact_active | env._pillar_contact_active
+        speed_progress = speed_progress.masked_fill(blocked, 0.0)
+        forward_progress = torch.lerp(forward_progress, speed_progress, env.race.pillar_progress_blend)
+    rewards["forward_progress"] = forward_progress
     overspeed = ((forward_speed - commands[:, 0] - 0.5) / 0.5).clamp(0.0, 1.0).square()
-    rewards["overspeed_l2"] = overspeed.masked_fill(~env.race.approaching_pillars, 0.0)
+    rewards["overspeed_l2"] = overspeed if env.track.level == RaceLevel.LEVEL3 else torch.zeros_like(overspeed)
     rewards["push_recovery_bonus"] = (
         env._push_recovery.awarded.float() / env.step_dt
         if env._push_recovery is not None
         else torch.zeros_like(forward_speed)
     )
 
-    # Compare the swing foot's motion and the translation command in the same yaw frame.
-    feet_vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch)[:, None], feet_vel_w)[..., :2]
-    along_command = (feet_vel_yaw * command_direction[:, None]).sum(dim=-1)
-    right_swing_speed = along_command[:, 1].masked_fill(right_support, 0.0)
     active = moving & ~(env._failure_active | env._fence_contact_active | env._pillar_contact_active)
-    rewards["swing_foot_forward"] = right_swing_speed.clamp(0.0, cfg.swing_foot_speed_cap) * active
 
     fx, fy, fz, fw = data.body_quat_w.torch[:, env._feet_body_ids].unbind(dim=-1)
     foot_forward = torch.stack(
@@ -315,12 +308,6 @@ def compute_rewards(
     torso_yaw = yaw_quat(torso_quat)
     relative_x = quat_apply_inverse(torso_yaw[:, None], feet_vel_w - torso_vel_w[:, None])[..., 0]
     single_support = active & (left_support ^ right_support)
-    left_stance = active & left_support & ~right_support
-    stance_speed = (-relative_x[:, 0]).clamp_min(0.0)
-    # Limit stance credit to forward torso motion so sliding a planted foot back cannot add reward.
-    torso_forward = quat_apply_inverse(torso_yaw, torso_vel_w)[:, 0].clamp(0.0, cfg.relative_foot_speed_cap)
-    rewards["stance_foot_backward"] = torch.minimum(stance_speed, torso_forward) * left_stance
-    rewards["swing_foot_forward_relative"] = relative_x[:, 1].clamp(0.0, cfg.relative_foot_speed_cap) * left_stance
     lead_seconds = env._touchdowns.same_lead_steps * env.step_dt
     lead_fraction = (lead_seconds - cfg.gait_lead_grace) / (cfg.gait_lead_full_penalty - cfg.gait_lead_grace)
     rewards["same_leading_foot_l2"] = lead_fraction.clamp(0.0, 1.0).square()

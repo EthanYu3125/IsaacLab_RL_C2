@@ -28,6 +28,7 @@ from Miislab_humanoid_gait_RL.assets.race_track import (
 )
 
 from .fence import FenceBoundary
+from .ground_penetration import GroundPenetration
 from .height_scan import compute_track_heights
 from .numerics import inspect_physics_state, inspect_rewards
 from .race import RaceProgress
@@ -120,6 +121,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self.device,
             cfg.forward_speed,
             randomize_speed=cfg.level3_speed_randomization,
+            pillar_route_guidance=cfg.pillar_route_guidance,
             lane_widths=[track.width for track, _ in world_layouts],
         )
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
@@ -142,6 +144,11 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         if self.track.level == RaceLevel.LEVEL3:
             self._fallen_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self._fence_boundary = FenceBoundary(self._robot, world_layouts, self.device)
+        boundary_links = self._fence_boundary.link_ids
+        core = (boundary_links == self._pelvis_body_id) | (boundary_links == self._torso_body_id)
+        self._ground_penetration = GroundPenetration(
+            world_layouts, boundary_links[core], self._fence_boundary.vertices[core], self.device
+        )
         if self.track.level == RaceLevel.LEVEL1:
             self._finish_bodies = self._fence_boundary.link_ids
             self._finish_vertices = self._fence_boundary.vertices
@@ -175,7 +182,6 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 ".*_elbow_roll_joint",
             ]
         )
-        self._finger_joint_ids, _ = self._robot.find_joints([".*_(zero|one|two|three|four|five|six)_joint"])
         self._torso_joint_ids, _ = self._robot.find_joints(["torso_joint"])
 
         # bodies: contact sensor indices and the matching articulation body indices, feet ordered [left, right]
@@ -439,7 +445,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._pillar_contact_active.copy_(pillar_contact)
         torso_contact = torso.norm(dim=-1).flatten(1).amax(1) > self.cfg.torso_contact_threshold
         tipped_over = data.projected_gravity_b.torch[:, 2] > -0.5
-        fallen = torso_contact | tipped_over
+        penetrated = self._ground_penetrated()
+        fallen = torso_contact | tipped_over | penetrated
         outside = self._fence_exceeded()
         failure = fallen | outside | fence_contact | self._pillar_contact_active
         if level == RaceLevel.LEVEL3:
@@ -506,7 +513,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         if self._push_recovery is not None:
             self._push_recovery.update(self._push_force_w.ne(0).any(dim=(1, 2)), fallen)
         self._finished[:] = crossed & ~(fallen | outside | self._invalid_transition)
-        terminated = self._finished | outside | reset_for_fall | reset_for_stationary
+        terminated = self._finished | outside | penetrated | reset_for_fall | reset_for_stationary
         truncated = time_out & ~terminated
         if self._play_outcomes is not None:
             self._play_finish_steps = self.episode_length_buf * self._finished
@@ -515,6 +522,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
     def _fence_exceeded(self):
         data = self._robot.data
         return self._fence_boundary.exceeded(data.body_pos_w.torch, data.body_quat_w.torch, self._terrain.env_origins)
+
+    def _ground_penetrated(self):
+        data = self._robot.data
+        return self._ground_penetration.exceeded(
+            data.body_pos_w.torch, data.body_quat_w.torch, self._terrain.env_origins
+        )
 
     def _record_play_outcomes(self, terminated, truncated):
         finish_steps = self._play_finish_steps.masked_fill(self._invalid_transition, 0)

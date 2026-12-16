@@ -20,7 +20,6 @@ pytestmark = pytest.mark.unit
 GAIT_TERMS = {
     "termination",
     "obstacle_collision",
-    "track_lin_vel_x_exp",
     "track_lin_vel_y_exp",
     "track_ang_vel_z_exp",
     "sideways_command_error",
@@ -36,7 +35,6 @@ GAIT_TERMS = {
     "dof_pos_limits",
     "joint_deviation_hip",
     "joint_deviation_arms",
-    "joint_deviation_fingers",
     "joint_deviation_torso",
     "feet_air_time",
     "feet_slide",
@@ -65,7 +63,10 @@ def add_neutral_gait_state(env, forces):
     if isinstance(env.race, SimpleNamespace):
         env.race.terrain_passes = torch.zeros(count, dtype=torch.long)
         env.race.pillar_passed = torch.zeros(count, dtype=torch.bool)
+        env.race.pillar_rows_passed = torch.zeros(count, dtype=torch.long)
         env.race.in_pillars = torch.zeros(count, dtype=torch.bool)
+        env.race.pillar_guidance_active = torch.zeros(count, dtype=torch.bool)
+        env.race.pillar_progress_blend = torch.zeros(count)
         env.race.approaching_pillars = torch.zeros(count, dtype=torch.bool)
     data.joint_pos = SimpleNamespace(torch=joints)
     data.default_joint_pos = SimpleNamespace(torch=joints)
@@ -94,7 +95,7 @@ def add_neutral_gait_state(env, forces):
     env._leg_torque_joint_ids = env._leg_acc_joint_ids = [0, 1]
     env._ankle_joint_ids = env._hip_joint_ids = [0, 1]
     env._hip_pitch_joint_ids = [2, 3]
-    env._arm_joint_ids = env._finger_joint_ids = env._torso_joint_ids = [0]
+    env._arm_joint_ids = env._torso_joint_ids = [0]
     env._feet_sensor_ids = env._feet_body_ids = [1, 2]
     env._knee_sensor_ids = [3, 4]
     env._fence_knee_sensor_ids = [1, 2]
@@ -107,6 +108,8 @@ def add_neutral_gait_state(env, forces):
     env._reward_weight_cache = None
     env._outside_fence = torch.zeros(count, dtype=torch.bool)
     env._fence_exceeded = lambda: env._outside_fence
+    env._below_ground = torch.zeros(count, dtype=torch.bool)
+    env._ground_penetrated = lambda: env._below_ground
     if not hasattr(env, "_play_outcomes"):
         env._play_outcomes = None
     env._knee_on_ground = torch.zeros_like(env._failed)
@@ -184,6 +187,13 @@ def test_pillar_relaxation_preserves_step_length_reward_and_collision_penalty():
         assert terms[name][2] == pytest.approx(0.25 * terms[name][1].item())
     torch.testing.assert_close(terms["forward_progress"] * env.step_dt, torch.tensor([0.3, 0.3, 0.3, 0.0, 0.0, 0.0]))
     assert terms["obstacle_collision"][2] * cfg.obstacle_collision * env.step_dt == -15.0
+
+    race.pillar_guidance_active[2] = True
+    guided_terms = compute_rewards(env, cfg)
+    for name in ("track_lin_vel_y_exp", "track_ang_vel_z_exp"):
+        torch.testing.assert_close(guided_terms[name][2], terms[name][1])
+    for name in ("sideways_command_error", "turning_command_error", "torso_heading_error_l2", "obstacle_collision"):
+        torch.testing.assert_close(guided_terms[name], terms[name])
 
     race.in_pillars[2] = False
     after_exit = compute_rewards(env, cfg)
@@ -263,22 +273,21 @@ def test_progress_reward_follows_same_foot_stride_and_requires_forward_motion():
         "finish_bonus",
         "terrain_pass_bonus",
         "pillar_pass_bonus",
+        "pillar_row_pass_bonus",
         "both_feet_airborne",
         "prolonged_double_support",
         "standstill",
         "alternating_touchdown",
-        "swing_foot_forward",
-        "stance_foot_backward",
-        "swing_foot_forward_relative",
         "overspeed_l2",
         "push_recovery_bonus",
         "same_leading_foot_l2",
         "swing_hip_flexion",
     }
-    assert all(isinstance(getattr(weights, name), (int, float)) for name in terms)
+    assert all(isinstance(getattr(weights, name), (int, float)) and getattr(weights, name) != 0 for name in terms)
     assert all(value.shape == (4,) for value in terms.values())
     assert not terms["terrain_pass_bonus"].any()
     assert not terms["pillar_pass_bonus"].any()
+    assert not terms["pillar_row_pass_bonus"].any()
     expected = torch.tensor([0.30, 0.0, 0.0, 0.60]) * weights.forward_progress
     torch.testing.assert_close(terms["forward_progress"] * env.step_dt * weights.forward_progress, expected)
     touchdown_bonus = terms["alternating_touchdown"] * env.step_dt * weights.alternating_touchdown
@@ -292,13 +301,16 @@ def test_progress_reward_follows_same_foot_stride_and_requires_forward_motion():
             torch.testing.assert_close(value, terms[name])
     race.terrain_passes[0] = 1
     race.pillar_passed[1] = True
+    race.pillar_rows_passed[1] = 1
     circuit_terms = compute_rewards(env, weights)
     for name, counts in (("terrain_pass_bonus", [1.0, 0.0, 0.0, 0.0]), ("pillar_pass_bonus", [0.0, 1.0, 0.0, 0.0])):
         weight = getattr(weights, name)
         torch.testing.assert_close(circuit_terms[name] * env.step_dt * weight, torch.tensor(counts) * weight)
+    row_reward = circuit_terms["pillar_row_pass_bonus"] * env.step_dt * weights.pillar_row_pass_bonus
+    torch.testing.assert_close(row_reward, torch.tensor([0.0, 20.0, 0.0, 0.0]))
 
 
-def test_command_tracking_scores_each_axis_and_grades_sideways_and_turning_errors():
+def test_command_tracking_scores_and_grades_sideways_and_turning_errors():
     commands = torch.tensor([[1.0, 0.0, 0.0]] * 4 + [[1.0, 0.5, -0.5]] * 3 + [[1.0, -0.5, 0.5]])
     actual = torch.tensor(
         [
@@ -334,24 +346,45 @@ def test_command_tracking_scores_each_axis_and_grades_sideways_and_turning_error
     terms = compute_rewards(env, cfg)
 
     expected = torch.exp(-((commands - actual) / cfg.tracking_std).square())
-    assert not terms["track_lin_vel_x_exp"].any()
+    assert "track_lin_vel_x_exp" not in terms
     torch.testing.assert_close(terms["track_lin_vel_y_exp"], expected[:, 1])
     torch.testing.assert_close(terms["track_ang_vel_z_exp"], expected[:, 2])
     torch.testing.assert_close(terms["sideways_command_error"], torch.tensor([0.0, 0, 1, 0, 0, 1, 3, 3]))
     torch.testing.assert_close(terms["turning_command_error"], torch.tensor([0.0, 0, 0, 1, 0, 1, 3, 3]))
 
-    env.track = RaceTrack(RaceLevel.LEVEL2)
-    env.race = RaceProgress(env.track, count, "cpu")
-    assert not compute_rewards(env, cfg)["track_lin_vel_x_exp"].any()
 
-    env.track = RaceTrack(RaceLevel.LEVEL3)
-    env.race = RaceProgress(env.track, count, "cpu")
-    env.race.approaching_pillars[-1] = True
-    env.race.in_pillars[:2] = True
-    inside = compute_rewards(env, cfg)["track_lin_vel_x_exp"]
-    torch.testing.assert_close(inside, expected[:, 0].masked_fill(~env.race.in_pillars, 0.0))
-    env.race.in_pillars.zero_()
-    assert not compute_rewards(env, cfg)["track_lin_vel_x_exp"].any()
+def test_level3_progress_blends_touchdowns_and_speed_tracking_without_duplicate_reward():
+    speed = torch.tensor([0.8, 0.8, 0.8, 0.4, 0.8, 0.8, 0.8, 0.8, -0.8, 0.0, 0.8])
+    count = len(speed)
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, count, "cpu")
+    race.course_tangent[:] = torch.tensor([1.0, 0.0])
+    race.pillar_progress_blend[:] = torch.tensor([0.0, 0.25, *([1.0] * (count - 2))])
+    velocity = torch.zeros(count, 3)
+    velocity[:, 0] = speed
+    commands = torch.zeros(count, 3)
+    commands[:-1, 0] = 0.8
+    env = SimpleNamespace(
+        track=track,
+        race=race,
+        step_dt=0.02,
+        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=velocity))),
+        _commands=commands,
+        _finished=torch.zeros(count, dtype=torch.bool),
+        _failed=torch.zeros(count, dtype=torch.bool),
+    )
+    add_neutral_gait_state(env, torch.zeros(count, 1, 3, 3))
+    env._touchdowns.forward_step_length[:3] = 0.3
+    env._failed[4] = True
+    env._failure_active[5] = True
+    env._fence_contact_active[6] = True
+    env._pillar_contact_active[7] = True
+    cfg = RewardsCfg()
+    terms = compute_rewards(env, cfg, command_errors=(commands[:, :2] - velocity[:, :2], commands[:, 2]))
+    expected = torch.zeros(count)
+    expected[:4] = torch.tensor([1.8, 0.75 * 1.8 + 0.25 * 0.192, 0.192, 0.096 * math.exp(-0.64)])
+    torch.testing.assert_close(terms["forward_progress"] * env.step_dt * cfg.forward_progress, expected)
+    assert "track_lin_vel_x_exp" not in terms
 
 
 @pytest.mark.parametrize("level", list(RaceLevel))
@@ -533,7 +566,7 @@ def test_upright_height_measures_support_relative_height_and_rejects_kneeling_or
 
 
 @pytest.mark.parametrize("level", list(RaceLevel))
-def test_overspeed_only_penalizes_speed_along_the_course_during_pillar_approach(level):
+def test_overspeed_penalizes_speed_along_the_course_everywhere_on_level3(level):
     track = RaceTrack(level)
     speed = torch.tensor([1.49, 1.5, 1.75, 2.0, 2.25, -2.5, 0.75, 0.0])
     count = speed.numel()
@@ -559,11 +592,13 @@ def test_overspeed_only_penalizes_speed_along_the_course_during_pillar_approach(
     add_neutral_gait_state(env, torch.zeros(count, 1, 3, 3))
     cfg = RewardsCfg()
     if level == RaceLevel.LEVEL3:
-        race.approaching_pillars[:4] = True
+        race.approaching_pillars[:3] = True
+        race.in_pillars[3] = True
     terms = compute_rewards(env, cfg, command_errors=(commands[:, :2], commands[:, 2]))
     expected = torch.zeros(count)
     if level == RaceLevel.LEVEL3:
-        expected[2:4] = torch.tensor([0.25, 1.0])
+        expected[2:5] = torch.tensor([0.25, 1.0, 1.0])
+        expected[6] = 0.25
     torch.testing.assert_close(terms["overspeed_l2"], expected)
 
 
@@ -644,81 +679,6 @@ def test_standstill_penalty_requires_a_translation_command_and_low_planar_speed(
     errors = env._commands[:, :2] - velocity[:, :2], env._commands[:, 2]
     term = compute_rewards(env, weights, command_errors=errors)["standstill"]
     torch.testing.assert_close(term, torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0]))
-
-
-def test_swing_reward_uses_only_the_unloaded_right_foot_along_the_command():
-    count = 7
-    commands = torch.tensor([[1.0, 0, 0]] * count)
-    commands[4] = torch.tensor([0.0, 0.0, 1.0])  # Rotation only.
-    commands[5] = torch.tensor([0.0, 0.5, 0.0])  # Lateral translation.
-    env = SimpleNamespace(
-        track=RaceTrack(),
-        race=SimpleNamespace(forward_progress=torch.zeros(count)),
-        step_dt=0.02,
-        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(count, 3)))),
-        _commands=commands,
-        _finished=torch.zeros(count, dtype=torch.bool),
-        _failed=torch.tensor([False] * (count - 1) + [True]),
-    )
-    add_neutral_gait_state(env, torch.zeros(count, 1, 3, 3))
-    half_sqrt = math.sqrt(0.5)
-    env._robot.data.root_quat_w.torch[1] = torch.tensor([0.0, 0.0, half_sqrt, half_sqrt])
-    env._robot.data.body_lin_vel_w.torch[:, 1:, :2] = torch.tensor(
-        [
-            [[0.6, 0.0], [3.0, 0.0]],
-            [[0.0, 0.5], [0.0, 0.3]],
-            [[-0.7, 0.0], [0.0, 0.8]],
-            [[2.0, 0.0], [0.0, 0.0]],
-            [[0.8, 0.0], [0.0, 0.0]],
-            [[0.0, 0.4], [0.8, 0.0]],
-            [[0.8, 0.0], [0.0, 0.0]],
-        ]
-    )
-    env._touchdowns.support.fill_(False)
-    env._touchdowns.support[0, 1] = True
-    cfg = RewardsCfg()
-    terms = compute_rewards(env, cfg, command_errors=(commands[:, :2], commands[:, 2]))
-    torch.testing.assert_close(
-        terms["swing_foot_forward"],
-        torch.tensor([0.0, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0]),
-    )
-
-
-def test_single_support_foot_rewards_use_motion_relative_to_the_torso():
-    count = 8
-    zeros = torch.zeros(count)
-    commands = torch.tensor([[1.0, 0, 0]] * count)
-    commands[6, 0] = 0.0
-    env = SimpleNamespace(
-        track=RaceTrack(),
-        race=SimpleNamespace(forward_progress=zeros),
-        step_dt=0.02,
-        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(count, 3)))),
-        _commands=commands,
-        _finished=torch.zeros(count, dtype=torch.bool),
-        _failed=torch.tensor([False] * (count - 1) + [True]),
-    )
-    add_neutral_gait_state(env, torch.zeros(count, 1, 3, 3))
-    env._robot.data.body_quat_w.torch[1, 0] = torch.tensor([0.0, 0.0, math.sqrt(0.5), math.sqrt(0.5)])
-    env._robot.data.body_lin_vel_w.torch[..., :2] = torch.tensor(
-        [
-            [[0.6, 0], [-0.4, 0], [0.9, 0]],  # Rearward sliding adds no stance credit.
-            [[0, 0.5], [0, 2.0], [0, 0]],  # Other foot supports; torso faces +Y; swing speed caps.
-            [[0.6, 0], [0.7, 0], [0.5, 0]],  # Both feet move the wrong way relative to the torso.
-            [[0.6, 0], [0, 0], [1.2, 0]],  # Both feet supporting.
-            [[0.6, 0], [0, 0], [1.2, 0]],  # Both feet airborne.
-            [[0, 0], [-1.0, 0], [0.6, 0]],  # Stationary torso and an independently advancing swing foot.
-            [[0.6, 0], [0, 0], [1.2, 0]],
-            [[0.6, 0], [0, 0], [1.2, 0]],
-        ]
-    )
-    env._touchdowns.support[:] = torch.tensor(
-        [[True, False], [False, True], [True, False], [True, True], [False, False], *([[True, False]] * 3)]
-    )
-    cfg = RewardsCfg()
-    terms = compute_rewards(env, cfg, command_errors=(commands[:, :2], zeros))
-    torch.testing.assert_close(terms["stance_foot_backward"], torch.tensor([0.6, 0, 0, 0, 0, 0, 0, 0]))
-    torch.testing.assert_close(terms["swing_foot_forward_relative"], torch.tensor([0.3, 0, 0, 0, 0, 0.6, 0, 0]))
 
 
 def test_touchdown_requires_alternation_spacing_and_forward_step_length():
@@ -920,7 +880,7 @@ def test_sprint_scales_finish_bonus_and_prioritizes_failures(finish_time):
 def test_circuit_rewards_forward_touchdown_failure_onset_and_finish(level):
     track = RaceTrack(level)
     race = RaceProgress(track, 1, "cpu")
-    # Use the course tangent on the return straight in the assigned direction.
+    # Use the course tangent on the return straight.
     direction = -1 if level == RaceLevel.LEVEL3 else 1
     station = 0.5 * track.length
     point, normal = track.frame(direction * station)
@@ -1107,6 +1067,18 @@ def test_circuit_rewards_forward_touchdown_failure_onset_and_finish(level):
     terminated, truncated = get_dones()
     assert terminated.item() and not truncated.item() and not env._finished.item()
     assert env._play_outcomes[:3].tolist() == [1, 2, 1]
+
+    # Penetration alone terminates the first affected step, even across the finish stripe.
+    env._outside_fence.zero_()
+    env._below_ground.fill_(True)
+    env.episode_length_buf.fill_(1)
+    race.previous[0] = before_finish
+    terminated, truncated = get_dones()
+    assert terminated.item() and not truncated.item() and not env._finished.item()
+    assert env._new_fall.item()
+    if level == RaceLevel.LEVEL3:
+        assert env._fallen_steps.item() == 1
+    assert env._play_outcomes[:3].tolist() == [1, 3, 1]
 
 
 @pytest.mark.unit

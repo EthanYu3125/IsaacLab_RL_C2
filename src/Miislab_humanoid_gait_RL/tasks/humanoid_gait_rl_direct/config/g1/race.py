@@ -5,16 +5,18 @@ import math
 import numpy as np
 import torch
 
-from Miislab_humanoid_gait_RL.assets.race_track import FENCE_INNER_OVERHANG_M
+from .pillar_guidance import PillarRouteGuidance
 
 STATIONARY_RADIUS_M = 0.30
 STATIONARY_TIMEOUT_S = 3.0
-FENCE_CORRECTION_DISTANCE_M = 0.50
 PILLAR_APPROACH_DISTANCE_M = 3.0
+PILLAR_PROGRESS_BLEND_DISTANCE_M = 1.0
 
 
 class RaceProgress:
-    def __init__(self, track, count, device, speed=0.0, *, randomize_speed=False, lane_widths=None):
+    def __init__(
+        self, track, count, device, speed=0.0, *, randomize_speed=False, lane_widths=None, pillar_route_guidance=False
+    ):
         if not math.isfinite(speed) or speed < 0:
             raise ValueError("forward_speed must be finite and nonnegative")
         self.track = track
@@ -35,9 +37,17 @@ class RaceProgress:
         self.farthest_progress = self.previous.new_zeros(count)
         self.forward_progress = torch.zeros_like(self.farthest_progress)
         self.in_pillars = torch.zeros(count, device=device, dtype=torch.bool)
+        self.pillar_guidance_active = torch.zeros_like(self.in_pillars)
+        self.pillar_guidance = None
+        if self._level3 and pillar_route_guidance:
+            self.pillar_guidance = PillarRouteGuidance(
+                track, [track.width] * count if lane_widths is None else lane_widths, device
+            )
+        self.pillar_progress_blend = torch.zeros_like(self.forward_progress)
         self.approaching_pillars = torch.zeros_like(self.in_pillars)
         self.terrain_passes = torch.zeros(count, device=device, dtype=torch.long)
         self.pillar_passed = torch.zeros_like(self.terrain_passes)
+        self.pillar_rows_passed = torch.zeros_like(self.terrain_passes)
         if self._randomize_speed:
             self.speed_scale = self.center.new_ones(count)
         gates = np.linspace(0, track.length, max(4, math.ceil(track.length / 2)) + 1)[1:]
@@ -63,13 +73,15 @@ class RaceProgress:
         if self._level3:
             road_sections = [*track.raised_sections.values(), *track.surface_bends]
             self._ordinary_section_count = len(road_sections)
-            self._pillar_section_bounds = self.center.new_tensor(track.pillar_section_bounds)
-            bounds = np.vstack([road_sections, track.pillar_section_bounds])
+            self._section_count = self._ordinary_section_count + len(track.pillar_section_bounds)
+            row_starts = np.concatenate([starts for starts, _ in track.pillar_sections])
+            row_bounds = np.column_stack([row_starts, row_starts + track.pillar_depth])
+            bounds = np.vstack([road_sections, track.pillar_section_bounds, row_bounds])
             self._terrain_bounds = self.center.new_tensor(np.stack([bounds, track.length - bounds[:, ::-1]]))
             self._previous_station = torch.full_like(self.farthest_progress, torch.nan)
             self._terrain_active = torch.zeros((count, len(bounds)), device=device, dtype=torch.bool)
             self._terrain_paid = torch.zeros_like(self._terrain_active)
-            self._route_pillar_bounds = self._terrain_bounds[:, self._ordinary_section_count :]
+            self._route_pillar_bounds = self._terrain_bounds[:, self._ordinary_section_count : self._section_count]
 
     def _speed_profile(self, speed):
         track = self.track
@@ -147,9 +159,12 @@ class RaceProgress:
         self.farthest_progress[ids] = 0
         self.forward_progress[ids] = 0
         self.in_pillars[ids] = False
+        self.pillar_guidance_active[ids] = False
+        self.pillar_progress_blend[ids] = 0.0
         self.approaching_pillars[ids] = False
         self.terrain_passes[ids] = 0
         self.pillar_passed[ids] = 0
+        self.pillar_rows_passed[ids] = 0
         if self._level3:
             self._previous_station[ids] = torch.nan
             self._terrain_active[ids] = False
@@ -159,6 +174,8 @@ class RaceProgress:
             self.course_tangent[ids] = self._segment_tangent[self._route[ids], 0]
         if self._randomize_speed:
             self.speed_scale[ids] = self.speed_scale.new_empty(len(ids)).uniform_(0.6, 1.4)
+        if self.pillar_guidance is not None:
+            self.pillar_guidance.reset(ids)
 
     def stationary_timeout(self, xy: torch.Tensor, fallen: torch.Tensor, step_dt: float) -> torch.Tensor:
         """Check continuous time within a fixed horizontal radius while upright."""
@@ -182,7 +199,7 @@ class RaceProgress:
             return (x >= 0.0) & (x < self.track.length) & (y.abs() <= self.half_widths)
         if self._level3:
             station = self._previous_station[:, None]
-            entry, exit = self._terrain_bounds[self._route].unbind(dim=-1)
+            entry, exit = self._terrain_bounds[self._route, : self._section_count].unbind(dim=-1)
             special = ((station >= entry) & (station <= exit)).any(dim=1)
             return self._on_course & self._previous_station.isfinite() & ~special
         return self._on_course
@@ -213,7 +230,8 @@ class RaceProgress:
         self._terrain_active.copy_(valid & in_section & (entered | self._terrain_active) & ~self._terrain_paid)
         self._previous_station.copy_(station)
         self.terrain_passes.copy_(passed[:, : self._ordinary_section_count].sum(dim=1))
-        self.pillar_passed.copy_(passed[:, self._ordinary_section_count :].sum(dim=1))
+        self.pillar_passed.copy_(passed[:, self._ordinary_section_count : self._section_count].sum(dim=1))
+        self.pillar_rows_passed.copy_(passed[:, self._section_count :].sum(dim=1))
 
     def _record_lap_progress(self, xy, failed, fallen=None):
         indices = self._route[:, None], self._nearby_indices[self.gate]
@@ -226,9 +244,11 @@ class RaceProgress:
         station = (segment + fraction.gather(1, closest).squeeze(1)) * self.ds
         nearest_distance_sq = distance_sq.gather(1, closest).squeeze(1)
         if self._level3:
-            course_station = (torch.where(self._route == 0, station, -station) % self.track.length)[:, None]
-            entries, exits = self._pillar_section_bounds.unbind(dim=1)
-            self.in_pillars.copy_(((course_station >= entries) & (course_station <= exits)).any(dim=1))
+            entries, exits = self._route_pillar_bounds[self._route].unbind(dim=-1)
+            course_station = (station % self.track.length)[:, None]
+            depth = torch.minimum(course_station - entries, exits - course_station).amax(dim=1)
+            self.in_pillars.copy_(depth >= 0.0)
+            self.pillar_progress_blend.copy_((depth / PILLAR_PROGRESS_BLEND_DISTANCE_M).clamp(0.0, 1.0))
         inside = nearest_distance_sq <= self.half_widths.square()
         eligible = inside & self._on_course
         if self._level3:
@@ -242,6 +262,7 @@ class RaceProgress:
 
     def commands(self, xy, yaw):
         cmd = xy.new_zeros(len(xy), 3)
+        steering_error = None
         if not self.closed:
             x, y = xy.unbind(dim=1)
             before_finish = x < self.track.length
@@ -259,40 +280,51 @@ class RaceProgress:
             lookahead = (nearest + round(1.5 / self.ds)) % len(self.center)
             nearest_center = self._route_centers[self._route, nearest]
             steering_x, steering_y = (self._route_centers[self._route, lookahead] - nearest_center).unbind(dim=1)
-            center_dx, center_dy = (nearest_center - xy).unbind(dim=1)
-            tangent_x, tangent_y = self._segment_tangent[self._route, nearest].unbind(dim=1)
-            lateral_error = tangent_x * center_dy - tangent_y * center_dx
+            station, tangent, lateral_error = self._project_command_position(xy, nearest)
+            tangent_x, tangent_y = tangent.unbind(dim=1)
             speed = self._route_speeds[self._route, nearest]
             if self._level3:
-                speed, approaching = self._pillar_approach_speed(xy, nearest)
+                speed, approaching = self._pillar_approach_speed(station)
+            if self.pillar_guidance is not None:
+                offset, slope, active = self.pillar_guidance.sample(station)
+                self.pillar_guidance_active.copy_(active)
+                lateral_error = lateral_error + offset
+                # Follow the local path slope instead of aiming across successive pillar rows.
+                lookahead_distance = torch.hypot(steering_x, steering_y)
+                steering_error = lateral_error + slope * lookahead_distance
         if self._randomize_speed:
             speed = speed * self.speed_scale
-        # Correct inward as the robot approaches its environment's inner fence face.
-        fence_clearance = self.half_widths - FENCE_INNER_OVERHANG_M - lateral_error.abs()
-        correction = (FENCE_CORRECTION_DISTANCE_M - fence_clearance).clamp_min(0.0) * lateral_error.sign()
-        target_yaw = torch.atan2(steering_y + tangent_x * correction, steering_x - tangent_y * correction)
+        if steering_error is None:
+            steering_error = lateral_error
+        target_yaw = torch.atan2(steering_y + tangent_x * steering_error, steering_x - tangent_y * steering_error)
         error = target_yaw - yaw
         error = torch.atan2(error.sin(), error.cos())
-        aligned = error.abs() < 1.0
         if self._level3:
-            self.approaching_pillars.copy_(approaching & aligned)
-        cmd[:, 0] = speed * aligned
+            self.approaching_pillars.copy_(approaching)
+        cmd[:, 0] = speed
         # Project the inward lateral speed onto the robot's left axis, in the yaw frame.
         lateral_projection = tangent_x * yaw.cos() + tangent_y * yaw.sin()
-        cmd[:, 1] = (0.8 * correction).clamp(-0.40, 0.40) * lateral_projection * aligned
+        cmd[:, 1] = (0.8 * lateral_error).clamp(-0.40, 0.40) * lateral_projection
         cmd[:, 2] = (2 * error).clamp(-1, 1)
         return cmd
 
-    def _pillar_approach_speed(self, xy, nearest):
+    def _project_command_position(self, xy, nearest):
         # Project on the segments adjoining the nearest station in the assigned direction.
         segments = torch.stack((nearest - 1, nearest), dim=1) % len(self.center)
         indices = self._route[:, None], segments
         offset = xy[:, None, :] - self._route_centers[indices]
         tangent = self._segment_tangent[indices]
         fraction = ((offset * tangent).sum(dim=-1) * self._segment_inverse_length[indices]).clamp(0.0, 1.0)
-        distance_sq = (offset - fraction[..., None] * self._segment_delta[indices]).square().sum(dim=-1)
-        closest = distance_sq.argmin(dim=1, keepdim=True)
+        residual = offset - fraction[..., None] * self._segment_delta[indices]
+        closest = residual.square().sum(dim=-1).argmin(dim=1, keepdim=True)
         station = ((segments + fraction).gather(1, closest).squeeze(1) * self.ds) % self.track.length
+        selected = closest[..., None].expand(-1, -1, 2)
+        line_tangent = tangent.gather(1, selected).squeeze(1)
+        dx, dy = residual.gather(1, selected).squeeze(1).unbind(dim=1)
+        tangent_x, tangent_y = line_tangent.unbind(dim=1)
+        return station, line_tangent, tangent_y * dx - tangent_x * dy
+
+    def _pillar_approach_speed(self, station):
         entry, exit = self._route_pillar_bounds[self._route].unbind(dim=-1)
         remaining = entry - station[:, None]
         inside = ((remaining <= 0.0) & (station[:, None] <= exit)).any(dim=1)

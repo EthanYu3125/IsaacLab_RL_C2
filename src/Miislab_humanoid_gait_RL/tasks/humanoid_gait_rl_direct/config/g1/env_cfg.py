@@ -51,13 +51,11 @@ def _sample_geometry_layouts(weights: np.ndarray, count: int) -> np.ndarray:
 
 
 def _group_track_clones(layout: np.ndarray) -> None:
-    """Group identical Newton prototypes within each race direction, keeping the first world fixed."""
-    split = (len(layout) + 1) // 2
-    for group in (layout[:split], layout[split:]):
-        prototypes, first, counts = np.unique(group, return_index=True, return_counts=True)
-        # First-seen order keeps the preview and avoids reordering runs with no duplicate tracks.
-        order = np.argsort(first)
-        group[:] = np.repeat(prototypes[order], counts[order])
+    """Group identical Newton prototypes, keeping the first world fixed."""
+    prototypes, first, counts = np.unique(layout, return_index=True, return_counts=True)
+    # First-seen order keeps the preview and avoids reordering runs with no duplicate tracks.
+    order = np.argsort(first)
+    layout[:] = np.repeat(prototypes[order], counts[order])
 
 
 def _use_sampled_layouts(weights: np.ndarray, count: int, *, layout: np.ndarray) -> np.ndarray:
@@ -188,6 +186,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     # For Levels 1 and 2, zero selects a speed from the configured length and time budget.
     forward_speed = 0.0
     level3_speed_randomization: bool = True
+    pillar_route_guidance: bool = True
     batch_track_clones: bool = True
     track_width_randomization: bool = True
     track_friction_randomization: bool = True
@@ -206,6 +205,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             self.sim.default_visualizer_cfg.max_visible_envs = None
         self.report_play_outcomes = True
         self.level3_speed_randomization = False
+        self.pillar_route_guidance = False
         self.batch_track_clones = False
         self.track_width_randomization = False
         self.track_friction_randomization = False

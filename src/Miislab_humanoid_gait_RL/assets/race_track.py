@@ -288,6 +288,20 @@ class RaceTrack:
         vertices = np.vstack((np.column_stack((xy, np.full(sides, 1.14))), np.column_stack((xy, np.full(sides, 0.04)))))
         return Piece(name, vertices, "obstacle")
 
+    def pillar_row_geometry(self, width: float, row: tuple[int, ...]) -> tuple[float, np.ndarray]:
+        """Return the pillar size and lateral centers used to build a row of colliders."""
+        inside_width = width - 2 * min(FENCE_INNER_OVERHANG_M, width * 0.05)
+        pair_gap = min(0.50, inside_width / 4)
+        size = min(self.pillar_depth, width * 0.16, (inside_width - 3 * pair_gap) / 2)
+        count = len(row)
+        free_width = inside_width - count * size
+        gap = free_width / (count + 1)
+        if count == 3:
+            # Leave room between adjacent pillars, including float32 rounding in the USD.
+            gap = max(gap, min(0.50 + 1e-4, free_width / 3))
+        outside_offset = (gap + size) * (count - 1) / 2
+        return size, np.asarray(row) * outside_offset
+
     def strip(self, name, a, b, lo, hi, top, material, bottom=0.0, collision=True, visible=True):
         pa, na = self.frame(a)
         pb, nb = self.frame(b)
@@ -386,22 +400,12 @@ class RaceTrack:
                 )
         if complex_track:
             self._add_stairs(add)
-            inside_width = self.width - 2 * min(FENCE_INNER_OVERHANG_M, self.width * 0.05)
-            pair_gap = min(0.50, inside_width / 4)
-            size = min(self.pillar_depth, self.width * 0.16, (inside_width - 3 * pair_gap) / 2)
             for starts, rows in self.pillar_sections:
                 for s, offsets in zip(starts, rows, strict=True):
                     center = s + self.pillar_depth / 2
-                    count = len(offsets)
-                    free_width = inside_width - count * size
-                    gap = free_width / (count + 1)
-                    if count == 3:
-                        # Prefer wider interior passages while leaving space on both outer sides.
-                        # Leave a small margin for the float32 coordinates in the USD mesh.
-                        gap = max(gap, min(0.50 + 1e-4, free_width / 3))
-                    outside_offset = (gap + size) * (count - 1) / 2
-                    for side in offsets:
-                        pieces.append(self._pillar(f"Pillar_{len(pieces)}", center, side * outside_offset, size))
+                    size, centers = self.pillar_row_geometry(self.width, offsets)
+                    for lateral in centers:
+                        pieces.append(self._pillar(f"Pillar_{len(pieces)}", center, lateral, size))
         finish = self.length if self.level == RaceLevel.LEVEL1 else 0.0
         for i in range(2):
             for j in range(10):
