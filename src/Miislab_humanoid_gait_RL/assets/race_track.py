@@ -119,7 +119,7 @@ class RaceTrack:
         width = (3.5 if self.level == RaceLevel.LEVEL3 else 2.5) if width is None else width
         self.width = width
         self.pillar_shape = PillarShape.SQUARE
-        self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 50, RaceLevel.LEVEL3: 180}[self.level]
+        self.timeout = {RaceLevel.LEVEL1: 15, RaceLevel.LEVEL2: 50, RaceLevel.LEVEL3: 240}[self.level]
         if not all(math.isfinite(v) and v > 0 for v in (width, sprint_length, oval_length)):
             raise ValueError("Track dimensions must be finite and positive")
         if self.level == RaceLevel.LEVEL1:

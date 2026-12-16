@@ -185,12 +185,12 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     oval_length = 50.0
     # For Levels 1 and 2, zero selects a speed from the configured length and time budget.
     forward_speed = 0.0
-    level3_speed_randomization: bool = True
+    level3_speed_randomization: bool = False
     pillar_route_guidance: bool = True
     batch_track_clones: bool = True
     track_width_randomization: bool = True
     track_friction_randomization: bool = True
-    flat_ground_pushes: bool = True
+    flat_ground_pushes: bool = False
     torso_contact_threshold = 1.0
     rewards: RewardsCfg = RewardsCfg()
     numerics: NumericsCfg = NumericsCfg()

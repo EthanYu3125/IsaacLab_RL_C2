@@ -119,8 +119,9 @@ def test_push_road_mask_only_excludes_pillars_on_assigned_routes(level):
         ]
         stations += [(float(np.mean(bounds)), False) for bounds in track.pillar_section_bounds]
     for station, flat in stations:
-        travel = station if level == RaceLevel.LEVEL2 else track.length - station
-        race.gate.fill_(int(travel * len(race.gates) / track.length))
+        reverse_travel = station if level == RaceLevel.LEVEL2 else track.length - station
+        travel = torch.tensor([station, reverse_travel])
+        race.gate[:] = (travel * len(race.gates) / track.length).long()
         point = track.frame(station)[0]
         clockwise_point = point * [-1, 1] if level == RaceLevel.LEVEL2 else point
         xy = race.center.new_tensor(np.stack([point, clockwise_point]))

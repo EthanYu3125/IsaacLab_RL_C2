@@ -68,20 +68,20 @@ def test_pillar_route_sampling_is_seeded_and_reset_is_per_environment():
     torch.testing.assert_close(race.pillar_guidance.route_choices, after_reset)
 
 
-def test_guided_commands_use_both_routes_and_join_ordinary_commands():
+def test_guided_commands_follow_the_same_physical_path_in_both_directions():
     track = RaceTrack(RaceLevel.LEVEL3)
     guided = RaceProgress(track, 2, "cpu", pillar_route_guidance=True)
     ordinary = RaceProgress(track, 2, "cpu")
-    guided.pillar_guidance.route_choices[1] = 1
     first, last = track.pillar_section_bounds[0]
     entry = track.length - last - PILLAR_GUIDANCE_TRANSITION_M
     exit = track.length - first + PILLAR_GUIDANCE_TRANSITION_M
 
     def commands(race, station):
-        race.gate.fill_(math.floor(station / track.length * len(race.gates)))
+        travel = torch.tensor([track.length - station, station])
+        race.gate[:] = (travel / track.length * len(race.gates)).long()
         point, normal = track.frame(-station)
-        yaw = math.atan2(-normal[0], normal[1]) + math.pi
-        return race.commands(torch.tensor(point, dtype=torch.float32).expand(2, -1), torch.full((2,), yaw))
+        yaw = math.atan2(-normal[0], normal[1])
+        return race.commands(torch.tensor(point, dtype=torch.float32).expand(2, -1), torch.tensor([yaw, yaw + math.pi]))
 
     for station in (entry, exit):
         offset, slope, _ = guided.pillar_guidance.sample(torch.full((2,), station))
@@ -96,8 +96,9 @@ def test_guided_commands_use_both_routes_and_join_ordinary_commands():
     torch.testing.assert_close(cmd[:, 0], plain[:, 0])
     assert guided.pillar_guidance_active.all()
     assert not ordinary.pillar_guidance_active.any()
-    assert cmd[0, 1] > 0 and cmd[1, 1] < 0
-    assert cmd[0, 2] > plain[0, 2] and cmd[1, 2] < plain[1, 2]
+    assert cmd[0, 1] < 0 and cmd[1, 1] > 0
+    torch.testing.assert_close(cmd[0, 1], -cmd[1, 1], atol=3e-5, rtol=0)
+    assert cmd[0, 2] < plain[0, 2] and cmd[1, 2] > plain[1, 2]
 
     # An unsupported narrow lane falls back to the same ordinary commands.
     narrow = track.with_lane_width(0.5)

@@ -126,6 +126,9 @@ def test_runner_excludes_bad_samples_and_blocks_nan_gradients(tmp_path, monkeypa
     monkeypatch.setattr(Runner, "_component", Runner._component)
     finite_ppo.install_gait_ppo(Task)
     cfg = Runner.load_cfg_from_yaml(str(Path(finite_ppo.__file__).parent / "agents/skrl_ppo_cfg.yaml"))
+    assert cfg["agent"]["learning_epochs"] == 3
+    assert cfg["agent"]["learning_rate"] == 0.0003
+    assert cfg["agent"]["entropy_loss_scale"] == 0.0005
     cfg["agent"].update(rollouts=2, mini_batches=1, learning_epochs=1)
     cfg["agent"]["experiment"].update(directory=str(tmp_path), write_interval=2, checkpoint_interval=0)
     cfg["trainer"]["close_environment_at_exit"] = False

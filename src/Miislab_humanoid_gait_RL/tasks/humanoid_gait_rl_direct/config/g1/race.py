@@ -61,11 +61,8 @@ class RaceProgress:
         spawn_quat = self.center.new_tensor([0, 0, math.sin(yaw / 2), math.cos(yaw / 2)])
         self.spawn_quat = spawn_quat.expand(count, -1)
         if self.closed:
-            if self._level3:
-                self._route = torch.ones_like(self.gate)
-            else:
-                # The extra world on an odd-sized oval batch runs counterclockwise.
-                self._route = (torch.arange(count, device=device) >= (count + 1) // 2).long()
+            # The extra world on an odd-sized batch runs counterclockwise.
+            self._route = (torch.arange(count, device=device) >= (count + 1) // 2).long()
             self._prepare_lap_routes(gates)
             clockwise_yaw = math.pi - yaw if track.level.value == "LEVEL2" else yaw + math.pi
             clockwise_quat = self.center.new_tensor([0, 0, math.sin(clockwise_yaw / 2), math.cos(clockwise_yaw / 2)])
@@ -286,7 +283,12 @@ class RaceProgress:
             if self._level3:
                 speed, approaching = self._pillar_approach_speed(station)
             if self.pillar_guidance is not None:
-                offset, slope, active = self.pillar_guidance.sample(station)
+                clockwise = self._route == 1
+                clockwise_station = torch.where(clockwise, station, self.track.length - station)
+                offset, slope, active = self.pillar_guidance.sample(clockwise_station)
+                # Reversing the route flips both the lateral axis and the station axis.
+                # The two sign changes cancel for the lateral slope.
+                offset = torch.where(clockwise, offset, -offset)
                 self.pillar_guidance_active.copy_(active)
                 lateral_error = lateral_error + offset
                 # Follow the local path slope instead of aiming across successive pillar rows.

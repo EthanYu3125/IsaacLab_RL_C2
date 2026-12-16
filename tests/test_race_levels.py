@@ -14,7 +14,7 @@ from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race impor
 
 @pytest.mark.parametrize(
     ("level", "length", "timeout"),
-    [(RaceLevel.LEVEL1, 12.0, 15), (RaceLevel.LEVEL2, 63.0, 50), (RaceLevel.LEVEL3, 200.0, 180)],
+    [(RaceLevel.LEVEL1, 12.0, 15), (RaceLevel.LEVEL2, 63.0, 50), (RaceLevel.LEVEL3, 200.0, 240)],
 )
 def test_track_geometry_and_speed_budget(level, length, timeout):
     track = RaceTrack(level, sprint_length=12, oval_length=63)
@@ -52,9 +52,9 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
 def test_play_mode_shows_all_environments_and_enables_outcome_report():
     cfg = HumanoidGaitRlEnvCfg()
     cfg.scene.num_envs = 128
-    assert cfg.level3_speed_randomization
+    assert not cfg.level3_speed_randomization
     assert cfg.pillar_route_guidance
-    assert cfg.flat_ground_pushes
+    assert not cfg.flat_ground_pushes
     assert cfg.sim.default_visualizer_cfg.max_visible_envs == 1
     cfg.play_mode()
     assert not cfg.level3_speed_randomization
@@ -88,7 +88,7 @@ def test_level2_scales_the_previous_straight_and_capped_bend_speeds(speed):
 
 
 @pytest.mark.unit
-def test_level3_uses_fixed_terrain_speeds_on_the_clockwise_route():
+def test_level3_uses_fixed_terrain_speeds_in_both_directions():
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 2, "cpu")
     angle = np.unwrap(np.arctan2(*np.gradient(track.center, axis=0)[:, ::-1].T))
@@ -103,24 +103,25 @@ def test_level3_uses_fixed_terrain_speeds_on_the_clockwise_route():
     straight = round(track.raised_sections["Hill"].mean() / race.ds)
     for index in (pillar, bend, straight):
         fraction = station_fraction[index]
-        race.gate.fill_(math.ceil((1 - fraction) * len(race.gates)) - 1)
+        race.gate[:] = torch.tensor([math.ceil(s * len(race.gates)) - 1 for s in (fraction, 1 - fraction)])
         xy = torch.as_tensor(track.center[index], dtype=torch.float32).expand(2, -1)
-        yaw = torch.full((2,), angle[index] + math.pi)
+        yaw = torch.tensor([angle[index], angle[index] + math.pi])
         torch.testing.assert_close(race.commands(xy, yaw)[:, 0], race.speed[index].expand(2))
 
 
 @pytest.mark.parametrize("section", [0, 1, 2])
-def test_level3_reduces_speed_three_metres_before_each_clockwise_pillar_entrance(section):
+def test_level3_reduces_speed_three_metres_before_each_pillar_entrance(section):
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 2, "cpu")
     first, last = track.pillar_section_bounds[section]
 
     def command_at(distance):
-        station = last + distance
-        race.gate.fill_(math.floor((track.length - station) / track.length * len(race.gates)))
-        point, normal = track.frame(station)
-        xy = torch.as_tensor(point, dtype=torch.float32).expand(2, -1)
-        yaw = torch.full((2,), math.atan2(-normal[0], normal[1]) + math.pi)
+        stations = (first - distance, last + distance)
+        travel = (stations[0], track.length - stations[1])
+        race.gate[:] = torch.tensor([math.floor(s / track.length * len(race.gates)) for s in travel])
+        frames = [track.frame(s) for s in stations]
+        xy = torch.as_tensor(np.stack([point for point, _ in frames]), dtype=torch.float32)
+        yaw = torch.tensor([math.atan2(-n[0], n[1]) + i * math.pi for i, (_, n) in enumerate(frames)])
         return race.commands(xy, yaw)[:, 0]
 
     for distance, expected in ((3.01, 1.0), (2.25, 0.95), (1.5, 0.9), (-0.01, 0.8), (first - last - 0.05, 1.0)):
@@ -150,13 +151,13 @@ def test_stationary_timeout_uses_fixed_radius_and_resets_only_selected_worlds():
 
 @pytest.mark.unit
 @pytest.mark.parametrize("section", [0, 1, 2])
-def test_pillar_membership_and_progress_blend_use_clockwise_boundaries(section):
+def test_pillar_membership_and_progress_blend_in_both_directions(section):
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 2, "cpu")
     first, last = track.pillar_section_bounds[section]
 
     def sample(stations):
-        travel = track.length - torch.tensor(stations)
+        travel = torch.tensor([stations[0], track.length - stations[1]])
         race.gate[:] = (travel / track.length * len(race.gates)).floor().long()
         positions = [track.frame(s)[0] for s in stations]
         race.update(torch.as_tensor(np.stack(positions), dtype=torch.float32))
@@ -175,12 +176,12 @@ def test_pillar_membership_and_progress_blend_use_clockwise_boundaries(section):
 
 
 @pytest.mark.unit
-def test_level3_awards_each_section_and_pillar_row_on_the_clockwise_route():
+def test_level3_awards_each_section_and_pillar_row_in_both_directions():
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 2, "cpu")
     payouts = torch.zeros(3, 2, dtype=torch.long)
     for station in np.linspace(0.0, track.length, 1001):
-        xy = torch.as_tensor(track.frame(-station)[0], dtype=torch.float32).expand(2, -1)
+        xy = torch.as_tensor(np.stack([track.frame(s)[0] for s in (station, -station)]), dtype=torch.float32)
         race.update(xy)
         payouts += torch.stack((race.terrain_passes, race.pillar_passed, race.pillar_rows_passed))
     assert payouts.tolist() == [[7, 7], [3, 3], [11, 11]]
@@ -201,11 +202,10 @@ def test_level3_pass_requires_continuous_traversal_and_pays_once(interruption, k
     else:
         entry = track.pillar_sections[1][0][0]
         exit = entry + track.pillar_depth
-    entry, exit = track.length - exit, track.length - entry
 
     def sample(station, *, collision=False, fallen=False, offset=0.0):
         race.gate[:] = math.floor(station / track.length * len(race.gates))
-        point, normal = track.frame(-station)
+        point, normal = track.frame(station)
         race.update(
             torch.as_tensor((point + offset * normal)[None], dtype=torch.float32),
             torch.tensor([collision or fallen]),
@@ -451,13 +451,13 @@ def test_level3_speed_is_sampled_per_world_at_reset_and_fixed_for_the_episode():
         torch.testing.assert_close(first[:, 1:], expected[:, 1:])
 
         station = track.pillar_bounds[1] + 0.75
-        gate = math.floor((track.length - station) / track.length * len(nominal.gates))
-        nominal.gate.fill_(gate)
-        randomized.gate.fill_(gate)
+        travel = torch.where(nominal._route.bool(), track.length - station, station)
+        nominal.gate[:] = (travel / track.length * len(nominal.gates)).long()
+        randomized.gate.copy_(nominal.gate)
         point, normal = track.frame(station)
         approach_xy = torch.as_tensor(point + (track.width / 2 - 0.35) * normal, dtype=torch.float32)
         approach_xy = approach_xy.expand(count, -1)
-        approach_yaw = torch.full((count,), math.atan2(-normal[0], normal[1]) + math.pi)
+        approach_yaw = math.atan2(-normal[0], normal[1]) + nominal._route * math.pi
         approach = nominal.commands(approach_xy, approach_yaw)
         sampled_approach = randomized.commands(approach_xy, approach_yaw)
         assert (approach[:, 0] > 0).all()
@@ -539,9 +539,8 @@ def test_lap_sideways_commands_follow_the_assigned_centerline(level):
         opposite_point = point * mirror
         opposite_normal = -(normal * mirror)
     else:
-        point, normal = track.frame(-0.8)
-        normal = -normal
-        opposite_point, opposite_normal = point, normal
+        opposite_point, opposite_normal = track.frame(-0.8)
+        opposite_normal = -opposite_normal
     centers = torch.as_tensor(np.stack((point, opposite_point)), dtype=torch.float32)
     left = torch.as_tensor(np.stack((normal, opposite_normal)), dtype=torch.float32)
     yaw = torch.atan2(-left[:, 0], left[:, 1])
@@ -567,8 +566,11 @@ def test_centerline_commands_use_full_offset_at_different_lane_widths():
 def test_lap_turns_along_a_bend_and_corrects_lateral_offsets(level):
     track = RaceTrack(level)
     race = RaceProgress(track, 2, "cpu")
-    station = 0.25 * track.length if level == RaceLevel.LEVEL2 else track.length - np.mean(track.surface_bends[1])
-    stations = torch.full((2,), station)
+    if level == RaceLevel.LEVEL2:
+        stations = torch.full((2,), 0.25 * track.length)
+    else:
+        station = np.mean(track.surface_bends[1])
+        stations = torch.tensor([station, track.length - station], dtype=torch.float32)
     race.gate.copy_((stations / track.length * len(race.gates)).floor().long())
     indices = (stations / race.ds).round().long()
     centers = race._route_centers[race._route, indices]
@@ -586,7 +588,7 @@ def test_lap_turns_along_a_bend_and_corrects_lateral_offsets(level):
 def test_no_lateral_correction_between_bend_samples_on_the_centerline():
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 1, "cpu")
-    station = track.length - np.mean(track.surface_bends[1])
+    station = np.mean(track.surface_bends[1])
     race.gate.fill_(math.floor(station / track.length * len(race.gates)))
     index = round(station / race.ds)
     before = race._route_centers[race._route, index - 1]
@@ -644,14 +646,15 @@ def test_level2_opposite_laps_have_matching_progress_and_mirrored_commands():
 
 @pytest.mark.unit
 @pytest.mark.parametrize("count", [1, 4, 5])
-def test_level3_assigns_clockwise_direction_to_every_environment(count):
+def test_level3_splits_directions_by_environment_index(count):
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, count, "cpu")
     _, normal = track.frame(0)
     yaw = 2 * torch.atan2(race.spawn_quat[:, 2], race.spawn_quat[:, 3])
     heading = torch.stack([yaw.cos(), yaw.sin()], dim=1)
-    expected = torch.tensor([-normal[1], normal[0]], dtype=torch.float32)
-    torch.testing.assert_close(heading, expected.expand(count, -1))
+    signs = torch.tensor([1.0] * ((count + 1) // 2) + [-1.0] * (count // 2))
+    expected = signs[:, None] * torch.tensor([normal[1], -normal[0]], dtype=torch.float32)
+    torch.testing.assert_close(heading, expected)
     start_tangent = race.course_tangent.clone()
     assert ((heading * start_tangent).sum(dim=1) > 0.99).all()
     race.course_tangent[-1].zero_()
@@ -663,16 +666,18 @@ def test_level3_assigns_clockwise_direction_to_every_environment(count):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("count", [1, 4])
-def test_level3_clockwise_environments_follow_the_asymmetric_track_and_finish(count):
+def test_level3_both_directions_follow_the_asymmetric_track_and_finish(count):
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, count, "cpu")
     credited = torch.zeros(count)
     finishes = torch.zeros(count, dtype=torch.long)
     saw_turn = torch.zeros(count, dtype=torch.bool)
+    signs = np.array([1.0] * ((count + 1) // 2) + [-1.0] * (count // 2))
     for station in np.linspace(0.1, track.length + 0.1, 450):
-        point, normal = track.frame(-station)
-        xy = torch.as_tensor(point, dtype=torch.float32).expand(count, -1)
-        tangent = torch.tensor([-normal[1], normal[0]], dtype=torch.float32).expand(count, -1)
+        frames = np.array([track.frame(sign * station) for sign in signs])
+        xy = torch.as_tensor(frames[:, 0], dtype=torch.float32)
+        normals = frames[:, 1]
+        tangent = torch.as_tensor(signs[:, None] * np.stack((normals[:, 1], -normals[:, 0]), 1), dtype=torch.float32)
         finishes += race.update(xy)
         credited += race.forward_progress
         yaw = torch.atan2(tangent[:, 1], tangent[:, 0])
@@ -686,21 +691,20 @@ def test_level3_clockwise_environments_follow_the_asymmetric_track_and_finish(co
 
     race.reset(torch.arange(count))
     for station in (-0.1, -1.0, 0.1, track.length - 2.0, 0.1):
-        point = torch.as_tensor(track.frame(-station)[0], dtype=torch.float32)
-        assert not race.update(point.expand(count, -1)).any()
+        xy = torch.as_tensor(np.stack([track.frame(sign * station)[0] for sign in signs]), dtype=torch.float32)
+        assert not race.update(xy).any()
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
 def test_ordered_lap_and_independent_reset(level):
     track = RaceTrack(level)
-    direction = -1 if level == RaceLevel.LEVEL3 else 1
     race = RaceProgress(track, 2, "cpu")
     assert not race.update(torch.zeros(2, 2)).any()
     # World 1 remains at start as world 0 completes a full lap.
     results = []
     distance = torch.zeros(2)
     for s in np.arange(0.10, track.length + 0.2, 0.1):
-        xy = np.stack([track.frame(direction * s)[0], np.zeros(2)])
+        xy = np.stack([track.frame(s)[0], np.zeros(2)])
         results.append(race.update(torch.tensor(xy, dtype=torch.float32)).clone())
         distance += race.forward_progress
     result = torch.stack(results)
@@ -710,13 +714,12 @@ def test_ordered_lap_and_independent_reset(level):
     assert race.gate.tolist() == [0, 0]
     # Crossing the start stripe backwards or jumping to the last gate cannot finish.
     for s in (-0.1, -1.0, 0.1, track.length - 2.0, 0.1):
-        assert not race.update(torch.tensor([track.frame(direction * s)[0].tolist()] * 2)).any()
+        assert not race.update(torch.tensor([track.frame(s)[0].tolist()] * 2)).any()
 
 
 @pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
 def test_circuit_progress_does_not_credit_backtracking_or_reentry(level):
     track = RaceTrack(level)
-    direction = -1 if level == RaceLevel.LEVEL3 else 1
     race = RaceProgress(track, 1, "cpu")
     for station, lateral, failed, expected in (
         (0.4, 0.0, False, 0.4),
@@ -728,7 +731,7 @@ def test_circuit_progress_does_not_credit_backtracking_or_reentry(level):
         (1.2, 0.0, True, 0.0),
         (1.4, 0.0, False, 0.2),
     ):
-        point, normal = track.frame(direction * station)
+        point, normal = track.frame(station)
         xy = torch.as_tensor(point + lateral * normal, dtype=torch.float32)[None]
         assert not race.update(xy, torch.tensor([failed])).item()
         assert race.forward_progress.item() == pytest.approx(expected, abs=0.01)
@@ -740,7 +743,7 @@ def test_obstacles_and_friction_are_in_collision_asset(shape):
     cfg = HumanoidGaitRlEnvCfg()
     cfg.play_mode()
     cfg.configure_race(track)
-    assert cfg.episode_length_s == 180
+    assert cfg.episode_length_s == 240
     assert cfg.scene.pillar_contact.filter_shape_prim_expr == ["{ENV_REGEX_NS}/RaceTrack/Pillar_.*"]
     assert cfg.scene.pillar_contact.prim_path == cfg.scene.fence_contact.prim_path
     stage = Usd.Stage.Open(track.usd_path())
