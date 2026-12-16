@@ -5,7 +5,7 @@ task=Miislab-Humanoid-Gait-Rl-G1-Direct-v1
 source_pt="${SOURCE_PT:-logs/skrl/humanoid_gait_rl_g1/2026-12-15_22-39-09_ppo_torch/checkpoints/best_agent.pt}"
 sha=06c814070684600770b6fa1fe4a5e54d176e86a496c567ec3c688f0ef621646c
 recovery=(
-  env.race_level=LEVEL2 env.forward_speed=1.2
+  env.race_level=LEVEL3 env.forward_speed=1.2
   env.rewards.bicycle_training=true env.rewards.recovery_training=true
   env.rewards.pedal_b2=false env.rewards.startup_training=true
   env.rewards.base_height=1.5 env.rewards.upright=1.0
@@ -22,7 +22,7 @@ case "${1:-}" in
   smoke|train)
     verify_source
     git rev-parse HEAD
-    iterations=5000
+    iterations=10000
     if [[ $1 == smoke ]]; then iterations=100; fi
     uv run isaaclab train --rl_library skrl --task "$task" --viz none \
       --num_envs 512 --seed 42 --max_iterations "$iterations" --checkpoint "$source_pt" \
