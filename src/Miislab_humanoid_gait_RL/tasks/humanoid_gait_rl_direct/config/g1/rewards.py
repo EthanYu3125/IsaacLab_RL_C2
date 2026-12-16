@@ -65,7 +65,7 @@ class RewardsCfg:
     recovery_launch = 2.0
     recovery_landing = 3.0
     recovery_impact = -1.0
-    pedal_b2 = False  # LEVEL1 only. scripts/b2.sh enables this explicitly.
+    pedal_b2 = False  # LEVEL1 only. Keep disabled for LEVEL3.
     pedal_quarter = 0.2
     pedal_half = 0.3
     pedal_three_quarters = 0.5

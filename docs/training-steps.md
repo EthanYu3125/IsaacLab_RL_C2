@@ -10,43 +10,43 @@
 
 C 階段分開記錄受推未倒、跌倒後成功續跑及跌倒後未恢復的次數。若沒有跌倒樣本，另提高推擠強度測試起身能力。定時推擠尚待實作。
 
-## A、B 基準回放
+## A｜從 22:39 模型續訓，穿過柱林
 
-`RewardsCfg` 採用 22:39 的獎勵參數，僅關閉限 LEVEL1 使用的 `pedal_b2`。訓練時須指定 `env.race_level=LEVEL3`。以下指令預設使用自動速度。
+在訓練伺服器的專案根目錄用 Bash 執行。所有已確定的獎勵權重與開關直接寫入 `config/g1/rewards.py` 的 `RewardsCfg`，訓練與回放共用同一份設定。`pedal_b2` 僅適用 LEVEL1，保持關閉。
 
-```bash
-bash scripts/recovery.sh l3
-bash scripts/recovery.sh l3 path/to/candidate.pt
-```
-
-## 附錄｜舊版 LEVEL2 仰躺起身實驗
-
-以下保留舊實驗的重現步驟。這組指令只用於 LEVEL2 起身練習與對照回放。
-
-在訓練伺服器專案根目錄執行。腳本預設讀取 `logs/skrl/humanoid_gait_rl_g1/2026-12-15_22-39-09_ppo_torch/checkpoints/best_agent.pt`。若伺服器位置不同，以 SOURCE_PT 指定同檔。訓練前核對 SHA-256。新紀錄使用獨立的訓練輸出目錄。
+以下使用伺服器的模型路徑。若使用本機紀錄，將 `logs/skrl/humanoid_gait_rl_g1/` 改為 `logs/`。
 
 ```bash
-bash scripts/recovery.sh smoke
+uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
+  --viz none --num_envs 512 --seed 42 --max_iterations 5000 \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-15_22-39-09_ppo_torch/checkpoints/best_agent.pt \
+  env.race_level=LEVEL3
 ```
 
-100 次更新後核對載入的是 best_agent.pt、fallen_fraction 為 0.75、首批仰躺姿勢無穿地、回饋無 NaN。正式訓練從同一基準續訓 5000 次，512 個環境，seed 42。
+首次試跑可將 `--max_iterations` 改為 `100`。確認成功載入模型且獎勵沒有 NaN 後，再從原模型正式續訓。
+
+## A、B｜回放驗收
+
+每階段訓練後執行，依提示貼上該次訓練輸出的 `checkpoints/best_agent.pt` 路徑。A 記錄柱林通過率，B 記錄完賽率與完賽時間。
 
 ```bash
-bash scripts/recovery.sh train
+read -r -p '回放模型路徑 ' model
+uv run isaaclab play --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
+  --visualizer newton_gl --num_envs 1 --seed 42 --checkpoint "$model" \
+  env.race_level=LEVEL3
 ```
 
-### 驗收
+## B｜從通過 A 驗收的模型續訓，完成 LEVEL3
 
-先以原模型測基準，再用相同命令加上候選檔案。rise 固定仰躺，l2、l3 正常起跑且不啟用起身練習。兩關預設自動速度，若原回放有指定速度，請在兩次對照都設定相同的 SPEED。
+A、B 都使用完整 LEVEL3 賽道與相同獎勵。B 更換起始模型，驗收範圍延伸到終點。
 
 ```bash
-read -r -p '起身候選模型路徑 ' candidate
-for mode in rise l2 l3; do
-  bash scripts/recovery.sh "$mode"
-  bash scripts/recovery.sh "$mode" "$candidate"
-done
+read -r -p '通過 A 驗收的模型路徑 ' model_a
+uv run isaaclab train --rl_library skrl --task Miislab-Humanoid-Gait-Rl-G1-Direct-v1 \
+  --viz none --num_envs 512 --seed 42 --max_iterations 5000 \
+  --checkpoint "$model_a" env.race_level=LEVEL3
 ```
 
-- rise 每組 20 回合。逐回合查看 recovery 的 pushed、launched、landed、stood、resumed。仰躺後 0.3 秒內不計推蹬。腳部支撐並上升後 0.6 秒內骨盆抬高 16 cm 計彈起，不要求完全離地。足部支撐、骨盆高至少 60 cm、直立投影至少 0.85、垂直速率低於 0.5 m/s 連續 0.2 秒計落地，連續 2 秒計站穩。接著保持直立沿起跑軸前進 1 m 計續行。
-- 訓練時約 75% 仰躺、25% 站立。Metrics/recovery_* 依仰躺子集統計，沒有仰躺樣本的重設批次不納入驗收。監看 recovery_trials。側面回放另記二次摔倒及是否確實用腳推地。
-- l2、l3 各記 20 回合的完賽、時間、柱林通過及首次跌倒位置。確認起身改善且跑步未退步才考慮選用新模型。保留 SHA、命令、設定、事件檔與逐回合紀錄。
+## C｜定時隨機推擠
+
+待環境支援定時隨機推擠後，從通過 B 驗收的模型續訓。目前上述指令均不會觸發推擠。
