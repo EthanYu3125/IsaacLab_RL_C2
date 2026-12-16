@@ -6,6 +6,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import yaml
+
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
 from isaaclab.envs import DirectRLEnvCfg
@@ -32,7 +36,7 @@ from isaaclab_assets import G1_MINIMAL_CFG
 from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 
-from .rewards import RewardsCfg
+from .rewards import C1Training, RewardsCfg
 
 
 @configclass
@@ -160,3 +164,26 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
                 filter_shape_prim_expr=["{ENV_REGEX_NS}/RaceTrack/Fence_.*"],
                 history_length=1,
             )
+
+
+def c1_env_cfg() -> HumanoidGaitRlEnvCfg:
+    """C.1 defaults are applied before Isaac Lab processes CLI overrides."""
+    cfg = HumanoidGaitRlEnvCfg()
+    cfg.race_level = RaceLevel.LEVEL3
+    cfg.forward_speed = C1Training.forward_speed
+    cfg.scene.num_envs = C1Training.num_envs
+    cfg.seed = C1Training.seed
+    return cfg
+
+
+def c1_skrl_cfg() -> dict:
+    """Reuse the original G1 network and PPO settings, changing only C.1 run parameters."""
+    path = Path(__file__).parent / "agents" / "skrl_ppo_cfg.yaml"
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    cfg["seed"] = C1Training.seed
+    agent = cfg["agent"]
+    agent["learning_rate"] = C1Training.learning_rate
+    agent["experiment"]["checkpoint_interval"] = C1Training.checkpoint_interval
+    agent["experiment"]["write_interval"] = C1Training.write_interval
+    cfg["trainer"]["timesteps"] = C1Training.iterations * agent["rollouts"]
+    return cfg

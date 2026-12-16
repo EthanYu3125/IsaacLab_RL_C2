@@ -20,6 +20,12 @@ def test_task_registrations():
             ),
             "default_agent": "skrl",
         },
+        "Miislab-G1-C1-Direct-v1": {
+            "entry_point": "Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env:HumanoidGaitRlEnv",
+            "env_cfg_entry_point": "Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env_cfg:c1_env_cfg",
+            "skrl_cfg_entry_point": "Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env_cfg:c1_skrl_cfg",
+            "default_agent": "skrl",
+        },
     }
 
     for task_id, expected_values in expected.items():
@@ -28,3 +34,25 @@ def test_task_registrations():
         assert spec.kwargs["env_cfg_entry_point"] == expected_values["env_cfg_entry_point"]
         if "default_agent" in expected_values:
             assert spec.kwargs["default_agent"] == expected_values["default_agent"]
+        if "skrl_cfg_entry_point" in expected_values:
+            assert spec.kwargs["skrl_cfg_entry_point"] == expected_values["skrl_cfg_entry_point"]
+
+
+def test_c1_training_defaults():
+    from isaaclab_tasks.utils.parse_cfg import load_cfg_from_registry
+
+    from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import C1Training
+
+    task = "Miislab-G1-C1-Direct-v1"
+    env = load_cfg_from_registry(task, "env_cfg_entry_point")
+    ppo = load_cfg_from_registry(task, "skrl_cfg_entry_point")
+    assert env.race_level.name == "LEVEL3"
+    assert env.scene.num_envs == C1Training.num_envs
+    assert env.forward_speed == C1Training.forward_speed
+    assert env.seed == ppo["seed"] == C1Training.seed
+    assert ppo["agent"]["learning_rate"] == C1Training.learning_rate
+    assert ppo["trainer"]["timesteps"] == C1Training.iterations * ppo["agent"]["rollouts"]
+    assert ppo["agent"]["experiment"]["checkpoint_interval"] == C1Training.checkpoint_interval
+    assert ppo["agent"]["experiment"]["write_interval"] == C1Training.write_interval
+    for name in ("policy", "value"):
+        assert ppo["models"][name]["network"][0]["layers"] == [512, 256, 128]

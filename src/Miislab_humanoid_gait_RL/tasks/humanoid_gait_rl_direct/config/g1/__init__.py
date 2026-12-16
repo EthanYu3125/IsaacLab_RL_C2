@@ -22,3 +22,15 @@ gym.register(
         "skrl_cfg_entry_point": f"{agents.__name__}:skrl_ppo_cfg.yaml",
     },
 )
+
+# Keep the original task's defaults available for earlier experiments.
+gym.register(
+    id="Miislab-G1-C1-Direct-v1",
+    entry_point=f"{__name__}.env:HumanoidGaitRlEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.env_cfg:c1_env_cfg",
+        "default_agent": "skrl",
+        "skrl_cfg_entry_point": f"{__name__}.env_cfg:c1_skrl_cfg",
+    },
+)

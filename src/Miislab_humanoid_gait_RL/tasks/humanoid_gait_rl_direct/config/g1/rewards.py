@@ -10,7 +10,7 @@ by the weight of the same name in :class:`RewardsCfg` and by ``step_dt``, then s
 
 Edit only the blocks framed by ``TODO: EDIT BELOW`` and ``TODO: END``.
 
-The default terms and weights follow Isaac Lab's G1 rough-terrain velocity task.
+The C.1 task uses C1Training for run defaults and RewardsCfg for reward parameters.
 """
 
 from __future__ import annotations
@@ -26,20 +26,40 @@ if TYPE_CHECKING:
     from .env import HumanoidGaitRlEnv
 
 
+# ==================== TODO: EDIT BELOW (C.1 training defaults) ====================
+class C1Training:
+    """Miislab-G1-C1-Direct-v1 專用。環境與 PPO 設定共用這組預設值。"""
+
+    num_envs = 512
+    seed = 42
+    forward_speed = 1.0  # m/s 巡航提示，柱林、彎道與偏航時仍由賽道降速。
+    iterations = 5000  # 正式更新次數。短訓用 --max_iterations 300 覆寫。
+    learning_rate = 0.0001  # 續訓後查看 Learning / Learning rate，optimizer 與 KLAdaptiveLR 會改變實際值。
+    checkpoint_interval = 1200  # 單位為環境步數。每 50 次 PPO 更新存一次，方便找回退化前的模型。
+    write_interval = 240  # 每 10 次 PPO 更新記錄一次 TensorBoard。
+
+
+# ==================== TODO: END ====================
+
+
 @configclass
 class RewardsCfg:
     """Reward weights, one per term name returned by :func:`compute_rewards`, and the term parameters."""
 
     # ==================== TODO: EDIT BELOW (reward weights and parameters) ====================
-    # weights: positive encourages the behavior, negative penalizes it, zero disables the term
-    termination = -200.0
+    # C.1 追蹤方式：先看 Metrics/drill_*（起身專練），再看 Metrics/recovery_*（自然跌倒）。
+    # 先確認 trials > 0。兩組長度不同，請分別比較；Episode_Reward/<名稱> 為加權後的回饋。
+    # 一般項目每步乘 step_dt = 0.02 s，事件和進度項已在計算時除以 step_dt。
+
+    # 跌倒重設組維持 W1 的步態。正常行走時不放寬關節限制。
+    termination = -200.0  # 重設時單次扣 4 分。另兩組使用下方 fallen_time。
     track_lin_vel_xy_exp = 1.5
     track_ang_vel_z_exp = 1.0
     ang_vel_xy_l2 = -0.05
     flat_orientation_l2 = -1.0
     dof_torques_l2 = -1.5e-7
     dof_acc_l2 = -1.25e-7
-    action_rate_l2 = -0.003
+    action_rate_l2 = -0.003  # 觀察起步抖動、推蹬幅度及動作變化成本；倒地另乘 fallen_action_scale。
     dof_pos_limits = -0.3
     joint_deviation_hip = -0.1
     joint_deviation_arms = -0.05
@@ -52,44 +72,57 @@ class RewardsCfg:
     sprint_lateral = -1.0
     sprint_heading = -1.0
     pillar_proximity = 0.0
-    level3_forward_speed = 1.0
-    speed_multiplier = 1.3  # LEVEL3 reward target only
-    level3_speed_cap = 4.5  # W1 fallback. Calibrate from agent_6000 replay before training.
-    level3_overspeed = -1.0
+
+    # C.1 重點一：保留 W1 速度。比較 first_finish_s、lane_speed_mps、柱林通過率與回放 peak_mps。
+    level3_forward_speed = 1.0  # 未降速且在賽道內才給分，達追蹤目標後停止加分。
+    speed_multiplier = 1.3  # 只放大巡航追蹤目標；柱林、彎道降速時保持原提示。
+    level3_speed_cap = 4.5  # m/s，暫沿用 W1 設定。待 agent_6000.pt 正常完賽後，以實測峰值更新此處。
+    level3_overspeed = -1.0  # 超出上限的速度差平方。看 Episode_Reward/level3_overspeed，並檢查是否滑倒。
 
     startup_training = True
-    base_height = 1.5
-    upright = 1.0
+    base_height = 1.5  # 看高度分是否隨起身改善。僅骨盆朝上但高度偏低時，檢查是否坐在地上。
+    upright = 1.0  # 倒地恢復時停發，改用 recovery_upright_progress。
     hip_pitch_excess = 0.0
 
     bicycle_training = True
-    recovery_training = False
+    recovery_training = False  # 僅供 LEVEL2 仰躺練習。LEVEL3 的 C.1 恢復流程獨立啟用。
     fallen_fraction = 1.0
     recovery_launch = 2.0
     recovery_landing = 3.0
     recovery_impact = -1.0
-    pedal_b2 = False
+    pedal_b2 = False  # LEVEL3 建立場景時由 level3_pedal_b2 決定。
     level3_pedal_b2 = True
-    level3_reset_on_fall = False  # True forces A.1 for all worlds.
-    level3_gait_fraction = 0.60
-    level3_drill_fraction = 0.20
-    level3_drill_seconds = 8.0
-    level3_drill_replay = False
-    recovery_settle_s = 0.30
-    recovery_upright_progress = 3.0
-    recovery_feet_under_base = 2.0
-    recovery_push_progress = 2.0
-    recovery_height_35 = 2.0
+
+    # C.1 分組：其餘環境正常起步，跌倒後不中止。專練與自然跌倒分開看 down_seconds。
+    level3_reset_on_fall = False  # True 會讓全部環境跌倒即重設，停用起身專練。
+    level3_gait_fraction = 0.60  # 512 個環境中 307 個保留跑步訓練。
+    level3_drill_fraction = 0.20  # 102 個隨機倒地開局，剩餘 103 個練習自然跌倒。
+    level3_drill_seconds = 8.0  # 專練每回合秒數。檢查是否剛站起就超時。
+    level3_drill_replay = False  # 單環境回放預設正常起跑，True 可單獨驗收倒地姿態。
+
+    # C.1 重點二：若 pushed 很高但 height_35 很低，先檢查碰撞反彈與腳掌位置。
+    recovery_settle_s = 0.30  # 等待初始碰撞後再建立進度基準。
+    recovery_upright_progress = 3.0  # 直立投影創新高才給分；觀察能否從側躺翻正。
+    recovery_feet_under_base = 2.0  # 接地腳靠近骨盆正下方才有進度，觀察收腿後能否支撐。
+    recovery_push = 0.5  # 首次支撐上推事件。pushed 只代表觸發，需搭配高度與 stood。
+    recovery_lift = 3.0  # 每公尺支撐抬升進度，只計新高度，上限 0.72 m。
+    recovery_push_progress = 2.0  # 有效推蹬抬升的額外每公尺分數，觀察第二次嘗試能否突破前次高度。
+
+    # C.1 重點三：依序比較 height_35、height_45、height_55、stood 和 resumed，找出卡住的階段。
+    recovery_height_35 = 2.0  # 以下三個高度事件單位為 cm，每個門檻每回合至多一次。
     recovery_height_45 = 3.0
     recovery_height_55 = 4.0
-    level3_recovery_stand = 8.0
-    level3_recovery_resume = 10.0
-    fallen_action_scale = 0.10
-    fallen_motion_scale = 0.20
-    recovery_push = 0.5
-    level3_stand_seconds = 0.5
-    level3_resume_m = 1.0
-    fallen_time = -4.0  # A.2 reward per second, integrated by _get_rewards.
+    level3_recovery_stand = 8.0  # 首次站穩。若達 55 cm 卻站不穩，回放檢查支撐和二次跌倒。
+    level3_recovery_resume = 10.0  # 站穩後沿賽道續行；比較 resumed 與 stood 的差距。
+    level3_stand_seconds = 0.5  # 站穩須連續達標的秒數。
+    level3_resume_m = 1.0  # 沿站起時賽道切線的淨前進距離。
+
+    # C.1 重點四：若倒地時間長，區分靜止與無效掙扎；不要只增加時間懲罰。
+    fallen_action_scale = 0.10  # 倒地動作變化有效權重 -0.0003，觀察抖動及推蹬意願。
+    fallen_motion_scale = 0.20  # 作用於關節加速度、身體角速度、髖與軀幹偏移；保留關節軟限。
+    fallen_time = -4.0  # 每倒地一秒扣 4 分，恢復後停扣。
+
+    # W1 步態對照：看 Metrics/pedal_pairs_per_s、左右圈速與回放，避免起身改善卻喪失踩踏。
     pedal_quarter = 0.2
     pedal_half = 0.3
     pedal_three_quarters = 0.5
@@ -105,9 +138,8 @@ class RewardsCfg:
     pedal_reverse = -0.5
     pedal_turn = 1.5
     pedal_push = 0.6
-    recovery_lift = 3.0
-    recovery_stand = 6.0
-    recovery_resume = 8.0
+    recovery_stand = 6.0  # LEVEL1/2 舊項目。C.1 請調整 level3_recovery_stand。
+    recovery_resume = 8.0  # C.1 請調整 level3_recovery_resume。
 
     round_hip_motion = 0.0
     round_hip_phase = 0.0
