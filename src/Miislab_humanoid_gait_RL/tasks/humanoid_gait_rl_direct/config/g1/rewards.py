@@ -67,7 +67,7 @@ class RewardsCfg:
     recovery_impact = -1.0
     pedal_b2 = False
     level3_pedal_b2 = True
-    level3_reset_on_fall = True  # A.1 resets immediately. A.2 continues while fallen.
+    level3_reset_on_fall = False  # A.1 resets immediately. A.2 continues while fallen.
     fallen_time = -4.0  # A.2 reward per second, integrated by _get_rewards.
     pedal_quarter = 0.2
     pedal_half = 0.3

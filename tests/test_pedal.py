@@ -44,7 +44,7 @@ def test_level3_falls_and_recovery():
     cfg = RewardsCfg()
     height = torch.tensor([0.74, 0.44, 0.74, 0.45])
     up = torch.tensor([1.0, 1.0, 0.49, 0.5])
-    down, failed = level3_fall_masks(height, up, cfg.level3_reset_on_fall)
+    down, failed = level3_fall_masks(height, up, True)
     assert down.tolist() == [False, True, True, False]
     assert torch.equal(down, failed)
     down, failed = level3_fall_masks(height, up, False)
