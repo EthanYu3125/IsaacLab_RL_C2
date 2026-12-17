@@ -124,7 +124,7 @@ class RewardsCfg:
 
     # 共用 C.1 的 PPO、速度、觀測與動作。0 保留 C.1，1 練蹲起，2 混入倒地，3 加入推擠。
     c2_stage = 0
-    # cc 至 cg 各自載入 C.2.2 平衡優先設定。base 保留原有 CLI 設定。
+    # cc 至 ch 各自載入 C.2.2 平衡優先設定。base 保留原有 CLI 設定。
     c_variant = "base"
     # C.c 僅調整柱林區域的訓練回饋，保留觀測中的比賽速度提示。
     cc_brake_start_m = 2.0  # 骨盆至最近柱體外框距離，開始逐步降低獎勵目標。
@@ -153,6 +153,17 @@ class RewardsCfg:
     cg_backward = -8.0  # 只在足部承重且軀幹離地時漸增。觀察 cg_rise_p95_s、cg_timeout_over_10s。
     cg_start_height = 0.45  # 骨盆離地低於此值可自由後移，到 c2_stand_height (0.60 m) 才全額。
     cg_start_up = 0.50  # 機身直立度低時也放寬，到 c2_dynamic_up (0.80) 才全額。
+    # C.h 從 C.3 加訓，只改倒地開局分布，保留原起身權重，不啟用 C.f／C.g 的倒退扣分。
+    ch_drill_fraction = 0.3125  # 128 個專練中取 40 個，保留牆邊蜷腿、蹲起及一般倒地。
+    ch_side_share = 0.80  # 左右扭腰各 16 個，正面朝下 8 個。分別比較 stood、resumed、refell_2s。
+    ch_pitch_deg = 105.0  # 骨盆繞自身 Y 軸前俯，臀部向上，胸端略低於骨盆。
+    ch_height_m = 0.22  # 骨盆相對路面高度，與下列髖膝角一起依 G1 軀幹和腳底碰撞外框設定。
+    ch_hip_rad = -2.05  # 深屈髖，讓雙腳靠近臀部，仍保留伸腿翻身空間。
+    ch_hip_roll_rad = 1.00  # 左右髖對稱外展，避免收腿後膝部穿地。
+    ch_knee_rad = 2.34  # 深屈膝，初始每側踝至同側髖關節約 16 cm。只設定開局，不鎖住雙腳。
+    ch_twist_min_deg = 60.0  # torso_joint 相對骨盆扭轉，左右鏡像取樣。
+    ch_twist_max_deg = 90.0
+    ch_front_deg = 10.0  # 正面組取 ±10°，避免只記住固定角度。
     c2_drill_fraction = 0.30  # 512 中 307 跑步、154 專練、51 自然跌倒。先看兩組 stood、resumed。
     c2_squat_fraction = 0.20  # C.2.1 深蹲佔全部環境的比例，其餘專練為前後傾半蹲。
     # C.2.2／3 固定分組。512 個環境中 307 跑步、77 自然跌倒、51 蹲起、77 倒地。
@@ -267,11 +278,11 @@ def startup_failed(height, up):
 
 def configure_c2(cfg):
     """Resolve the selected curriculum after CLI overrides, before world creation."""
-    if cfg.c_variant not in ("base", "cc", "cd", "ce", "cf", "cg"):
-        raise ValueError("c_variant must be base, cc, cd, ce, cf or cg")
+    if cfg.c_variant not in ("base", "cc", "cd", "ce", "cf", "cg", "ch"):
+        raise ValueError("c_variant must be base, cc, cd, ce, cf, cg or ch")
     if cfg.c_variant != "base":
         if cfg.c2_stage not in (0, 2):
-            raise ValueError("C.c through C.g require the C.2.2 baseline without pushes")
+            raise ValueError("C.c through C.h require the C.2.2 baseline without pushes")
         cfg.c2_stage = 2
         cfg.c2_balance_first = True
     if cfg.c_variant == "cc" and not (0 < cfg.cc_clearance_m <= cfg.cc_brake_full_m < cfg.cc_brake_start_m
@@ -288,6 +299,13 @@ def configure_c2(cfg):
     if cfg.c_variant == "cg" and not (0 <= cfg.cg_start_height < cfg.c2_stand_height
                                       and 0 <= cfg.cg_start_up < cfg.c2_dynamic_up):
         raise ValueError("Invalid C.g height or upright range")
+    if cfg.c_variant == "ch" and not (
+        0 < cfg.ch_drill_fraction <= cfg.c2_floor_share * (1 - cfg.c2_curl_share)
+        and 0.5 < cfg.ch_side_share < 1 and 0 <= cfg.ch_front_deg < cfg.ch_twist_min_deg < cfg.ch_twist_max_deg < 150
+        and 90 < cfg.ch_pitch_deg < 135 and 0 < cfg.ch_height_m < 0.45
+        and -2.34 <= cfg.ch_hip_rad <= 0 and 0 <= cfg.ch_hip_roll_rad <= 2.52 and 0 <= cfg.ch_knee_rad <= 2.54
+    ):
+        raise ValueError("Invalid C.h prone drill fractions, height or joint angles")
     if cfg.c2_balance_first and cfg.c2_stage != 2:
         raise ValueError("c2_balance_first requires c2_stage=2")
     if cfg.c2_stage == 0:

@@ -9,7 +9,8 @@ import torch
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import (
     HumanoidGaitRlEnv, PedalState, check_finite_batch, describe_pre_physics, handle_invalid_reward, place_drill_starts,
-    CURL, invalid_batch_limit, place_curl_starts, place_squat_starts, randomize_floor_yaw, sample_drill_kinds,
+    CH_FRONT, CH_LEFT, CH_RIGHT, CURL, invalid_batch_limit, place_curl_starts, place_prone_starts, place_squat_starts,
+    randomize_floor_yaw, sample_drill_kinds,
     variant_metrics,
 )
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
@@ -295,6 +296,11 @@ def make_c2(stage=1, balance_first=False, variant="base"):
     env._mass_properties = (torch.zeros(2, 3), torch.tensor([0.5, 0.5]))
     data = env._robot.data
     data.body_quat_w = NS(torch=data.root_quat_w.torch[:, None].expand(-1, 2, -1))
+    if variant == "ch":
+        env._hip_pitch_body_ids = [2, 3]
+        data.body_pos_w.torch = torch.zeros(2, 4, 3)
+        data.body_quat_w.torch = data.root_quat_w.torch[:, None].expand(-1, 4, -1)
+        env._mass_properties = (torch.zeros(4, 3), torch.tensor([0.5, 0.5, 0., 0.]))
     data.root_lin_vel_w.torch.zero_()
     env._commands[:, 0] = 1.0
     forces = torch.zeros(2, 3, 3, 3)
@@ -304,7 +310,7 @@ def make_c2(stage=1, balance_first=False, variant="base"):
 
 
 def test_variants_select_only_the_balance_baseline():
-    for name in ("cc", "cd", "ce", "cf", "cg"):
+    for name in ("cc", "cd", "ce", "cf", "cg", "ch"):
         cfg = make_c2(0, variant=name).cfg.rewards
         assert cfg.c2_stage == 2 and cfg.c2_balance_first
         assert cfg.recovery_balance == 6 and cfg.level3_recovery_resume == 6
@@ -588,6 +594,75 @@ def test_cg_rejects_empty_transition_ranges():
             assert "C.g" in str(exc)
         else:
             raise AssertionError("zero-length ramp")
+
+
+def test_ch_prone_cohorts_are_stable_and_replay_cycles_only_in_drill_mode():
+    cfg = make_c2(0, variant="ch").cfg.rewards
+    ids = level3_drill_mask(512, "cpu", cfg).nonzero().flatten()
+    kinds = sample_drill_kinds(ids, 512, cfg)
+    assert len(ids) == 128 and level3_reset_mask(512, "cpu", cfg).sum() == 307
+    assert [(kinds == k).sum().item() for k in (CH_LEFT, CH_RIGHT, CH_FRONT, CURL)] == [16, 16, 8, 19]
+    assert (kinds < 5).sum() == 18 and ((kinds >= 5) & (kinds < CURL)).sum() == 51
+    selected = kinds >= CH_LEFT
+    assert torch.equal(sample_drill_kinds(ids[selected].flip(0), 512, cfg), kinds[selected].flip(0))
+    assert not level3_drill_mask(1, "cpu", cfg).any()
+    cfg.level3_drill_replay = True
+    assert level3_drill_mask(1, "cpu", cfg).all()
+    previous = torch.tensor([-1])
+    for kind in (CH_LEFT, CH_RIGHT, CH_FRONT, CH_LEFT):
+        previous = sample_drill_kinds(torch.tensor([0]), 1, cfg, previous)
+        assert previous.item() == kind
+
+
+def test_ch_pelvis_faces_down_while_torso_turns_independently():
+    cfg = make_c2(0, variant="ch").cfg.rewards
+    rows = torch.tensor([3, 0, 2])
+    kinds = torch.tensor([CH_LEFT, CH_RIGHT, CH_FRONT])
+    pose, joints = torch.zeros(4, 7), torch.ones(4, 12)
+    pose[:, 5:] = torch.tensor([math.sin(0.4), math.cos(0.4)])
+    original = pose.clone()
+    for subset in (rows[:0], rows):
+        place_prone_starts(pose, joints, subset, kinds[:len(subset)], [0, 10, 1, 11], [2, 3], [4, 5, 6, 7], [8], cfg)
+    assert torch.equal(pose[1], original[1]) and joints[1].eq(1).all()
+    assert torch.allclose(pose[rows, 3:].norm(dim=1), torch.ones(3))
+    assert (pose[rows, 2] == cfg.ch_height_m).all()
+    x, y, z, w = pose[rows, 3:].unbind(1)
+    assert torch.allclose(2 * (w * y - x * z), torch.full_like(x, math.sin(math.radians(105))))
+    assert torch.allclose(z / w, torch.full_like(z, math.tan(0.4)))
+    assert joints[rows, :2].eq(cfg.ch_hip_rad).all() and joints[rows, 2:4].eq(cfg.ch_knee_rad).all()
+    assert (joints[rows, 10] == cfg.ch_hip_roll_rad).all() and (joints[rows, 11] == -cfg.ch_hip_roll_rad).all()
+    assert cfg.ch_hip_rad < -1.9 and cfg.ch_knee_rad > 2.2 and cfg.ch_hip_roll_rad > 0
+    assert not joints[rows, 4:8].any() and joints[:, 9].eq(1).all()
+    left, right, front = torch.rad2deg(joints[rows, 8])
+    assert 60 <= left <= 90 and -90 <= right <= -60 and abs(front) <= 10
+
+
+def test_ch_keeps_c3_rewards_and_samples_pose_after_impact():
+    env, base = make_c2(0, variant="ch"), make_c2(2, True)
+    env._robot.data.body_pos_w.torch[:, 2:, :] = torch.tensor([[0.02, 0., -0.58], [-0.06, 0., -0.58]])
+    for sim in (env, base):
+        sim._fallen.fill_(True)
+        sim._pelvis_clearance.fill_(0.22)
+        sim._robot.data.projected_gravity_b.torch[:] = torch.tensor([1., 0., 0.])
+        sim._robot.data.joint_pos.torch[:, 0] = torch.tensor([1., -1.])
+        sim._robot.data.root_lin_vel_w.torch[:, 0] = -1.
+        for _ in range(15):
+            step(sim, 0.)
+        sim._robot.data.joint_pos.torch.zero_()
+        sim._robot.data.body_pos_w.torch[:, 2:] = 0
+        step(sim, 0.)
+    pose = env._pedals.settled_pose
+    assert torch.allclose(pose[:, 0], torch.rad2deg(torch.tensor([1., -1.]))) and pose[:, 1].eq(1).all()
+    assert torch.allclose(pose[:, 2:], torch.tensor([[0.16, 0.12], [0.16, 0.12]]))
+    scores = compute_rewards(env, env.cfg.rewards, {})
+    standard = compute_rewards(base, base.cfg.rewards, {})
+    assert scores.keys() == standard.keys() and all(torch.equal(scores[k], standard[k]) for k in scores)
+    assert all(getattr(env.cfg.rewards, k) == getattr(base.cfg.rewards, k) for k in scores)
+    extras = {}
+    env._pedals.rise_times.log(env, extras, torch.tensor([1]), env._pedals.cf_age)
+    assert extras["Metrics/ch_unfinished"] == 1 and "Metrics/cg_unfinished" not in extras
+    env._pedals.reset(torch.tensor([0]))
+    assert not pose[0].any() and pose[1, 0] < 0
 
 
 def test_c22_fixed_cohorts_and_weights():

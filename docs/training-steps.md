@@ -1,6 +1,50 @@
-# G1 LEVEL3｜C.g 放寬地面調姿，起身後段再限制倒退
+# G1 LEVEL3｜C.h 臀部朝上、雙腳收近髖部、上身側轉起身專練
 
-## C.g.1｜先從 C.f 續訓
+## 從 C.3 直接加訓
+
+使用 12/17 21:36:03 的 `best_agent.pt`（同輪第 3,600 步）。保留 C.3 的 49 項共用獎勵，不加 C.f 或 C.g 的倒退懲罰。這輪只換部分起身專練的開局，參數見 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py)。
+
+```bash
+uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none --max_iterations 300 \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.rewards.c_variant=ch
+```
+
+- 訓練啟動時確認 `[C.h] prone left/right/front=[16, 16, 8]`、`[C.2.2] balance_first` 和 `drills=128`。先跑 300 次更新（7,200 步），每 1,200 步存檔。
+- 沿用 seed 42、512 個環境、1.30 m 實牆、1 m/s 巡航提示，不加推擠。307 個練跑、77 個自然跌倒、128 個專練。專練中另保留 19 個牆邊蜷腿、18 個一般倒地、51 個蹲起或傾身。
+- 三組都從起跑線俯臥，骨盆前俯 105°、離路面 22 cm。雙膝向外打開並深屈，雙腳收近髖部，初始每側腳踝距同側髖關節約 16.1 cm。只在重設時擺姿，起身時可自由伸腿。側轉組左右各扭腰 60–90°，正面組在 ±10° 內。每回合 8 秒。
+
+## 卡姿回放
+
+先用下列指令測 C.3，再只換 `--checkpoint` 測 C.h 的 `best_agent.pt`、`agent_2400.pt`、`agent_4800.pt`、`agent_7200.pt`。相同策略可略過。每個模型先看 30 回合，左扭、右扭、正面依序輪替，各 10 次。
+
+```bash
+uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs 1 --visualizer newton_gl \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.rewards.c_variant=ch env.rewards.level3_drill_replay=true
+```
+
+- 核對 `start=ch_left`、`ch_right`、`ch_front`。開局 0.30 秒時取樣，回合結束時列出兩側踝髖距離 `ankle_hip_m`、腰角 `twist_deg` 和骨盆朝地程度 `facing_down`（越接近 1 越朝下）。搭配畫面確認雙腳是否仍縮在髖旁。各組的 `max_ankle_hip_m` 先取每個環境較遠的一腳，再算組內平均。
+- 分組比較 8 秒內站穩率、首次站穩時間 `first_stand_s`、續跑率和二次跌倒率。TensorBoard 例如 `Metrics/ch_left_stood`、`ch_left_resumed`、`ch_left_refell_2s`，其餘兩組換成 `ch_right`、`ch_front` 前綴。
+
+## L3 正常起跑對照
+
+先回放 C.3，再把路徑換成 C.h 入選模型，各跑 20 回合。保留 `ch` 計時，正常起跑指令不開啟專練。
+
+```bash
+uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs 1 --visualizer newton_gl \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.rewards.c_variant=ch
+```
+
+比較合法完賽率、成功回合平均用時和超時原因。保留 `[C.h] rises_s`、`unfinished_s`、未完賽剩餘距離、出界位置及起身時的姿態。訓練看 `Metrics/ch_rise_p95_s` 和 `Metrics/ch_timeout_over_10s`，7,200 步通常只有一批完整賽道結算。帶回 Git SHA、啟動指令、輸出目錄、終端及事件檔。
+
+## 前輪對照指令
+
+<details>
+<summary>C.g 放寬地面調姿</summary>
+
+### C.g.1｜先從 C.f 續訓
 
 使用 12/18 00:02:19 的 `best_agent.pt`，策略與同輪 `agent_4800.pt` 相同。
 
@@ -15,7 +59,7 @@ uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz non
 - 跌倒後先緩衝 0.30 秒。足部未承重、軀幹觸地、骨盆離地不超過 0.45 m 或直立度不超過 0.50 時，後移免扣。保留每秒 4 分的恢復時間懲罰。
 - 骨盆升至 0.60 m、直立度達 0.80 時才全額扣分。沿賽道後退超過 0.10 m/s 的部分每公尺扣 8 分，每秒最多扣 12 分，站穩後停止。詳見 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py) 和[獎勵表](reward-reference.md)。
 
-## 同條件回放
+### 同條件回放
 
 先用 C.f 原模型建立基準，再將 `--checkpoint` 換成本輪輸出目錄下的 `agent_2400.pt`、`agent_4800.pt`、`agent_7200.pt` 與 `best_agent.pt`。保留 `cg` 取得相同的起身計時，策略輸入不變。每個入選模型正常起跑 20 回合，相同策略可略過。
 
@@ -35,7 +79,7 @@ uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs
 | `cg_unfinished`、`cg_timeout_over_10s` | 超時仍在起身的回合數，以及其中持續超過 10 秒的回合數。單憑此項無法判斷超時原因。 |
 | `recovery_refell_2s`、`recovery_resumed`、`cf_backward_mps` | 檢查是否更常再跌倒或無法續跑。倒退速度沿用 C.f 統計區間，含免扣的低姿勢。 |
 
-## C.g.2｜若 C.g.1 仍常在地面蠕動至超時，再從 C.3 對照
+### C.g.2｜若 C.g.1 仍常在地面蠕動至超時，再從 C.3 對照
 
 改用 12/17 21:36:03 的 `best_agent.pt`（同輪第 3,600 步），其餘設定與回放流程相同。兩組獨立起跑。
 
@@ -45,7 +89,7 @@ uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz non
   env.rewards.c_variant=cg
 ```
 
-## 前輪對照指令
+</details>
 
 <details>
 <summary>C.e 行走步寬與 C.f 起身倒退</summary>

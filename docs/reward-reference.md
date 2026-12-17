@@ -2,7 +2,7 @@
 
 適用於[訓練步驟](training-steps.md)的 **C.2.2 平衡優先版**，使用 `c2_stage=2`、`c2_balance_first=true` 及 B2 踩踏。
 
-主表列出 **49 項共用獎勵**。C.c 另加 2 項，C.d 另加 3 項，C.e、C.f、C.g 各加 1 項，五組互斥。附錄列出 15 項未計分的設定。名稱可對照 TensorBoard 的 `Episode_Reward/<名稱>`。
+主表列出 **49 項共用獎勵**。C.h 沿用 C.3 的這 49 項，只調整俯臥收腿與扭腰的開局取樣。C.c 另加 2 項，C.d 另加 3 項，C.e、C.f、C.g 各加 1 項，各組互斥。附錄列出 15 項未計分的設定。名稱可對照 TensorBoard 的 `Episode_Reward/<名稱>`。
 
 ## 如何讀取權重
 

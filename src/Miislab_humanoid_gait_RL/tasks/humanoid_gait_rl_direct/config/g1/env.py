@@ -55,17 +55,24 @@ def place_drill_starts(pose, joints, rows, kinds, hip_pitch, knees, ankles):
     joints[rows[:, None], ankles] = 0.0
 
 
-DRILL_NAMES = ("supine", "prone", "left_side", "right_side", "seated", "squat", "forward", "backward", "curl")
+PRONE_NAMES = ("ch_left", "ch_right", "ch_front")
+DRILL_NAMES = ("supine", "prone", "left_side", "right_side", "seated", "squat", "forward", "backward", "curl",
+               *PRONE_NAMES)
 CURL = DRILL_NAMES.index("curl")
+CH_LEFT, CH_RIGHT, CH_FRONT = (DRILL_NAMES.index(name) for name in PRONE_NAMES)
 
 
-def sample_drill_kinds(ids, count, cfg):
+def sample_drill_kinds(ids, count, cfg, previous=None):
     """Keep the squat/lean split fixed across partial resets. Randomize replay and floor starts."""
     kinds = torch.randint(5, ids.shape, device=ids.device)
     if not cfg.c2_stage:
         return kinds
     if count == 1 and cfg.c2_balance_first:
         # Only called for a drill row. Normal single-world replay has no such row.
+        if cfg.c_variant == "ch":
+            if previous is None:
+                return torch.full_like(kinds, CH_LEFT)
+            return torch.where((previous >= CH_LEFT) & (previous < CH_FRONT), previous + 1, CH_LEFT)
         return torch.full_like(kinds, CURL)
     deep_share = cfg.c2_squat_fraction / cfg.c2_drill_fraction
     if count == 1:
@@ -78,6 +85,13 @@ def sample_drill_kinds(ids, count, cfg):
         if cfg.c2_balance_first:
             curls = round((drills - crouches) * cfg.c2_curl_share)
             kinds = torch.where(ids < count - drills + curls, CURL, kinds)
+            if cfg.c_variant == "ch":
+                # World IDs stay fixed when a single world resets ahead of the rest.
+                local = ids - (count - drills + curls)
+                target = min(round(drills * cfg.ch_drill_fraction), drills - crouches - curls)
+                per_side = round(target * cfg.ch_side_share / 2)
+                prone = torch.where(local < 2 * per_side, CH_LEFT + local.remainder(2), CH_FRONT)
+                kinds = torch.where((local >= 0) & (local < target), prone, kinds)
         deep = ids >= count - round(crouches * deep_share)
     else:
         deep = ids >= count - round(count * cfg.c2_squat_fraction)
@@ -85,6 +99,26 @@ def sample_drill_kinds(ids, count, cfg):
     if cfg.c2_stage == 1:
         return squat
     return torch.where(floor, kinds, squat)
+
+
+def place_prone_starts(pose, joints, rows, kinds, hips, knees, ankles, torso, cfg):
+    """Tuck both feet near the hips, spread the knees and twist the torso independently."""
+    z, w = pose[rows, 5], pose[rows, 6]
+    half = math.radians(cfg.ch_pitch_deg) / 2
+    s, c = math.sin(half), math.cos(half)
+    pose[rows, 3:7] = torch.stack((-z * s, w * s, z * c, w * c), dim=1)
+    pose[rows, 2] = cfg.ch_height_m
+    # Ordered left pitch/roll, right pitch/roll by round_hip_names.
+    joints[rows[:, None], hips[::2]] = cfg.ch_hip_rad
+    joints[rows, hips[1]] = cfg.ch_hip_roll_rad
+    joints[rows, hips[3]] = -cfg.ch_hip_roll_rad
+    joints[rows[:, None], knees] = cfg.ch_knee_rad
+    joints[rows[:, None], ankles] = 0.0
+    sample = torch.rand_like(z)
+    side = cfg.ch_twist_min_deg + (cfg.ch_twist_max_deg - cfg.ch_twist_min_deg) * sample
+    front = cfg.ch_front_deg * (2 * sample - 1)
+    degrees = torch.where(kinds == CH_FRONT, front, torch.where(kinds == CH_LEFT, side, -side))
+    joints[rows[:, None], torso] = torch.deg2rad(degrees)[:, None]
 
 
 def place_curl_starts(pose, joints, rows, ids, origins, race, hip_pitch, knees, ankles, cfg):
@@ -356,11 +390,12 @@ class RiseTimes:
         if observed.numel():
             for limit in (5, 10):
                 stats[f"over_{limit}s_rate"] = (observed > limit).float().mean()
+        variant = env.cfg.rewards.c_variant
         for key, value in stats.items():
-            extras[f"Metrics/cg_{key}"] = value
+            extras[f"Metrics/{variant}_{key}"] = value
         if env.num_envs == 1:
             times = [round(t, 2) for t in completed.tolist()]
-            print(f"[C.g] rises_s={times} unfinished_s={float(pending[0]):.2f}")
+            print(f"[C.{variant[-1]}] rises_s={times} unfinished_s={float(pending[0]):.2f}")
 
 
 class PedalState:
@@ -412,18 +447,21 @@ class PedalState:
         self.step_width = None
         self.cf_age = None
         self.rise_times = None
+        self.settled_pose = None
         if env.track.level == RaceLevel.LEVEL3 and cfg.c2_stage >= 2:
             self.stability = RecoveryStability(env)
             if cfg.c_variant == "cd":
                 self.heading = RecoveryHeading(env)
             elif cfg.c_variant == "ce":
                 self.step_width = StepWidth(env)
-            elif cfg.c_variant in ("cf", "cg"):
+            elif cfg.c_variant in ("cf", "cg", "ch"):
                 self.cf_age = torch.zeros_like(self.hold)
                 self.cf_active = torch.zeros_like(self.recovering)
                 self.cf_grace_steps = math.ceil(cfg.cf_grace_s / env.step_dt)
-                if cfg.c_variant == "cg":
+                if cfg.c_variant in ("cg", "ch"):
                     self.rise_times = RiseTimes(env)
+                if cfg.c_variant == "ch":
+                    self.settled_pose = torch.zeros(env.num_envs, 4, device=env.device)
 
     def reset(self, ids):
         for buffer in (self.previous, self.winding, self.paid_quarters, self.turn_counts, self.rate,
@@ -447,6 +485,8 @@ class PedalState:
             self.cf_active[ids] = False
         if self.rise_times is not None:
             self.rise_times.reset(ids)
+        if self.settled_pose is not None:
+            self.settled_pose[ids] = 0
 
     def update_balance(self, env, support, height, up, vz, active):
         """Reward transfer to planted feet, then a controlled hold. No policy input changes."""
@@ -514,6 +554,13 @@ class PedalState:
         self.recovery_age += self.recovery_trial.long()
         settle = max(1, math.ceil(cfg.recovery_settle_s / env.step_dt))
         baseline = self.recovery_age == settle
+        if self.settled_pose is not None:
+            # Check whether the commanded reset survived impact and the first policy actions.
+            twist = data.joint_pos.torch[:, env._torso_joint_ids[0]]
+            hips = data.body_pos_w.torch[:, env._hip_pitch_body_ids, :3]
+            gap = (data.body_pos_w.torch[:, env._feet_body_ids, :3] - hips).norm(dim=-1)
+            pose = torch.stack((torch.rad2deg(twist), data.projected_gravity_b.torch[:, 0], gap[:, 0], gap[:, 1]), dim=1)
+            self.settled_pose = torch.where(baseline[:, None], pose, self.settled_pose)
         active = (self.recovery_age > settle) & ~self.stood
         if cfg.c2_stage:
             balancing = active
@@ -931,7 +978,11 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # bodies: contact sensor indices and the matching articulation body indices, feet ordered [left, right]
         self._feet_sensor_ids, _ = self._contact_sensor.find_sensors(".*_ankle_roll_link")
         self._torso_sensor_ids, _ = self._contact_sensor.find_sensors("torso_link")
-        self._feet_body_ids, _ = self._robot.find_bodies(".*_ankle_roll_link")
+        self._feet_body_ids, foot_names = self._robot.find_bodies(".*_ankle_roll_link")
+        if cfg.rewards.c_variant == "ch":
+            ids, names = self._robot.find_bodies(".*_hip_pitch_link")
+            hip_ids = dict(zip(names, ids, strict=True))
+            self._hip_pitch_body_ids = [hip_ids[name.replace("ankle_roll", "hip_pitch")] for name in foot_names]
 
         if cfg.rewards.pedal_b2 and (not cfg.rewards.bicycle_training or self.track.level == RaceLevel.LEVEL2):
             raise ValueError("B2 requires LEVEL1 or LEVEL3 and bicycle_training")
@@ -1165,20 +1216,27 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         if self.track.level == RaceLevel.LEVEL3:
             rows = self._drill[env_ids].nonzero().flatten()
             cfg = self.cfg.rewards
-            kinds = sample_drill_kinds(env_ids[rows], self.num_envs, cfg)
+            kinds = sample_drill_kinds(env_ids[rows], self.num_envs, cfg, self._drill_kind[env_ids[rows]])
             if cfg.c2_stage >= 2 and self.common_step_counter == 0:
                 print(f"[LEVEL3] curl_envs={env_ids[rows[kinds == CURL]].tolist()}")
+                if cfg.c_variant == "ch":
+                    counts = [int((kinds == k).sum()) for k in (CH_LEFT, CH_RIGHT, CH_FRONT)]
+                    print(f"[C.h] prone left/right/front={counts}")
             floor = kinds < 5
             if cfg.c_variant == "cd":
                 randomize_floor_yaw(root_pose, rows[floor], cfg.cd_drill_yaw_deg)
             place_drill_starts(root_pose, joint_pos, rows[floor], kinds[floor], self._round_hip_joint_ids[::2],
                                self._knees, self._ankle_joint_ids)
+            if cfg.c_variant == "ch":
+                prone = kinds >= CH_LEFT
+                place_prone_starts(root_pose, joint_pos, rows[prone], kinds[prone], self._round_hip_joint_ids,
+                                   self._knees, self._ankle_joint_ids, self._torso_joint_ids, cfg)
             if cfg.c2_balance_first:
                 curled = rows[kinds == CURL]
                 place_curl_starts(root_pose, joint_pos, curled, env_ids[curled], self._terrain.env_origins,
                                   self.race, self._round_hip_joint_ids[::2], self._knees, self._ankle_joint_ids, cfg)
             if cfg.c2_stage:
-                squat = ~floor & (kinds != CURL)
+                squat = ~floor & (kinds < CURL)
                 place_squat_starts(root_pose, joint_pos, rows[squat], kinds[squat], self._round_hip_joint_ids[::2],
                                    self._knees, self._ankle_pitch_ids, cfg)
             root_pose[rows, 2] += self._terrain.env_origins[env_ids[rows], 2] + 0.04
@@ -1229,10 +1287,19 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                         cohorts.append(("curl", complete & (previous == CURL)))
                     if cfg.c2_stage >= 2:
                         cohorts.append(("floor", complete & (previous < 5)))
+                    if cfg.c_variant == "ch":
+                        cohorts.extend((name, complete & (previous == kind))
+                                       for kind, name in enumerate(PRONE_NAMES, start=CH_LEFT))
                 for prefix, cohort in cohorts:
                     if not cohort.any():
                         continue
                     ids = env_ids[cohort]
+                    if prefix in PRONE_NAMES:
+                        settled = self._pedals.settled_pose[ids]
+                        twist, facing_down = settled[:, :2].mean(0).unbind()
+                        extras[f"Metrics/{prefix}_twist_deg"] = twist
+                        extras[f"Metrics/{prefix}_facing_down"] = facing_down
+                        extras[f"Metrics/{prefix}_max_ankle_hip_m"] = settled[:, 2:].amax(1).mean()
                     if self._pedals.stability is not None:
                         if prefix == "recovery":
                             self._pedals.stability.log_race(self, extras, ids)
@@ -1272,9 +1339,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                     if stability is not None:
                         followup = (f" dynamic={int(stability.dynamic[0])} stable_2s={int(stability.earned[0, 2])}"
                                     f" refell_2s={int(stability.refell[0])}")
-                        if kind == CURL and self._pedals.stood[0]:
+                        if kind >= CURL and self._pedals.stood[0]:
                             first_stand_s = (episode_steps[0] - stability.since_stand[0]) * self.step_dt
                             followup += f" first_stand_s={float(first_stand_s):.2f}"
+                        if kind >= CH_LEFT:
+                            twist, facing_down, gap0, gap1 = self._pedals.settled_pose[0].tolist()
+                            followup += f" twist_deg={twist:.1f} facing_down={facing_down:.2f}"
+                            followup += f" ankle_hip_m=[{gap0:.3f},{gap1:.3f}]"
                     print(f"[C.2] start={DRILL_NAMES[kind] if kind >= 0 else 'standing'} "
                           f"trial={int(self._pedals.recovery_trial[0])} stood={int(self._pedals.stood[0])} "
                           f"resumed={int(self._pedals.resumed[0])}{followup}")
