@@ -1,13 +1,14 @@
 """Synthetic ankle paths and contact traces for bicycle training."""
 
 import math
+from collections import deque
 from types import SimpleNamespace as NS
 
 import torch
 
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import (
-    HumanoidGaitRlEnv, PedalState, check_finite_batch, handle_invalid_reward, place_drill_starts,
+    HumanoidGaitRlEnv, PedalState, check_finite_batch, describe_pre_physics, handle_invalid_reward, place_drill_starts,
     place_squat_starts, sample_drill_kinds,
 )
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
@@ -274,12 +275,16 @@ def test_c2_curriculum_and_foot_clearance():
     assert (joints[:3, 0] > -2.35).all() and (joints[:3, 2] < 2.54).all()
 
 
-def make_c2():
+def make_c2(stage=1):
     env = make_reward_env()
     cfg = env.cfg.rewards
-    cfg.c2_stage = 1
+    cfg.c2_stage = stage
     configure_c2(cfg)
+    env._pedals = PedalState(env)
     env._drill = torch.tensor([True, False])
+    env._control_history = deque(maxlen=4)
+    env._robot.joint_names = ["hip", "knee", "ankle", "arm"]
+    env._robot.data.joint_vel = NS(torch=torch.zeros_like(env._actions))
     env._torso_sensor_ids = [2]
     env._mass_properties = (torch.zeros(2, 3), torch.tensor([0.5, 0.5]))
     data = env._robot.data
@@ -290,6 +295,109 @@ def make_c2():
     forces[:, 0, :2, 2] = 60
     env._contact_sensor.data.net_normal_forces_w_history.torch = forces
     return env
+
+
+def test_c22_fixed_cohorts_and_weights():
+    for stage in (2, 3):
+        cfg = make_c2(stage).cfg.rewards
+        gait = level3_reset_mask(512, "cpu", cfg)
+        drills = level3_drill_mask(512, "cpu", cfg)
+        assert gait.sum() == 307 and (~gait & ~drills).sum() == 77
+        ids = drills.nonzero().flatten()
+        kinds = sample_drill_kinds(ids, 512, cfg)
+        assert (kinds < 5).sum() == 77 and (kinds == 5).sum() == 34 and (kinds > 5).sum() == 17
+        assert torch.equal(sample_drill_kinds(ids[::3], 512, cfg) < 5, kinds[::3] < 5)
+        assert (cfg.recovery_balance, cfg.recovery_stable_hold, cfg.recovery_angular_damping) == (4, 5, -0.25)
+    assert make_c2().cfg.rewards.recovery_balance == 3
+
+
+def test_c22_running_stand_and_stability_events():
+    env = make_c2(2)
+    state, cfg = env._pedals, env.cfg.rewards
+    forces = env._contact_sensor.data.net_normal_forces_w_history.torch
+    env._robot.data.projected_gravity_b.torch[0, 2] = -0.82
+    for i in range(40):
+        forces[0, 0, :2, 2] = 60 if i % 5 == 4 else 0
+        env._robot.data.root_pos_w.torch[0, 1] += 0.02
+        step(env, 0)
+        assert state.stand_event.tolist() == [i == 39, False]
+    assert state.stability.dynamic[0] and not state.recovering[0]
+    assert state.gait_scale[0] == 0
+    rewards = []
+    for i in range(1, 106):
+        forces[0, 0, :2, 2] = 60 if i % 5 == 0 else 0
+        env._robot.data.root_pos_w.torch[0, 1] += 0.025
+        step(env, 0)
+        if state.stability_events.any():
+            terms = compute_rewards(env, cfg, {})
+            value = sum(terms[key][0] * getattr(cfg, key) * env.step_dt for key in
+                        ("recovery_stable_05s", "recovery_stable_1s", "recovery_stable_2s"))
+            rewards.append((i, round(value.item(), 4)))
+    assert rewards == [(25, 2), (50, 3), (100, 5)]
+    assert state.resumed[0] and state.gait_scale[0] == 1
+    env._fallen[0] = True
+    env._pelvis_clearance[0] = 0.25
+    step(env, 0)
+    assert not state.refall_event.any() and state.recovering[0]
+
+
+def test_c22_rejects_flight_reverse_and_torso_contact():
+    env = make_c2(2)
+    state = env._pedals
+    env._robot.data.projected_gravity_b.torch[:, 2] = -0.82
+    forces = env._contact_sensor.data.net_normal_forces_w_history.torch
+    for i in range(100):
+        forces[0, 0, :2, 2] = 0 if i < 35 else 60
+        forces[0, 0, 2, 2] = 50 if i >= 65 else 0
+        env._robot.data.root_pos_w.torch[0, 1] += -0.1 if 35 <= i < 65 else 0.1
+        step(env, 0)
+        assert not state.stood.any()
+
+
+def test_c22_static_stand_refall_and_reset():
+    env = make_c2(2)
+    state, cfg = env._pedals, env.cfg.rewards
+    env._drill[:] = True
+    for _ in range(40):
+        step(env, 0)
+    assert state.stand_event.all() and not state.stability.dynamic.any()
+    for _ in range(49):
+        step(env, 0)
+    env._fallen[0] = True
+    env._pelvis_clearance[0] = 0.25
+    step(env, 0)
+    assert state.refall_event.tolist() == [True, False]
+    penalty = pedal_scores(env, cfg, {})["recovery_refall_2s"] * cfg.recovery_refall_2s * env.step_dt
+    assert penalty.tolist() == [-5, 0] and not state.stability_events[0].any()
+    env._fallen[0] = False
+    env._pelvis_clearance[0] = 0.74
+    for _ in range(105):
+        step(env, 0)
+        assert not state.refall_event.any() and not state.stability_events[0].any() and not state.stand_event.any()
+    assert not state.recovering.any() and state.stability.earned[0].tolist() == [True, False, False]
+    extras = {}
+    state.stability.log(env, extras, "drill", torch.arange(2))
+    assert extras["Metrics/drill_stable_2s"] == extras["Metrics/drill_refell_2s"] == 0.5
+    state.reset(torch.tensor([0]))
+    assert not state.stability.history[0].any() and not state.stability.refell.any()
+    assert not state.stability.earned[0].any() and state.stability.earned[1].all()
+
+
+def test_c22_finish_counts_exclude_falls_after_finish():
+    env = make_c2(2)
+    env._drill.zero_()
+    env.common_step_counter = 7000
+    env._finished[1] = True
+    env._fallen[:] = True
+    env._pelvis_clearance[:] = 0.2
+    step(env, 0)
+    extras = {}
+    env._pedals.stability.log(env, extras, "recovery", torch.arange(2))
+    assert extras["Metrics/race_finish_rate"] == 0.5 and extras["Metrics/race_fell"] == 1
+    assert extras["Metrics/race_finish_rate_after_fall"] == 0
+    env._finished[0] = True
+    env._pedals.stability.log(env, extras, "recovery", torch.arange(2))
+    assert extras["Metrics/race_finished_after_fall"] == extras["Metrics/race_finish_rate_after_fall"] == 1
 
 
 def test_c2_hold_gait_and_second_fall():
@@ -357,6 +465,46 @@ def test_c2_push_requires_sustained_vertical_load_and_free_torso():
         env._pelvis_clearance[0] += 0.01
         step(env, 0.0)
         assert bool(env._pedals.push_event[0]) == (i == 2)
+
+
+def test_c2_invalid_physics_preserves_trace_and_isolates_only_failed_drill():
+    env = make_c2()
+    env.cfg.action_scale = 0.5
+    env._drill_kind = torch.tensor([7, -1])
+    env._finish_seconds = torch.zeros(2)
+    env.reset_buf = torch.zeros_like(env._drill)
+    env.reset_time_outs = torch.zeros_like(env._drill)
+    env.reset_terminated = torch.zeros_like(env._drill)
+    env._drill_steps = 400
+    env._last_invalid_step = -401
+    env._invalid_reset_count = 0
+    env.common_step_counter = 57497
+    env.episode_length_buf[0] = 2
+    env._peak_speed = torch.zeros(2)
+    env._hip_metric_sums = {}
+    env._episode_sums = {}
+    env._error_vel_xy_sum = torch.zeros(2)
+    env._error_vel_yaw_sum = torch.zeros(2)
+    data = env._robot.data
+    actions = torch.zeros_like(env._actions)
+    for value in (91., 3., -143.741):
+        actions[0, 1] = value
+        data.joint_vel.torch[0, 2] = value / 2
+        HumanoidGaitRlEnv._pre_physics_step(env, actions)
+    assert torch.allclose(env._processed_actions, actions * 0.5)
+    data.joint_vel.torch[0] = math.nan
+    data.joint_acc.torch[0] = math.nan
+    data.root_lin_vel_w.torch[0] = math.nan
+    env._pelvis_clearance[0] = math.nan
+    trace = describe_pre_physics(env, torch.tensor([0]))
+    assert "91.000" not in trace and "nan" not in trace
+    assert trace.index("a=knee/3.000") < trace.index("a=knee/-143.741")
+    assert "dq=ankle/" in trace
+    reward = HumanoidGaitRlEnv._get_rewards(env)
+    assert reward[0] == -4 and torch.isfinite(reward).all()
+    assert env.reset_buf.tolist() == [True, False] and env._invalid_reset_count == 1
+    assert all(torch.isfinite(x).all() for x in (*env._episode_sums.values(), *env._hip_metric_sums.values(),
+                                                 env._error_vel_xy_sum, env._error_vel_yaw_sum))
 
 
 def test_c2_timed_push_only_for_running_non_drills():

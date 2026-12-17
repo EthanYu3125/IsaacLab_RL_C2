@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -54,14 +55,21 @@ def sample_drill_kinds(ids, count, cfg):
     kinds = torch.randint(5, ids.shape, device=ids.device)
     if not cfg.c2_stage:
         return kinds
+    deep_share = cfg.c2_squat_fraction / cfg.c2_drill_fraction
     if count == 1:
-        deep = torch.rand(ids.shape, device=ids.device) < cfg.c2_squat_fraction / cfg.c2_drill_fraction
+        deep = torch.rand(ids.shape, device=ids.device) < deep_share
+        floor = torch.rand(ids.shape, device=ids.device) < cfg.c2_floor_share
+    elif cfg.c2_stage >= 2:
+        drills = round(count * cfg.level3_drill_fraction)
+        crouches = drills - round(drills * cfg.c2_floor_share)
+        floor = ids < count - crouches
+        deep = ids >= count - round(crouches * deep_share)
     else:
         deep = ids >= count - round(count * cfg.c2_squat_fraction)
     squat = torch.where(deep, 5, torch.randint(6, 8, ids.shape, device=ids.device))
     if cfg.c2_stage == 1:
         return squat
-    return torch.where(torch.rand(ids.shape, device=ids.device) < cfg.c2_floor_share, kinds, squat)
+    return torch.where(floor, kinds, squat)
 
 
 def place_squat_starts(pose, joints, rows, kinds, hip_pitch, knees, ankle_pitch, cfg):
@@ -119,6 +127,83 @@ def g1_mass_properties(robot, device):
             torch.as_tensor(mass / mass.sum(), dtype=torch.float32, device=device))
 
 
+class RecoveryStability:
+    """C.2.2 moving stand window and first-stand follow-up, independent across worlds."""
+
+    def __init__(self, env):
+        cfg = env.cfg.rewards
+        steps = math.ceil(cfg.level3_stand_seconds / env.step_dt)
+        self.max_air = math.floor(cfg.c2_max_air_s / env.step_dt)
+        self.min_load = math.ceil(steps * cfg.c2_min_load_fraction)
+        self.history = torch.zeros(env.num_envs, steps, 5, device=env.device)
+        self.milestones = torch.tensor([math.ceil(t / env.step_dt) for t in (0.5, 1.0, 2.0)], device=env.device)
+        self.air = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+        self.valid_steps = torch.zeros_like(self.air)
+        self.since_stand = torch.zeros_like(self.air)
+        self.dynamic = torch.zeros_like(self.air, dtype=torch.bool)
+        self.unbroken = torch.zeros_like(self.dynamic)
+        self.refell = torch.zeros_like(self.dynamic)
+        self.fell_before_finish = torch.zeros_like(self.dynamic)
+        self.earned = torch.zeros(env.num_envs, 3, dtype=torch.bool, device=env.device)
+
+    def reset(self, ids):
+        for buf in (self.history, self.air, self.valid_steps, self.since_stand, self.dynamic,
+                    self.unbroken, self.refell, self.fell_before_finish, self.earned):
+            buf[ids] = 0
+
+    def log(self, env, extras, prefix, ids):
+        """Use first stands with a full follow-up window as the stability denominator."""
+        key = f"Metrics/{prefix}_"
+        stood = env._pedals.stood[ids]
+        extras[key + "dynamic_stands"] = self.dynamic[ids].sum().float()
+        extras[key + "static_stands"] = (stood & ~self.dynamic[ids]).sum().float()
+        for i, label in enumerate(("05s", "1s", "2s")):
+            observed = self.since_stand[ids] >= self.milestones[i]
+            count = observed.sum().float()
+            extras[key + "observed_" + label] = count
+            extras[key + "stable_" + label] = self.earned[ids, i].sum().float() / count.clamp_min(1)
+        extras[key + "refell_2s"] = (self.refell[ids] & observed).sum().float() / count.clamp_min(1)
+        if prefix == "recovery":
+            # Only the normal-start, non-terminating cohort. Exclude falls after the first finish.
+            finished = env._finished[ids]
+            fell = self.fell_before_finish[ids]
+            after = (finished & fell).sum()
+            extras["Metrics/race_episodes"] = finished.new_tensor(len(ids), dtype=torch.float32)
+            extras["Metrics/race_finished"] = finished.sum().float()
+            extras["Metrics/race_finish_rate"] = finished.float().mean()
+            extras["Metrics/race_fell"] = fell.sum().float()
+            extras["Metrics/race_finished_after_fall"] = after.float()
+            extras["Metrics/race_finish_rate_after_fall"] = after.float() / fell.sum().clamp_min(1)
+            print(f"[C.2] step={env.common_step_counter} race_finished={int(finished.sum())}/{len(ids)} "
+                  f"finished_after_fall={int(after)}/{int(fell.sum())}", flush=True)
+
+    def update(self, cfg, xy, direction, loaded, upright, recovering, stood, down, static):
+        self.air = torch.where(loaded, 0, self.air + 1)
+        controlled = upright & (self.air <= self.max_air)
+        self.valid_steps = torch.where(controlled & recovering, self.valid_steps + 1, 0)
+        # Use a rolling window so old forward motion cannot qualify a later stationary bounce.
+        self.history = self.history.roll(-1, dims=1)
+        self.history[:, -1, :2] = xy
+        self.history[:, -1, 2:4] = direction
+        self.history[:, -1, 4] = loaded
+        origin = self.history[:, 0]
+        progress = ((xy - origin[:, :2]) * origin[:, 2:4]).sum(1)
+        moving = ((self.valid_steps >= self.history.shape[1]) & loaded
+                  & (self.history[:, :, 4].sum(1) >= self.min_load) & (progress >= cfg.c2_dynamic_progress_m))
+        ready = static | moving
+        first = ready & ~stood
+        self.dynamic |= first & moving
+        # Only the first stand starts a two-second clock. A stumble breaks continuous
+        # stability credit, while a true fall can still be penalized up to the deadline.
+        self.since_stand += stood.long()
+        self.unbroken = first | (self.unbroken & controlled & ~down)
+        events = (self.since_stand[:, None] == self.milestones) & self.unbroken[:, None]
+        self.earned |= events
+        refall = stood & down & ~self.refell & (self.since_stand <= self.milestones[-1])
+        self.refell |= refall
+        return ready, events, refall
+
+
 class PedalState:
     """Per-world history for ankle winding and one-shot recovery milestones."""
 
@@ -162,6 +247,9 @@ class PedalState:
         self.previous_height = torch.zeros_like(self.peak)
         self.high_steps = torch.zeros_like(self.peak)
         self.high_errors = torch.zeros(env.num_envs, 4, device=env.device)
+        self.stability = None
+        if env.track.level == RaceLevel.LEVEL3 and cfg.c2_stage >= 2:
+            self.stability = RecoveryStability(env)
 
     def reset(self, ids):
         for buffer in (self.previous, self.winding, self.paid_quarters, self.turn_counts, self.rate,
@@ -174,6 +262,8 @@ class PedalState:
                        self.recovering, self.previous_height, self.high_steps, self.high_errors):
             buffer[ids] = 0
         self.gait_scale[ids] = 1
+        if self.stability is not None:
+            self.stability.reset(ids)
 
     def update_balance(self, env, support, height, up, vz, active):
         """Reward transfer to planted feet, then a controlled hold. No policy input changes."""
@@ -261,9 +351,21 @@ class PedalState:
         self.peak += gain
         self.lift = gain / env.step_dt
 
-        stable = (self.recovery_age > settle) & (height >= 0.60) & (up >= 0.85) & loaded & (vz.abs() < 0.5)
+        xy = data.root_pos_w.torch[:, :2]
+        direction = env.race.tangents[env.race.gate]
+        min_height = cfg.c2_stand_height if cfg.c2_stage >= 2 else 0.60
+        high = (self.recovery_age > settle) & (height >= min_height)
+        stable = high & (up >= 0.85) & loaded & (vz.abs() < 0.5)
         self.hold = torch.where(stable, self.hold + 1, 0)
         ready = self.hold >= math.ceil(cfg.level3_stand_seconds / env.step_dt)
+        resume_ok = stable
+        if self.stability is not None:
+            self.stability.fell_before_finish |= self.down & ~env._finished
+            upright = high & (up >= cfg.c2_dynamic_up) & torso_free & ~self.down
+            ready, self.stability_events, self.refall_event = self.stability.update(
+                cfg, xy, direction, loaded, upright, self.recovering, self.stood, self.down, ready
+            )
+            resume_ok = upright & loaded
         self.stand_event = ready & ~self.stood
         self.stood |= ready
         if cfg.c2_stage:
@@ -273,13 +375,11 @@ class PedalState:
             self.recovering &= ~ready
         # Re-anchor after another fall so sliding while down cannot earn progress.
         start = ready & ~self.walking
-        xy = data.root_pos_w.torch[:, :2]
-        direction = env.race.tangents[env.race.gate]
         self.stand_xy = torch.where(start[:, None], xy, self.stand_xy)
         self.stand_direction = torch.where(start[:, None], direction, self.stand_direction)
         self.walking = (self.walking | ready) & ~self.down
         distance = ((xy - self.stand_xy) * self.stand_direction).sum(1)
-        self.resume_event = self.walking & ~self.resumed & stable & (distance >= cfg.level3_resume_m)
+        self.resume_event = self.walking & ~self.resumed & resume_ok & (distance >= cfg.level3_resume_m)
         self.resumed |= self.resume_event
 
     def sample_starts(self, ids, root_pose, origins, fraction):
@@ -389,6 +489,27 @@ def check_finite_batch(name, batch):
         raise FloatingPointError(f"Non-finite LEVEL3 {name}: [env, component]={indices}")
 
 
+def describe_pre_physics(env, ids):
+    """Decode the last control inputs only on failure, without mixing in the preceding episode."""
+    history = getattr(env, "_control_history", None)
+    if not history:
+        return ""
+    names = env._robot.joint_names
+    frames = torch.stack(tuple(history), dim=1)[ids].cpu()
+    width = env._actions.shape[1]
+    traces = []
+    for row, steps in zip(frames, env.episode_length_buf[ids].tolist(), strict=True):
+        trace = []
+        for frame in row[-max(1, int(steps)):]:
+            action, velocity, linear, angular = frame.split((width, width, 3, 3))
+            i = int(action.abs().argmax())
+            j = int(velocity.abs().argmax())
+            trace.append(f"a={names[i]}/{float(action[i]):.3f} dq={names[j]}/{float(velocity[j]):.3f} "
+                         f"root_mps={float(linear.norm()):.3f} root_rad_s={float(angular.norm()):.3f}")
+        traces.append(trace)
+    return f" pre_physics_oldest_first={traces}"
+
+
 def handle_invalid_reward(env, reward, weighted, metrics):
     """Terminate an isolated drill through DirectRLEnv's pending reset, before PPO sees it."""
     invalid = (~torch.isfinite(reward)).nonzero().flatten()
@@ -404,6 +525,7 @@ def handle_invalid_reward(env, reward, weighted, metrics):
         f"max_joint_vel={data.joint_vel.torch[ids].abs().amax(1).tolist()} "
         f"max_joint_acc={data.joint_acc.torch[ids].abs().amax(1).tolist()} "
         f"max_action={env._actions[ids].abs().amax(1).tolist()}"
+        f"{describe_pre_physics(env, ids)}"
     )
     # A single rare drill failure is recoverable. Repeated failures within one
     # drill window, normal race failures and single-world replays require inspection.
@@ -465,6 +587,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._drill_kind = torch.full((self.num_envs,), -1, device=self.device, dtype=torch.long)
             self._last_invalid_step = -self._drill_steps - 1
             self._invalid_reset_count = 0
+            self._control_history = deque(maxlen=4)
             self._peak_speed = torch.zeros_like(self._finish_seconds)
             self._down_rays = self._commands.new_zeros((self.num_envs, 1, 3))
             self._down_rays[..., 2] = -1.0
@@ -488,7 +611,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         if self.track.level == RaceLevel.LEVEL3 and cfg.rewards.c2_stage:
             self._ankle_pitch_ids, _ = self._robot.find_joints([".*_ankle_pitch_joint"])
             self._mass_properties = g1_mass_properties(self._robot, self.device)
-            print(f"[C.2.{cfg.rewards.c2_stage}] drills={int(self._drill.sum())} weights={cfg.rewards.c2_weights}")
+            weights = dict(cfg.rewards.c2_weights)
+            if cfg.rewards.c2_stage >= 2:
+                weights.update(cfg.rewards.c2_stability_weights)
+            print(f"[C.2.{cfg.rewards.c2_stage}] drills={int(self._drill.sum())} weights={weights}")
         self._arm_joint_ids, _ = self._robot.find_joints(
             [
                 ".*_shoulder_pitch_joint",
@@ -545,6 +671,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                     self._robot.write_root_velocity_to_sim_index(root_velocity=velocity, env_ids=ids)
         self._actions = actions.clone()
         self._processed_actions = self.cfg.action_scale * self._actions + self._robot.data.default_joint_pos.torch
+        if self.track.level == RaceLevel.LEVEL3:
+            # Snapshot simulator views before stepping. Keep on device until a failure needs inspection.
+            data = self._robot.data
+            self._control_history.append(torch.cat((
+                self._actions.detach(), data.joint_vel.torch, data.root_lin_vel_w.torch, data.root_ang_vel_w.torch,
+            ), dim=1))
 
     def _apply_action(self) -> None:
         self._robot.set_joint_position_target_index(target=self._processed_actions)
@@ -786,6 +918,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                     if not cohort.any():
                         continue
                     ids = env_ids[cohort]
+                    if self._pedals.stability is not None:
+                        self._pedals.stability.log(self, extras, prefix, ids)
                     trials = self._pedals.recovery_trial[ids].sum()
                     extras[f"Metrics/{prefix}_trials"] = trials.float()
                     for name in ("pushed", "stood", "resumed"):
@@ -811,9 +945,14 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                         extras[f"Metrics/{prefix}_high_offset_m"] = offset / (frames - unsupported).clamp_min(1)
                 if cfg.c2_stage and self.num_envs == 1 and episode_steps[0] > 1:
                     kind = int(previous[0])
+                    stability = self._pedals.stability
+                    followup = ""
+                    if stability is not None:
+                        followup = (f" dynamic={int(stability.dynamic[0])} stable_2s={int(stability.earned[0, 2])}"
+                                    f" refell_2s={int(stability.refell[0])}")
                     print(f"[C.2] start={DRILL_NAMES[kind] if kind >= 0 else 'standing'} "
                           f"trial={int(self._pedals.recovery_trial[0])} stood={int(self._pedals.stood[0])} "
-                          f"resumed={int(self._pedals.resumed[0])}")
+                          f"resumed={int(self._pedals.resumed[0])}{followup}")
             self._pedals.reset(env_ids)
         for name, total in self._hip_metric_sums.items():
             rate = (total[env_ids] / episode_steps).mean()

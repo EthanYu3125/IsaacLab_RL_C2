@@ -1,62 +1,47 @@
-# G1 C.2 起身訓練
+# G1 C.2.2 起身穩定訓練
 
-在伺服器專案根目錄執行。沿用 `Miislab-G1-C1-Direct-v1` 入口，`env.rewards.c2_stage` 選階段，省略時仍跑 C.1。分組、獎勵及推擠設定都在 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py) 的 `RewardsCfg`。啟動時核對終端的階段、專練數量及 `weights`。若 `env.yaml` 在環境建立前匯出，覆寫的權重以 `c2_weights` 為準。
+在伺服器專案根目錄執行。沿用 C.1 任務入口，`env.rewards.c2_stage=2` 啟用 C.2.2。起始模型選 C.2.1 的 `agent_91200.pt`，同輪的 `agent_97200.pt` 可作對照。兩者尚未獨立回放排名。
 
-## C.2.1　先比較兩個起始模型
-
-固定 LEVEL3、512 個環境、seed 42、每次更新 24 步。兩組各短訓 300 次更新，分開保留輸出目錄。正常跑步 307 個、深蹲 102 個、前後傾半蹲共 52 個、自然跌倒 51 個。專練 8 秒，正常回合上限 140 秒。
-
-**A 組從 C.1 的 108000 步開始**
-
-```bash
-uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none --max_iterations 300 \
-  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_15-05-11_ppo_torch/checkpoints/agent_108000.pt env.rewards.c2_stage=1
-```
-
-**B 組從 W1 的 6000 步開始**
-
-```bash
-uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none --max_iterations 300 \
-  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-16_21-33-53_ppo_torch/checkpoints/agent_6000.pt env.rewards.c2_stage=1
-```
-
-比較兩組的 `agent_7200.pt`。先看能否站穩、續行，再確認正常起跑與柱林通過率。短訓只有一批完整自然跌倒回合。正式訓練用入選組的原始指令移除 `--max_iterations 300`，預設 5,000 次更新，每 1,200 步存檔。若兩組都還站不穩，先看下方診斷。
-
-## C.2.2　混入五種倒地開局
-
-將 `C21_RUN`、`STEP` 換成已驗收的 C.2.1 目錄與步數。每次重設時，約一半專練改為仰躺、俯臥、左右側躺或坐姿。分開看 `floor_*` 與蹲起結果。
+## 正式訓練
 
 ```bash
 uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none \
-  --checkpoint logs/skrl/humanoid_gait_rl_g1/C21_RUN/checkpoints/agent_STEP.pt env.rewards.c2_stage=2
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_16-32-12_ppo_torch/checkpoints/agent_91200.pt env.rewards.c2_stage=2
 ```
 
-## C.2.3　推擠後恢復
+確認終端出現 `[C.2.2] drills=128`。LEVEL3、seed 42、5,000 次更新，共 120,000 步。每 1,200 步存檔。短訓可在 `--viz none` 後加 `--max_iterations 300`，7,200 步只涵蓋一批完整自然跌倒回合。
 
-確認倒地能續行後再接續 C.2.2。每 8 秒只對仍在跑步的自然跌倒組加入隨機方向的水平速度增量 0.3–0.9 m/s。單環境回放關閉推擠。
+| 512 個環境 | 數量 | 重設方式 |
+|---|---:|---|
+| 保留跑步 | 307 | 正常起跑，跌倒重設 |
+| 自然跌倒 | 77 | 正常起跑，跌倒後繼續，140 秒結算 |
+| 蹲起專練 | 51 | 34 深蹲、17 前後傾半蹲，8 秒 |
+| 倒地專練 | 77 | 隨機仰躺、俯臥、左右側躺或坐姿，8 秒 |
 
-```bash
-uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none \
-  --checkpoint logs/skrl/humanoid_gait_rl_g1/C22_RUN/checkpoints/agent_STEP.pt env.rewards.c2_stage=3
-```
+本輪不推擠。保持巡航提示與柱林、彎道降速。分組、獎勵及門檻在 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py) 的 `RewardsCfg`。環境建立時依序套用 `c2_weights` 和 `c2_stability_weights`。若 `env.yaml` 保留初始化前的數值，以終端的階段、專練數量與生效權重核對。
+
+## 站穩與續跑
+
+骨盆至少 60 cm 且軀幹無明顯接觸力，維持 0.5 秒。任一路徑成功後，用 0.5 秒恢復踩踏與速度獎勵。站起後沿賽道再前進 1 m 且姿態達標、有腳落地，才記續跑。
+
+- 靜態要求直立投影至少 0.85、垂直速度絕對值低於 0.5 m/s，持續有腳承重。
+- 動態要求直立投影至少 0.80、沿賽道切線淨前進至少 0.30 m。25 步中至少 5 步腳部承重，連續騰空最多 6 步，最後一步也要落腳。
+- 首次站起後連續保持高度、直立、軀幹無明顯接觸且騰空不超時，滿 0.5／1／2 秒各加 2／3／5 分。兩秒內再次跌倒扣 5 分。各事件每回合只計一次。
 
 ## 回放與選模
 
-把 `RUN` 與 `STEP` 換成候選目錄與步數，階段填該輪的值。預設正常起跑。驗收專練時在指令尾端加 `env.rewards.level3_drill_replay=true`。兩種回放各 20 回合，保留終端、Git SHA、checkpoint、訓練指令、參數和 TensorBoard 事件檔。
+下方可直接回放起始模型作基準。驗收新模型時，替換成新輸出目錄與檔名。預設正常起跑，專練回放在指令最後加 `env.rewards.level3_drill_replay=true`。兩種回放各 20 回合。
 
 ```bash
 uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs 1 --visualizer newton_gl \
-  --checkpoint logs/skrl/humanoid_gait_rl_g1/RUN/checkpoints/agent_STEP.pt env.rewards.c2_stage=1
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_16-32-12_ppo_torch/checkpoints/agent_91200.pt env.rewards.c2_stage=2
 ```
 
-在 TensorBoard 的 `Metrics/` 分別看 `squat_*`、`lean_*`、`floor_*`、`drill_*`（專練合計）與 `recovery_*`（一般起跑後跌倒）。先確認 `trials > 0`。高度事件只記有效跨越，半蹲可能一開始就高於 45 cm。
-
-| 觀察結果 | 優先檢查 |
+| 觀察重點 | 檢查方式 |
 |---|---|
-| 高度夠卻站不穩 | `high_frames > 0` 時看 55 cm 以上的支撐不足占比 `high_unsupported`、支撐時質心偏移 `high_offset_m`、水平速度 `high_speed_mps`、傾倒角速度 `high_tilt_rad_s` |
-| 只能短暫穩定 | 比較 `hold_100ms`、`hold_250ms`、`stood`。前兩項要求 55 cm、低速且質心靠近支撐，站穩另要求 60 cm 並連續穩定 0.5 秒 |
-| 站穩後又跌倒 | 比較 `stood`、沿賽道前進 1 m 的 `resumed` 與含過渡時間的 `recovering_seconds` |
-| 步態退化 | 比較正常起跑、柱林、合法完賽率與時間，保留 W1 的柱林及彎道降速 |
-| `invalid_drill_resets_total` 增加 | 保留 `[LEVEL3] isolated drill reset` 整行，確認開局姿態、異常項和關節峰值 |
+| 完賽率 | 終端每 7,000 步的 `race_finished` 為自然跌倒組完賽數／完整回合數。`finished_after_fall` 僅看首次完賽前曾跌倒的回合。跨批加總分子及分母，分母為 0 時不計。單一模型另看回放的 `LEVEL3 finished` |
+| 起身穩定 | TensorBoard 的 `Metrics/recovery_*` 看自然跌倒，`floor_*` 看倒地專練，`squat_*`、`lean_*` 看蹲起。比較 `stood`、`resumed`、`dynamic_stands`、`static_stands` |
+| 二次跌倒 | 先確認 `observed_2s > 0`。`stable_2s` 和 `refell_2s` 只計首次站起後有完整兩秒紀錄的樣本。短暫失穩但未跌倒可能兩者都未達成 |
+| 跑步與數值穩定 | 比較柱林通過率、完賽時間、`Loss / Value loss` 及 `Metrics/invalid_drill_resets_total`。保留 `[LEVEL3] isolated drill reset` 整行與 `pre_physics_oldest_first` 最近四步的動作、關節速度及根部速度 |
 
-C.1 舊指令保留在 Git 版本 `17a0fa4`。
+保留 Git SHA、指令、參數、訓練終端、事件檔及逐回合回放結果。C.2.1 舊指令見 Git 版本 `35dcecf`。C.2.3 待穩定度驗收後再啟用。

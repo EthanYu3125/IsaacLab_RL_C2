@@ -126,7 +126,22 @@ class RewardsCfg:
     c2_stage = 0
     c2_drill_fraction = 0.30  # 512 中 307 跑步、154 專練、51 自然跌倒。先看兩組 stood、resumed。
     c2_squat_fraction = 0.20  # C.2.1 深蹲佔全部環境的比例，其餘專練為前後傾半蹲。
-    c2_floor_share = 0.50  # C.2.2 起把專練中的一半換成 C.1 五種倒地開局。
+    # C.2.2／3 固定分組。512 個環境中 307 跑步、77 自然跌倒、51 蹲起、77 倒地。
+    c2_stability_drill_fraction = 0.25
+    c2_floor_share = 0.60  # 專練中 60% 為五種倒地開局，剩餘沿用深蹲與半蹲的 2:1 比例。
+    c2_stand_height = 0.60  # m，靜態與動態起身都須維持 level3_stand_seconds。
+    c2_dynamic_up = 0.80  # 動態允許跑步前傾，靜態仍須 0.85。
+    c2_dynamic_progress_m = 0.30  # 同一觀察窗內沿賽道切線的淨前進量。
+    c2_max_air_s = 0.12  # 最長連續騰空。太久、軀幹碰地或姿態過低都會中斷判定。
+    c2_min_load_fraction = 0.20  # 0.5 秒內至少 5 步承重，最後一步也須有足部支撐。
+    c2_stability_weights = {
+        "recovery_balance": 4.0, "recovery_stable_hold": 5.0, "recovery_angular_damping": -0.25,
+    }
+    # 首次站起才啟動觀察，時間從站穩的下一步算起。比較 stable_2s 與 refell_2s。
+    recovery_stable_05s = 2.0
+    recovery_stable_1s = 3.0
+    recovery_stable_2s = 5.0
+    recovery_refall_2s = -5.0  # 兩秒內再跌倒只扣一次，二次起身不能重領事件分。
     c2_deep_knee = 1.88  # 以下為弧度。由腳底水平反推髖屈角與骨盆高度。
     c2_half_knee = 1.55
     c2_ankle_pitch = -0.58
@@ -214,6 +229,14 @@ def configure_c2(cfg):
     cfg.level3_drill_fraction = cfg.c2_drill_fraction
     for name, weight in cfg.c2_weights.items():
         setattr(cfg, name, weight)
+    if cfg.c2_stage >= 2:
+        if not (0 < cfg.c2_stability_drill_fraction <= 1 - cfg.level3_gait_fraction
+                and 0 < cfg.c2_min_load_fraction <= 1 and 0 <= cfg.c2_max_air_s < cfg.level3_stand_seconds
+                and 0.5 <= cfg.c2_dynamic_up <= 1 and cfg.c2_dynamic_progress_m > 0 and cfg.c2_stand_height >= 0.45):
+            raise ValueError("Invalid C.2 stability curriculum or dynamic stand criteria")
+        cfg.level3_drill_fraction = cfg.c2_stability_drill_fraction
+        for name, weight in cfg.c2_stability_weights.items():
+            setattr(cfg, name, weight)
 
 
 def level3_reset_mask(count, device, cfg):
@@ -329,6 +352,10 @@ def pedal_scores(env, cfg, metrics):
             bonuses["recovery_balance"] = state.balance
             bonuses["recovery_stable_hold"] = state.hold_gain
             bonuses["recovery_angular_damping"] = state.damping
+            if cfg.c2_stage >= 2:
+                for i, key in enumerate(("recovery_stable_05s", "recovery_stable_1s", "recovery_stable_2s")):
+                    bonuses[key] = state.stability_events[:, i].float() / env.step_dt
+                bonuses["recovery_refall_2s"] = state.refall_event.float() / env.step_dt
         if cfg.pedal_b2:
             bonuses["pedal_rate_gap"] *= state.gait_scale if cfg.c2_stage else ~state.down
     else:
