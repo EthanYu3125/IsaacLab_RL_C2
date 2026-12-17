@@ -12,7 +12,7 @@ def test_penetration_uses_body_vertices_and_each_worlds_drivable_surface():
     wide = level3.with_lane_width(4.2)
     center, normal = level3.frame(np.mean(level3.raised_sections["Hill"]))
     hill_edge = center + 1.65 * normal
-    pillar_start = level3.pillar_sections[1][0][-1]  # The last row's single pillar is on the centerline.
+    pillar_start = level3.pillar_sections[1][0][0]  # The first row's single pillar is on the centerline.
     pillar_xy, _ = level3.frame(pillar_start + level3.pillar_depth / 2)
     layouts = [(flat, False), (flat, False), (wide, False), (narrow, False), (wide, True)]
     origins = torch.tensor([[0, 0, 0], [20, 5, 0], [40, 60, 0], [50, 100, 0], [-20, -50, 0]], dtype=torch.float32)

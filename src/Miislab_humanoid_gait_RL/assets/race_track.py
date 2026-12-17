@@ -112,7 +112,7 @@ class RaceTrack:
     pillar_row_spacing = 1.275
     level3_length = 200.0
     pillar_rows = ((-1, 1), (0,), (-1, 0, 1), (-1, 1), (0,))
-    small_pillar_rows = ((-1, 0, 1), (-1, 1), (0,))
+    small_pillar_rows = ((0,), (-1, 1), (-1, 0, 1))
 
     def __init__(self, level=RaceLevel.LEVEL1, width=None, sprint_length=10.0, oval_length=50.0):
         self.level = RaceLevel(level)
@@ -181,8 +181,7 @@ class RaceTrack:
         if self.level == RaceLevel.LEVEL3:
             layouts = (
                 (0.296809, self.pillar_rows),
-                (0.036, self.small_pillar_rows),
-                (0.518, self.small_pillar_rows[::-1]),
+                (0.518, self.small_pillar_rows),
             )
             self.pillar_sections = [
                 (
@@ -237,14 +236,6 @@ class RaceTrack:
         track = copy(self)
         track.width = width
         track.spacing += width - self.width
-        track.__dict__.pop("pieces", None)
-        return track
-
-    def with_swapped_small_pillar_layouts(self) -> RaceTrack:
-        """Swap the two small groves' row patterns while keeping their locations and bounds."""
-        track = copy(self)
-        main, (first_starts, first_rows), (second_starts, second_rows) = self.pillar_sections
-        track.pillar_sections = [main, (first_starts, second_rows), (second_starts, first_rows)]
         track.__dict__.pop("pieces", None)
         return track
 

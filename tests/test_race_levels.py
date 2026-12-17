@@ -24,7 +24,7 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
     ideal_time = float((race.ds / race.speed).sum())
     if level == RaceLevel.LEVEL3:
         assert track.width == 3.5
-        assert ideal_time == pytest.approx(202.8, abs=0.2)
+        assert ideal_time == pytest.approx(202.1, abs=0.2)
     else:
         assert track.width == 2.5
         assert ideal_time < timeout
@@ -109,7 +109,7 @@ def test_level3_uses_fixed_terrain_speeds_in_both_directions():
         torch.testing.assert_close(race.commands(xy, yaw)[:, 0], race.speed[index].expand(2))
 
 
-@pytest.mark.parametrize("section", [0, 1, 2])
+@pytest.mark.parametrize("section", [0, 1])
 def test_level3_reduces_speed_three_metres_before_each_pillar_entrance(section):
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 2, "cpu")
@@ -150,8 +150,8 @@ def test_stationary_timeout_uses_fixed_radius_and_resets_only_selected_worlds():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("section", [0, 1, 2])
-def test_pillar_membership_and_progress_blend_in_both_directions(section):
+@pytest.mark.parametrize("section", [0, 1])
+def test_pillar_membership_in_both_directions(section):
     track = RaceTrack(RaceLevel.LEVEL3)
     race = RaceProgress(track, 2, "cpu")
     first, last = track.pillar_section_bounds[section]
@@ -163,16 +163,36 @@ def test_pillar_membership_and_progress_blend_in_both_directions(section):
         race.update(torch.as_tensor(np.stack(positions), dtype=torch.float32))
         return race.in_pillars.clone()
 
-    for stations, inside, expected in (
-        ([first - 0.01, last + 0.01], False, [0.0, 0.0]),
-        ([first + 0.01, last - 0.01], True, [0.01, 0.01]),
-        ([first + 0.25, last - 0.75], True, [0.25, 0.75]),
-        ([first + 1.10, last - 1.10], True, [1.0, 1.0]),
+    for stations, inside in (
+        ([first - 0.01, last + 0.01], False),
+        ([first + 0.01, last - 0.01], True),
+        ([last - 0.01, first + 0.01], True),
+        ([last + 0.01, first - 0.01], False),
     ):
         assert sample(stations).tolist() == [inside, inside]
-        torch.testing.assert_close(race.pillar_progress_blend, torch.tensor(expected), atol=0.003, rtol=0.0)
+    sample([first + 1.1, last - 1.1])
     race.reset(torch.tensor([0]))
-    torch.testing.assert_close(race.pillar_progress_blend, torch.tensor([0.0, 1.0]))
+    assert race.in_pillars.tolist() == [False, True]
+
+
+@pytest.mark.unit
+def test_removed_pillar_grove_is_regular_road_in_both_directions():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 2, "cpu", pillar_route_guidance=True)
+    race.reset(torch.arange(2))
+    for stations in zip(np.linspace(2.5, 11.0, 35), np.linspace(11.0, 2.5, 35), strict=True):
+        travel = (stations[0], track.length - stations[1])
+        race.gate[:] = torch.tensor([math.floor(s / track.length * len(race.gates)) for s in travel])
+        frames = [track.frame(s) for s in stations]
+        xy = torch.as_tensor(np.stack([point for point, _ in frames]), dtype=torch.float32)
+        yaw = torch.tensor([math.atan2(-n[0], n[1]) + i * math.pi for i, (_, n) in enumerate(frames)])
+        race.update(xy)
+        torch.testing.assert_close(race.commands(xy, yaw)[:, 0], torch.ones(2))
+        assert not race.in_pillars.any()
+        assert not race.approaching_pillars.any()
+        assert not race.pillar_guidance_active.any()
+        assert not race.pillar_passed.any()
+        assert not race.pillar_rows_passed.any()
 
 
 @pytest.mark.unit
@@ -184,7 +204,7 @@ def test_level3_awards_each_section_and_pillar_row_in_both_directions():
         xy = torch.as_tensor(np.stack([track.frame(s)[0] for s in (station, -station)]), dtype=torch.float32)
         race.update(xy)
         payouts += torch.stack((race.terrain_passes, race.pillar_passed, race.pillar_rows_passed))
-    assert payouts.tolist() == [[7, 7], [3, 3], [11, 11]]
+    assert payouts.tolist() == [[7, 7], [2, 2], [8, 8]]
     assert race._terrain_paid.all()
     race.reset(torch.tensor([0]))
     assert not race._terrain_paid[0].any()
@@ -249,33 +269,28 @@ def test_level3_pass_requires_continuous_traversal_and_pays_once(interruption, k
 def test_pillar_rows_and_nominal_terrain_heights(width_scale):
     width = 3.5 * width_scale
     track = RaceTrack(RaceLevel.LEVEL3).with_lane_width(width)
-    _, lower, upper = track.pillar_section_bounds
-    assert 0.0 < lower[0] < lower[1] < track.raised_sections["Hill"][0]
-    assert track.surface_bends[1, 1] < upper[0] < upper[1] < track.raised_sections["Rough"][0]
-    for variant, small_forms in (
-        (track, ((3, 2, 1), (1, 2, 3))),
-        (track.with_swapped_small_pillar_layouts(), ((1, 2, 3), (3, 2, 1))),
-    ):
-        pillars = iter(p for p in variant.pieces if p.name.startswith("Pillar"))
-        forms = tuple(tuple(map(len, rows)) for _, rows in variant.pillar_sections)
-        assert forms == ((2, 1, 3, 2, 1), *small_forms)
-        np.testing.assert_array_equal(variant.pillar_section_bounds, track.pillar_section_bounds)
-        for starts, rows in variant.pillar_sections:
-            np.testing.assert_allclose(np.diff(starts), 1.275)
-            for start, sides in zip(starts, rows, strict=True):
-                size = 0.32
-                point, normal = track.frame(start + (track.pillar_depth - size) / 2)
-                edges = [(next(pillars).vertices[[0, 3], :2] - point) @ normal for _ in sides]
-                half = width / 2 - 0.005
-                np.testing.assert_allclose(np.diff(edges, axis=1), size)
-                gaps = np.diff(np.r_[-half, np.ravel(edges), half])[::2]
-                equal_gap = (2 * half - len(sides) * size) / (len(sides) + 1)
-                if len(sides) == 3 and equal_gap < 0.50:
-                    assert (gaps[1:-1] >= 0.50).all()
-                    np.testing.assert_allclose(gaps[[0, -1]], 0.415, atol=2e-4)
-                else:
-                    np.testing.assert_allclose(gaps, equal_gap)
-        assert next(pillars, None) is None
+    main, opposite = track.pillar_section_bounds
+    assert main.mean() == pytest.approx(0.296809 * track.length)
+    assert track.surface_bends[1, 1] < opposite[0] < opposite[1] < track.raised_sections["Rough"][0]
+    pillars = iter(p for p in track.pieces if p.name.startswith("Pillar"))
+    forms = tuple(tuple(map(len, rows)) for _, rows in track.pillar_sections)
+    assert forms == ((2, 1, 3, 2, 1), (1, 2, 3))
+    for starts, rows in track.pillar_sections:
+        np.testing.assert_allclose(np.diff(starts), 1.275)
+        for start, sides in zip(starts, rows, strict=True):
+            size = 0.32
+            point, normal = track.frame(start + (track.pillar_depth - size) / 2)
+            edges = [(next(pillars).vertices[[0, 3], :2] - point) @ normal for _ in sides]
+            half = width / 2 - 0.005
+            np.testing.assert_allclose(np.diff(edges, axis=1), size)
+            gaps = np.diff(np.r_[-half, np.ravel(edges), half])[::2]
+            equal_gap = (2 * half - len(sides) * size) / (len(sides) + 1)
+            if len(sides) == 3 and equal_gap < 0.50:
+                assert (gaps[1:-1] >= 0.50).all()
+                np.testing.assert_allclose(gaps[[0, -1]], 0.415, atol=2e-4)
+            else:
+                np.testing.assert_allclose(gaps, equal_gap)
+    assert next(pillars, None) is None
 
     tops = {
         kind: sorted({round(float(z), 6) for p in track.pieces if p.name.startswith(kind) for z in p.vertices[:4, 2]})
@@ -329,7 +344,7 @@ def test_training_uses_fixed_square_pillar_layouts(monkeypatch, randomize_width)
     assert (np.bincount(choices, minlength=len(layouts)) > 0).all()
     assert {t.pillar_shape for t, _ in layouts} == {PillarShape.SQUARE}
     assert {tuple(tuple(map(len, rows)) for _, rows in t.pillar_sections) for t, _ in layouts} == {
-        ((2, 1, 3, 2, 1), (3, 2, 1), (1, 2, 3)),
+        ((2, 1, 3, 2, 1), (1, 2, 3)),
     }
 
 
@@ -750,7 +765,7 @@ def test_obstacles_and_friction_are_in_collision_asset(shape):
     parts = {p.name.split("_")[0] for p in track.pieces if p.collision}
     assert {"Pillar", "Box", "Stair", "Rough", "Wave", "Hill", "Fence"} <= parts
     pillars = [p for p in track.pieces if p.name.startswith("Pillar")]
-    assert len(pillars) == 21
+    assert len(pillars) == 15
     vertex_counts = {PillarShape.SQUARE: 8, PillarShape.CIRCLE: 32, PillarShape.TRIANGLE: 6, PillarShape.HEXAGON: 12}
     for pillar in pillars:
         prim = stage.GetPrimAtPath(f"/RaceTrack/{pillar.name}")

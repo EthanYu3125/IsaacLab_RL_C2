@@ -1,4 +1,4 @@
-"""Per-environment tracking for alternating touchdowns and sustained support."""
+"""Per-environment tracking for foot landings and sustained support."""
 
 from __future__ import annotations
 
@@ -11,21 +11,17 @@ if TYPE_CHECKING:
 
 
 class AlternatingTouchdowns:
-    """Track changes in foot support and enforce alternating rewarded landings."""
+    """Track support, same-foot forward strides, and which foot leads."""
 
     def __init__(self, count: int, device: torch.device | str):
         self.support = torch.zeros((count, 2), dtype=torch.bool, device=device)
-        self.awarded = torch.zeros(count, dtype=torch.bool, device=device)
-        self.reward_scale = torch.zeros(count, device=device)
-        self.forward_step_length = torch.zeros_like(self.reward_scale)
+        self.forward_step_length = torch.zeros(count, device=device)
         self._last_landing_xy = torch.zeros((count, 2, 2), device=device)
         self._has_landed = torch.zeros_like(self.support)
         self.double_support_steps = torch.zeros(count, dtype=torch.long, device=device)
         self.same_lead_steps = torch.zeros_like(self.double_support_steps)
-        self.forward_gait = torch.zeros_like(self.awarded)
+        self.forward_gait = torch.zeros(count, dtype=torch.bool, device=device)
         self._leading_foot = torch.zeros(count, device=device)
-        self._expect_first_foot = torch.zeros_like(self.awarded)
-        self._last_reward_step = torch.full((count,), -1, dtype=torch.long, device=device)
 
     def update(
         self,
@@ -60,16 +56,6 @@ class AlternatingTouchdowns:
         self._last_landing_xy.copy_(torch.where(valid_landings[..., None], foot_xy, self._last_landing_xy))
         self._has_landed |= valid_landings
 
-        first_reward = self._last_reward_step < 0
-        min_length = cfg.touchdown_min_step_length
-        first_foot = landed[:, 0] & (left_step_length >= min_length) & (first_reward | self._expect_first_foot)
-        second_foot = landed[:, 1] & (-left_step_length >= min_length) & (first_reward | ~self._expect_first_foot)
-        ready = first_reward | (step - self._last_reward_step >= cfg.touchdown_min_interval_steps)
-        self.awarded[:] = valid_landing & ready & (first_foot | second_foot)
-        length_error = (left_step_length.abs() - cfg.touchdown_target_step_length) / cfg.touchdown_step_length_std
-        self.reward_scale.copy_(torch.where(self.awarded, (1.0 + length_error.square()).reciprocal(), 0.0))
-        self._expect_first_foot[:] = torch.where(self.awarded, ~first_foot, self._expect_first_foot)
-        self._last_reward_step[:] = torch.where(self.awarded, step, self._last_reward_step)
         self.double_support_steps[:] = torch.where(support.all(dim=1), self.double_support_steps + 1, 0)
         self.support.copy_(support)
 
@@ -88,8 +74,6 @@ class AlternatingTouchdowns:
 
     def reset(self, env_ids: torch.Tensor) -> None:
         self.support[env_ids] = False
-        self.awarded[env_ids] = False
-        self.reward_scale[env_ids] = 0.0
         self.forward_step_length[env_ids] = 0.0
         self._last_landing_xy[env_ids] = 0.0
         self._has_landed[env_ids] = False
@@ -97,5 +81,3 @@ class AlternatingTouchdowns:
         self.same_lead_steps[env_ids] = 0
         self.forward_gait[env_ids] = False
         self._leading_foot[env_ids] = 0
-        self._expect_first_foot[env_ids] = False
-        self._last_reward_step[env_ids] = -1

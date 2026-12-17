@@ -10,7 +10,6 @@ from .pillar_guidance import PillarRouteGuidance
 STATIONARY_RADIUS_M = 0.30
 STATIONARY_TIMEOUT_S = 3.0
 PILLAR_APPROACH_DISTANCE_M = 3.0
-PILLAR_PROGRESS_BLEND_DISTANCE_M = 1.0
 
 
 class RaceProgress:
@@ -43,7 +42,6 @@ class RaceProgress:
             self.pillar_guidance = PillarRouteGuidance(
                 track, [track.width] * count if lane_widths is None else lane_widths, device
             )
-        self.pillar_progress_blend = torch.zeros_like(self.forward_progress)
         self.approaching_pillars = torch.zeros_like(self.in_pillars)
         self.terrain_passes = torch.zeros(count, device=device, dtype=torch.long)
         self.pillar_passed = torch.zeros_like(self.terrain_passes)
@@ -157,7 +155,6 @@ class RaceProgress:
         self.forward_progress[ids] = 0
         self.in_pillars[ids] = False
         self.pillar_guidance_active[ids] = False
-        self.pillar_progress_blend[ids] = 0.0
         self.approaching_pillars[ids] = False
         self.terrain_passes[ids] = 0
         self.pillar_passed[ids] = 0
@@ -243,9 +240,7 @@ class RaceProgress:
         if self._level3:
             entries, exits = self._route_pillar_bounds[self._route].unbind(dim=-1)
             course_station = (station % self.track.length)[:, None]
-            depth = torch.minimum(course_station - entries, exits - course_station).amax(dim=1)
-            self.in_pillars.copy_(depth >= 0.0)
-            self.pillar_progress_blend.copy_((depth / PILLAR_PROGRESS_BLEND_DISTANCE_M).clamp(0.0, 1.0))
+            self.in_pillars.copy_(((course_station >= entries) & (course_station <= exits)).any(dim=1))
         inside = nearest_distance_sq <= self.half_widths.square()
         eligible = inside & self._on_course
         if self._level3:

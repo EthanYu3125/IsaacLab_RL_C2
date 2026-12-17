@@ -52,39 +52,35 @@ def test_track_scan_uses_world_lane_width():
 
 
 @pytest.mark.parametrize("shape", list(PillarShape))
-def test_track_scan_detects_each_worlds_small_pillar_layout(shape):
+def test_track_scan_detects_remaining_small_grove_and_clear_starting_straight(shape):
     track = RaceTrack(RaceLevel.LEVEL3).with_pillar_shape(shape)
-    variants = [track, track.with_swapped_small_pillar_layouts()]
-    meshes = []
-    for variant in variants:
-        colliders = [piece for piece in variant.pieces if piece.collision]
-        vertices, faces = combine_piece_meshes(colliders)
-        meshes.append(convert_to_warp_mesh(vertices, faces, "cpu"))
+    vertices, faces = combine_piece_meshes([piece for piece in track.pieces if piece.collision])
+    mesh = convert_to_warp_mesh(vertices, faces, "cpu")
 
     starts, _ = track.pillar_sections[1]
-    (first_point, first_normal), (middle_point, middle_normal), (last_point, last_normal) = [
+    (first_point, _), (middle_point, middle_normal), (last_point, last_normal) = [
         track.frame(start + track.pillar_depth / 2) for start in starts
     ]
     outer = 0.32 + (track.width - 0.010 - 3 * 0.32) / 4
     pair_center = (0.32 + (track.width - 0.010 - 2 * 0.32) / 3) / 2
+    former_pillar, _ = track.frame(0.036 * track.length + track.pillar_row_spacing)
     xy = np.stack(
         [
-            first_point + first_normal * outer,
+            former_pillar,
+            first_point,
             middle_point,
             middle_point + middle_normal * pair_center,
             last_point + last_normal * outer,
         ]
     )
-    ray_starts = torch.tensor(np.column_stack([xy, np.full(len(xy), 2.0)]), dtype=torch.float32).repeat(2, 1, 1)
+    ray_starts = torch.tensor(np.column_stack([xy, np.full(len(xy), 2.0)]), dtype=torch.float32)[None]
     ray_directions = torch.zeros_like(ray_starts)
     ray_directions[..., 2] = -1.0
-    mesh_ids = wp.array([mesh.id for mesh in meshes], dtype=wp.uint64, device="cpu")
-    origins = torch.zeros(2, 3)
-    scanner = torch.tensor([[0.0, 0.0, 0.7]] * 2)
+    scanner = torch.tensor([[0.0, 0.0, 0.7]])
     actual = compute_track_heights(
-        meshes[0], torch.zeros_like(ray_starts), ray_starts, ray_directions, scanner, origins, world_mesh_ids=mesh_ids
+        mesh, torch.zeros_like(ray_starts), ray_starts, ray_directions, scanner, torch.zeros_like(scanner)
     )
-    torch.testing.assert_close(actual, torch.tensor([[-0.94, 0.16, -0.94, 0.16], [0.16, 0.16, -0.94, -0.94]]))
+    torch.testing.assert_close(actual, torch.tensor([[0.16, -0.94, 0.16, -0.94, -0.94]]))
 
 
 def test_track_scan_hits_the_simplified_fence_between_posts():

@@ -37,8 +37,8 @@ class RewardsCfg:
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
     termination = -50.0
     obstacle_collision = -15.0
-    track_lin_vel_y_exp = 1.0
-    track_ang_vel_z_exp = 2.0
+    track_lin_vel_y_exp = 0.0
+    track_ang_vel_z_exp = 0.0
     sideways_command_error = 0
     turning_command_error = 0
     ang_vel_xy_l2 = -0.1
@@ -60,7 +60,7 @@ class RewardsCfg:
     upright_height = 0
     knee_ground_contact = -1.0
 
-    # Weights for progress per meter, event bonuses, and penalties per second.
+    # Weights for command tracking, event bonuses, and penalties.
     forward_progress = 5
     finish_bonus = 800.0
     terrain_pass_bonus = 40.0
@@ -76,11 +76,7 @@ class RewardsCfg:
     swing_hip_flexion = 0
     alternating_touchdown = 3.0
     relative_foot_speed_cap = 1.0  # m/s along the torso's forward axis
-    forward_progress_max_stride = 0.5  # m between consecutive landings of the same foot
-    touchdown_min_step_length = 0.20  # m ahead of the other foot, along the course
-    touchdown_target_step_length = 0.30  # m
-    touchdown_step_length_std = 0.10  # m, distance from the target at which the score halves
-    touchdown_min_interval_steps = 18  # Minimum number of policy steps between rewarded landings.
+    forward_progress_max_stride = 0.5  # m, same-foot stride cap for alternating_touchdown
     standstill_speed_threshold = 0.1  # m/s
     pillar_tracking_scale = 0.25
     gait_min_forward_speed = 0.3  # m/s
@@ -260,7 +256,6 @@ def compute_rewards(
     rewards["both_feet_airborne"] = (~support.any(dim=1)).float()
     support_steps = env._touchdowns.double_support_steps
     rewards["prolonged_double_support"] = (support_steps > cfg.double_support_grace_steps).float()
-    rewards["alternating_touchdown"] = env._touchdowns.reward_scale / env.step_dt
     planar_velocity = data.root_lin_vel_w.torch[:, :2]
     planar_speed = torch.linalg.norm(planar_velocity, dim=1)
     rewards["standstill"] = (moving & (planar_speed < cfg.standstill_speed_threshold)).float() / env.step_dt
@@ -269,17 +264,14 @@ def compute_rewards(
     else:
         forward_speed = (planar_velocity * env.race.course_tangent).sum(dim=1)
     stride = env._touchdowns.forward_step_length.clamp_max(cfg.forward_progress_max_stride)
-    forward_progress = stride.masked_fill(~(forward_speed > 0.0), 0.0)
-    if env.track.level == RaceLevel.LEVEL3:
-        # Over a full gait cycle both feet cover the distance travelled by the base.
-        matched_speed = torch.minimum(forward_speed, commands[:, 0]).clamp_min(0.0)
-        speed_progress = 2.0 * matched_speed * torch.exp(-forward_error / cfg.tracking_std**2)
-        blocked = env._failed | env._failure_active | env._fence_contact_active | env._pillar_contact_active
-        speed_distance = (speed_progress * env.step_dt).clamp_max(cfg.forward_progress_max_stride)
-        forward_progress = torch.lerp(
-            forward_progress, speed_distance.masked_fill(blocked, 0.0), env.race.pillar_progress_blend
-        )
-    rewards["forward_progress"] = forward_progress / env.step_dt
+    rewards["alternating_touchdown"] = stride.masked_fill(~(forward_speed > 0.0), 0.0) / env.step_dt
+
+    # Inside a pillar grove, the robot can choose its own lateral motion and heading to clear obstacles.
+    directional_error = sideways_error / cfg.tracking_std**2 + yaw_rate_error / cfg.yaw_tracking_std**2
+    tracking_error = forward_error / cfg.tracking_std**2 + directional_error.masked_fill(in_pillars, 0.0)
+    tracking = torch.where(in_pillars, commands[:, 0].abs() > 0.1, moving | (commands[:, 2].abs() > 0.1))
+    blocked = env._failed | env._failure_active | env._fence_contact_active | env._pillar_contact_active
+    rewards["forward_progress"] = torch.exp(-tracking_error).masked_fill(~tracking | blocked, 0.0)
     if env.track.level == RaceLevel.LEVEL3:
         speed_excess = forward_speed - commands[:, 0]
         overspeed = ((speed_excess - 0.5) / (1.0 - 0.5)).clamp(0.0, 1.0).square()
