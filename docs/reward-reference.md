@@ -2,7 +2,7 @@
 
 適用於[訓練步驟](training-steps.md)的 **C.2.2 平衡優先版**，使用 `c2_stage=2`、`c2_balance_first=true` 及 B2 踩踏。
 
-主表列出 **49 項共用獎勵**。C.c 另加 2 項，C.d 另加 3 項，兩組互斥。附錄列出 15 項未計分的設定。名稱可對照 TensorBoard 的 `Episode_Reward/<名稱>`。
+主表列出 **49 項共用獎勵**。C.c 另加 2 項，C.d 另加 3 項，C.e、C.f 各加 1 項，四組互斥。附錄列出 15 項未計分的設定。名稱可對照 TensorBoard 的 `Episode_Reward/<名稱>`。
 
 ## 如何讀取權重
 
@@ -11,6 +11,22 @@
 - 步態獎勵暫停時，動作變化懲罰降至 10%，關節加速度、機身角速度、髖部及軀幹偏移懲罰降至 20%。
 
 權重取自 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py) 的 `configure_c2` 套用各階段設定後的數值。起身判定與計分流程見 [env.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/env.py)。
+
+## C.e 專用｜行走步寬
+
+`c_variant=ce` 以機身朝向量左右踝落點的橫向間距。正常步態下同線每次扣 0.5 分，最多扣 1 分。起身期間暫停，恢復步態時按比例計分。
+
+| Reward 名稱 | 功能 | 說明 | 權重 |
+|---|---|---|---:|
+| `ce_step_width` | 避免同線與交叉步 | 左右腳落點間距超出 12–26 cm 時，按偏差平方扣分。 | -0.5 |
+
+## C.f 專用｜起身時減少倒退
+
+`c_variant=cf` 跌倒後緩衝 0.30 秒，至判定站穩為止。超額後退速度最高計 1.50 m/s，每秒最多另扣 12 分，保留原有 `fallen_time`。
+
+| Reward 名稱 | 功能 | 說明 | 權重 |
+|---|---|---|---:|
+| `cf_backward` | 抑制起身後滑 | 沿賽道後退超過 0.10 m/s 時，按超額後退距離扣分。 | -8.0 |
 
 ## C.c 專用｜柱林減速
 

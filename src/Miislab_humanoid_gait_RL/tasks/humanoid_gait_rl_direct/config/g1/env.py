@@ -288,6 +288,38 @@ class RecoveryHeading:
         self.prepared &= ~ready
 
 
+class StepWidth:
+    """Compare successive ankle landings, retaining the last support through flight."""
+
+    def __init__(self, env):
+        self.xy = torch.zeros(env.num_envs, 2, 2, device=env.device)
+        self.contact = torch.zeros(env.num_envs, 2, dtype=torch.bool, device=env.device)
+        self.last = torch.zeros_like(self.contact)
+        self.event = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        self.width = torch.zeros(env.num_envs, device=env.device)
+
+    def reset(self, ids):
+        self.xy[ids] = 0
+        self.contact[ids] = False
+        self.last[ids] = False
+        self.event[ids] = False
+        self.width[ids] = 0
+
+    def update(self, env, forces, gait):
+        data = env._robot.data
+        walking = ((env._commands[:, 0] > 0.1) & (gait > 0) & ~env._fallen & ~env._failed & ~env._finished)
+        loaded = (forces[..., 2] > env.cfg.rewards.c2_support_n) & walking[:, None]
+        landed = loaded & ~self.contact
+        self.contact = loaded
+        # Initial stance seeds the history. Count subsequent double landings only once.
+        self.event = (landed & self.last.flip(1)).any(1)
+        self.last = torch.where(landed.any(1, keepdim=True), landed, self.last) & walking[:, None]
+        self.xy = torch.where(landed[..., None], data.body_pos_w.torch[:, env._feet_body_ids, :2], self.xy)
+        delta = self.xy[:, 0] - self.xy[:, 1]
+        yaw = data.heading_w.torch
+        self.width = delta[:, 1] * yaw.cos() - delta[:, 0] * yaw.sin()
+
+
 class PedalState:
     """Per-world history for ankle winding and one-shot recovery milestones."""
 
@@ -334,10 +366,18 @@ class PedalState:
         self.high_errors = torch.zeros(env.num_envs, 4, device=env.device)
         self.stability = None
         self.heading = None
+        self.step_width = None
+        self.cf_age = None
         if env.track.level == RaceLevel.LEVEL3 and cfg.c2_stage >= 2:
             self.stability = RecoveryStability(env)
             if cfg.c_variant == "cd":
                 self.heading = RecoveryHeading(env)
+            elif cfg.c_variant == "ce":
+                self.step_width = StepWidth(env)
+            elif cfg.c_variant == "cf":
+                self.cf_age = torch.zeros_like(self.hold)
+                self.cf_active = torch.zeros_like(self.recovering)
+                self.cf_grace_steps = math.ceil(cfg.cf_grace_s / env.step_dt)
 
     def reset(self, ids):
         for buffer in (self.previous, self.winding, self.paid_quarters, self.turn_counts, self.rate,
@@ -354,6 +394,11 @@ class PedalState:
             self.stability.reset(ids)
         if self.heading is not None:
             self.heading.reset(ids)
+        if self.step_width is not None:
+            self.step_width.reset(ids)
+        if self.cf_age is not None:
+            self.cf_age[ids] = 0
+            self.cf_active[ids] = False
 
     def update_balance(self, env, support, height, up, vz, active):
         """Reward transfer to planted feet, then a controlled hold. No policy input changes."""
@@ -486,6 +531,12 @@ class PedalState:
                 # Count only ground covered after the balance interval.
                 start |= paused & (self.pause_steps == 0) & ~self.down
             self.recovering &= ~ready
+        if self.cf_age is not None:
+            # A squat drill alone does not start the clock. Continue through partial rises,
+            # then clear it at each stand, including subsequent recoveries in one episode.
+            recovering_fall = self.recovering & (self.down | (self.cf_age > 0)) & ~env._failed & ~env._finished
+            self.cf_age = torch.where(recovering_fall, self.cf_age + 1, 0)
+            self.cf_active = self.cf_age > self.cf_grace_steps
         # Re-anchor after another fall so sliding while down cannot earn progress.
         self.stand_xy = torch.where(start[:, None], xy, self.stand_xy)
         self.stand_direction = torch.where(start[:, None], direction, self.stand_direction)
@@ -555,6 +606,8 @@ class PedalState:
         self.resume_event = torch.zeros_like(self.down)
         if env.track.level == RaceLevel.LEVEL3:
             self.update_level3_recovery(env, support, relative)
+            if self.step_width is not None:
+                self.step_width.update(env, forces, self.gait_scale)
             return
         if not cfg.recovery_training:
             return
@@ -601,6 +654,9 @@ def variant_metrics(sums, ids):
         ("cc_zone", (("cc_zone_mps", "cc_forward"), ("cc_risk_fraction", "cc_risk"))),
         ("cd_lift", (("cd_prepared_rate", "cd_prepared"),)),
         ("cd_stand", (("cd_stand_error_deg", "cd_error"),)),
+        ("ce_steps", (("ce_width_m", "ce_width"), ("ce_narrow_rate", "ce_narrow"),
+                      ("ce_cross_rate", "ce_cross"), ("ce_wide_rate", "ce_wide"))),
+        ("cf_frames", (("cf_backward_mps", "cf_backward_speed"), ("cf_reverse_fraction", "cf_reverse"))),
     ):
         if count in sums:
             n = sums[count][ids].sum()
@@ -800,6 +856,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 print(f"[C.c] pillar braking target={cfg.rewards.cc_target_mps} m/s")
             if cfg.rewards.c_variant == "cd":
                 print(f"[C.d] pre-lift alignment tolerance={cfg.rewards.cd_tolerance_deg} deg")
+            if cfg.rewards.c_variant == "ce":
+                print(f"[C.e] step width={cfg.rewards.ce_min_width_m}..{cfg.rewards.ce_max_width_m} m "
+                      f"weight={cfg.rewards.ce_step_width}")
+            if cfg.rewards.c_variant == "cf":
+                print(f"[C.f] backward tolerance={cfg.rewards.cf_tolerance_mps} m/s "
+                      f"weight={cfg.rewards.cf_backward}")
             print(f"[C.2.{cfg.rewards.c2_stage}] drills={int(self._drill.sum())} weights={weights}")
         self._arm_joint_ids, _ = self._robot.find_joints(
             [
@@ -1169,7 +1231,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                     if self.num_envs == 1:
                         print(f"{group}{key}={float(value):.3f}")
         for name, total in self._hip_metric_sums.items():
-            if name.startswith(("cc_", "cd_")):
+            if name.startswith(("cc_", "cd_", "ce_", "cf_")):
                 index_fill_(total, env_ids, 0.0)
                 continue
             rate = (total[env_ids] / episode_steps).mean()

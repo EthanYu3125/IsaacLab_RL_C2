@@ -303,12 +303,12 @@ def make_c2(stage=1, balance_first=False, variant="base"):
 
 
 def test_variants_select_only_the_balance_baseline():
-    for name in ("cc", "cd"):
+    for name in ("cc", "cd", "ce", "cf"):
         cfg = make_c2(0, variant=name).cfg.rewards
         assert cfg.c2_stage == 2 and cfg.c2_balance_first
         assert cfg.recovery_balance == 6 and cfg.level3_recovery_resume == 6
         assert cfg.level3_drill_fraction == 0.25 and cfg.pillar_proximity == 0
-    for stage, name in [(3, "cc"), (1, "cd"), (0, "cc+cd")]:
+    for stage, name in [(3, "cc"), (1, "cd"), (0, "cc+cd"), (1, "ce"), (3, "cf"), (0, "ce+cf")]:
         try:
             make_c2(stage, variant=name)
         except ValueError:
@@ -398,6 +398,117 @@ def test_cd_yaw_sampling_is_local_and_preserves_horizontal_poses():
     assert torch.allclose(pose[:, 3:].norm(dim=1), torch.ones(5))
     assert (pose[[0, 2, 4], 6] == 1).all()
     assert torch.allclose(pose[rows, 3:5].square().sum(1), torch.full((2,), 0.5))
+
+
+def test_ce_signed_width_rotates_with_heading_and_scores_only_landings():
+    env = make_c2(0, variant="ce")
+    env._drill.zero_()
+    cfg, data = env.cfg.rewards, env._robot.data
+    feet = data.body_pos_w.torch
+    loads = env._contact_sensor.data.net_normal_forces_w_history.torch[:, 0, :2, 2]
+    env._pedals.update(env)
+    state = env._pedals.step_width
+    assert not state.event.any()  # Initial stance.
+    loads.zero_()
+    env._pedals.update(env)
+    data.heading_w.torch[1] = math.pi / 2
+    feet[:, 0, :2] = torch.tensor([[0.45, 0.], [-0.18, 0.45]])
+    loads.fill_(60)
+    env._pedals.update(env)
+    metrics = {}
+    scores = compute_rewards(env, cfg, metrics)
+    assert "cf_backward" not in scores
+    assert torch.allclose(scores["ce_step_width"] * cfg.ce_step_width * env.step_dt, torch.tensor([-0.5, 0.]))
+    rates = variant_metrics(metrics, torch.arange(2))
+    assert torch.isclose(rates["ce_width_m"], torch.tensor(0.09))
+    assert rates["ce_narrow_rate"] == 0.5 and rates["ce_cross_rate"] == 0
+    env._pedals.update(env)
+    assert not compute_rewards(env, cfg, {})["ce_step_width"].any()
+    loads.zero_()
+    env._pedals.update(env)
+    feet[:, 0, :2] = torch.tensor([[0., -0.10], [-0.38, 0.]])
+    loads.fill_(60)
+    env._pedals.update(env)
+    scores = compute_rewards(env, cfg, metrics)
+    assert torch.allclose(scores["ce_step_width"] * cfg.ce_step_width * env.step_dt, torch.tensor([-1., -0.5]))
+    rates = variant_metrics(metrics, torch.arange(2))
+    assert rates["ce_cross_rate"] == rates["ce_wide_rate"] == 0.5
+
+
+def test_ce_remembers_support_through_flight_but_not_reset_or_recovery():
+    env = make_c2(0, variant="ce")
+    env._drill.zero_()
+    state = env._pedals.step_width
+    loads = env._contact_sensor.data.net_normal_forces_w_history.torch[:, 0, :2, 2]
+    loads[:, 1] = 0
+    feet = env._robot.data.body_pos_w.torch
+    feet[:, 0, 1] = 0.08
+    env._pedals.update(env)
+    loads.zero_()
+    env._pedals.update(env)
+    loads[:, 0] = 60
+    env._pedals.update(env)
+    assert not state.event.any()  # Same-foot tap.
+    loads.zero_()
+    env._pedals.update(env)
+    env._pedals.reset(torch.tensor([0]))
+    feet[:, 0, 1] = -0.3  # Swing position must not replace the last landing.
+    feet[:, 1, 1] = -0.08
+    loads[:, 1] = 60
+    env._pedals.update(env)
+    assert state.event.tolist() == [False, True] and torch.isclose(state.width[1], torch.tensor(0.16))
+    env._fallen[0] = True
+    env._commands[1, 0] = 0
+    loads.fill_(60)
+    env._pedals.update(env)
+    assert not state.event.any() and not state.last.any()
+
+
+def test_cf_only_penalizes_excess_reverse_along_track_after_grace():
+    env = make_c2(0, variant="cf")
+    cfg, data = env.cfg.rewards, env._robot.data
+    env.race.lane_speed = lambda xy, vel: (vel[:, 1], torch.ones(2, dtype=torch.bool))
+    data.heading_w.torch.fill_(math.pi)
+    data.root_lin_vel_w.torch[:, :2] = torch.tensor([[2., -1.], [-2., 1.]])
+    env._fallen.fill_(True)
+    env._pelvis_clearance.fill_(0.24)
+    for _ in range(15):
+        step(env, 0.)
+        assert not env._pedals.cf_active.any()
+    step(env, 0.)
+    metrics = {}
+    scores = compute_rewards(env, cfg, metrics)
+    assert "ce_step_width" not in scores and scores["fallen_time"].all()
+    assert torch.allclose(scores["cf_backward"] * cfg.cf_backward, torch.tensor([-7.2, 0.]))
+    rates = variant_metrics(metrics, torch.arange(2))
+    assert rates["cf_backward_mps"] == rates["cf_reverse_fraction"] == 0.5
+    data.root_lin_vel_w.torch[:, 1] = torch.tensor([-5., -0.10])
+    step(env, 0.)
+    assert (compute_rewards(env, cfg, {})["cf_backward"] * cfg.cf_backward).tolist() == [-12., 0.]
+    env._pedals.reset(torch.tensor([0]))
+    assert env._pedals.cf_active.tolist() == [False, True]
+
+
+def test_cf_restarts_grace_after_standing_and_excludes_squat_only():
+    env = make_c2(0, variant="cf")
+    state = env._pedals
+    env._fallen[1] = True
+    env._pelvis_clearance[:] = torch.tensor([0.56, 0.25])
+    for _ in range(20):
+        step(env, 0.)
+    assert state.cf_active.tolist() == [False, True]
+    env._fallen.zero_()
+    env._pelvis_clearance[1] = 0.56
+    step(env, 0.)
+    assert state.cf_active[1]
+    env._pelvis_clearance[1] = 0.74
+    for _ in range(25):
+        step(env, 0.)
+    assert state.stood[1] and not state.cf_active.any() and not state.cf_age.any()
+    env._fallen[1] = True
+    env._pelvis_clearance[1] = 0.25
+    step(env, 0.)
+    assert state.cf_age[1] == 1 and not state.cf_active.any()
 
 
 def test_c22_fixed_cohorts_and_weights():
