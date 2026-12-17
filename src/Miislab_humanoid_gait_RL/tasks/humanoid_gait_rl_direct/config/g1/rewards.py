@@ -124,7 +124,7 @@ class RewardsCfg:
 
     # 共用 C.1 的 PPO、速度、觀測與動作。0 保留 C.1，1 練蹲起，2 混入倒地，3 加入推擠。
     c2_stage = 0
-    # cc、cd、ce、cf 各自載入 C.2.2 平衡優先設定。base 保留原有 CLI 設定。
+    # cc 至 cg 各自載入 C.2.2 平衡優先設定。base 保留原有 CLI 設定。
     c_variant = "base"
     # C.c 僅調整柱林區域的訓練回饋，保留觀測中的比賽速度提示。
     cc_brake_start_m = 2.0  # 骨盆至最近柱體外框距離，開始逐步降低獎勵目標。
@@ -149,6 +149,10 @@ class RewardsCfg:
     cf_tolerance_mps = 0.10  # 允許小幅後移借力。觀察 cf_reverse_fraction 與 cf_backward_mps。
     cf_excess_cap_mps = 1.50  # 超出容許速度的部分封頂，避免衝擊尖峰支配回饋。
     cf_backward = -8.0  # 每超額後退 1 m 扣 8 分，每秒最多扣 12 分，另保留 fallen_time。
+    # C.g.1、C.g.2 共用 cg，僅起始模型不同。沿用 C.f 的緩衝時間、容許速度與上限。
+    cg_backward = -8.0  # 只在足部承重且軀幹離地時漸增。觀察 cg_rise_p95_s、cg_timeout_over_10s。
+    cg_start_height = 0.45  # 骨盆離地低於此值可自由後移，到 c2_stand_height (0.60 m) 才全額。
+    cg_start_up = 0.50  # 機身直立度低時也放寬，到 c2_dynamic_up (0.80) 才全額。
     c2_drill_fraction = 0.30  # 512 中 307 跑步、154 專練、51 自然跌倒。先看兩組 stood、resumed。
     c2_squat_fraction = 0.20  # C.2.1 深蹲佔全部環境的比例，其餘專練為前後傾半蹲。
     # C.2.2／3 固定分組。512 個環境中 307 跑步、77 自然跌倒、51 蹲起、77 倒地。
@@ -263,11 +267,11 @@ def startup_failed(height, up):
 
 def configure_c2(cfg):
     """Resolve the selected curriculum after CLI overrides, before world creation."""
-    if cfg.c_variant not in ("base", "cc", "cd", "ce", "cf"):
-        raise ValueError("c_variant must be base, cc, cd, ce or cf")
+    if cfg.c_variant not in ("base", "cc", "cd", "ce", "cf", "cg"):
+        raise ValueError("c_variant must be base, cc, cd, ce, cf or cg")
     if cfg.c_variant != "base":
         if cfg.c2_stage not in (0, 2):
-            raise ValueError("C.c through C.f require the C.2.2 baseline without pushes")
+            raise ValueError("C.c through C.g require the C.2.2 baseline without pushes")
         cfg.c2_stage = 2
         cfg.c2_balance_first = True
     if cfg.c_variant == "cc" and not (0 < cfg.cc_clearance_m <= cfg.cc_brake_full_m < cfg.cc_brake_start_m
@@ -278,9 +282,12 @@ def configure_c2(cfg):
         raise ValueError("Invalid C.d alignment window, yaw or height")
     if cfg.c_variant == "ce" and not 0 < cfg.ce_min_width_m < cfg.ce_max_width_m:
         raise ValueError("Invalid C.e step width range")
-    if cfg.c_variant == "cf" and not (0 <= cfg.cf_grace_s < cfg.level3_drill_seconds
-                                      and cfg.cf_tolerance_mps >= 0 and cfg.cf_excess_cap_mps > 0):
-        raise ValueError("Invalid C.f backward motion settings")
+    if cfg.c_variant in ("cf", "cg") and not (0 <= cfg.cf_grace_s < cfg.level3_drill_seconds
+                                              and cfg.cf_tolerance_mps >= 0 and cfg.cf_excess_cap_mps > 0):
+        raise ValueError("Invalid C.f/C.g backward motion settings")
+    if cfg.c_variant == "cg" and not (0 <= cfg.cg_start_height < cfg.c2_stand_height
+                                      and 0 <= cfg.cg_start_up < cfg.c2_dynamic_up):
+        raise ValueError("Invalid C.g height or upright range")
     if cfg.c2_balance_first and cfg.c2_stage != 2:
         raise ValueError("c2_balance_first requires c2_stage=2")
     if cfg.c2_stage == 0:
@@ -707,13 +714,21 @@ def compute_rewards(
                 metrics["ce_narrow"] = (landing.event & (width < cfg.ce_min_width_m)).float()
                 metrics["ce_cross"] = (landing.event & (width < 0)).float()
                 metrics["ce_wide"] = (landing.event & (width > cfg.ce_max_width_m)).float()
-        if cfg.c_variant == "cf":
+        if cfg.c_variant in ("cf", "cg"):
             # The running mask excludes falls. Use the actual recovery window instead.
             active = env._pedals.cf_active
             backward = (-speed).clamp_min(0)
             excess = (backward - cfg.cf_tolerance_mps).clamp(0, cfg.cf_excess_cap_mps)
-            variant_terms["cf_backward"] = excess * active
+            if cfg.c_variant == "cg":
+                # Use current support, not the retrospective first-stand classification.
+                height = (env._pelvis_clearance - cfg.cg_start_height) / (cfg.c2_stand_height - cfg.cg_start_height)
+                up = (-data.projected_gravity_b.torch[:, 2] - cfg.cg_start_up) / (cfg.c2_dynamic_up - cfg.cg_start_up)
+                scale = torch.minimum(height, up).clamp(0, 1) * (env._pedals.support_steps > 0)
+                variant_terms["cg_backward"] = excess * active * scale
+            else:
+                variant_terms["cf_backward"] = excess * active
             if metrics is not None:
+                # Keep the same denominator in both variants, including free repositioning.
                 metrics["cf_frames"] = active.float()
                 metrics["cf_backward_speed"] = backward * active
                 metrics["cf_reverse"] = ((excess > 0) & active).float()

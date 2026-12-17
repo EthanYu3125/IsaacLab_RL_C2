@@ -280,6 +280,7 @@ def test_c2_curriculum_and_foot_clearance():
 
 def make_c2(stage=1, balance_first=False, variant="base"):
     env = make_reward_env()
+    env.max_episode_length = 7000
     cfg = env.cfg.rewards
     cfg.c2_stage = stage
     cfg.c2_balance_first = balance_first
@@ -303,12 +304,12 @@ def make_c2(stage=1, balance_first=False, variant="base"):
 
 
 def test_variants_select_only_the_balance_baseline():
-    for name in ("cc", "cd", "ce", "cf"):
+    for name in ("cc", "cd", "ce", "cf", "cg"):
         cfg = make_c2(0, variant=name).cfg.rewards
         assert cfg.c2_stage == 2 and cfg.c2_balance_first
         assert cfg.recovery_balance == 6 and cfg.level3_recovery_resume == 6
         assert cfg.level3_drill_fraction == 0.25 and cfg.pillar_proximity == 0
-    for stage, name in [(3, "cc"), (1, "cd"), (0, "cc+cd"), (1, "ce"), (3, "cf"), (0, "ce+cf")]:
+    for stage, name in [(3, "cc"), (1, "cd"), (0, "cc+cd"), (1, "ce"), (3, "cf"), (0, "ce+cf"), (3, "cg")]:
         try:
             make_c2(stage, variant=name)
         except ValueError:
@@ -509,6 +510,84 @@ def test_cf_restarts_grace_after_standing_and_excludes_squat_only():
     env._pelvis_clearance[1] = 0.25
     step(env, 0.)
     assert state.cf_age[1] == 1 and not state.cf_active.any()
+
+
+def test_cg_releases_ground_motion_and_scales_supported_reverse():
+    env = make_c2(0, variant="cg")
+    cfg, data = env.cfg.rewards, env._robot.data
+    data.root_lin_vel_w.torch[:, 0] = -1
+    env._fallen.fill_(True)
+    env._pelvis_clearance.fill_(0.24)
+    for _ in range(16):
+        step(env, 0.)
+    metrics = {}
+    scores = compute_rewards(env, cfg, metrics)
+    assert "cf_backward" not in scores and scores["fallen_time"].all()
+    assert metrics["cf_frames"].all() and not scores["cg_backward"].any()
+    env._fallen.zero_()
+    env._pelvis_clearance[:] = torch.tensor([0.525, 0.60])
+    step(env, 0.)
+    cost = compute_rewards(env, cfg, {})["cg_backward"] * cfg.cg_backward
+    assert torch.allclose(cost, torch.tensor([-3.6, -7.2]))
+    data.projected_gravity_b.torch[:, 2] = torch.tensor([-0.50, -0.65])
+    step(env, 0.)
+    cost = compute_rewards(env, cfg, {})["cg_backward"] * cfg.cg_backward
+    assert torch.allclose(cost, torch.tensor([0., -3.6]))
+    data.projected_gravity_b.torch[:, 2] = -1
+    loads = env._contact_sensor.data.net_normal_forces_w_history.torch[:, 0]
+    loads[0, 2, 2] = 60  # Torso on ground.
+    loads[1, :2, 2] = 0  # No foot support.
+    step(env, 0.)
+    assert not compute_rewards(env, cfg, {})["cg_backward"].any()
+
+
+def test_cg_counts_each_stand_and_tracks_unfinished_recovery_separately():
+    env = make_c2(0, variant="cg")
+    env._drill.zero_()
+    state = env._pedals
+    times = state.rise_times
+    for fallen_steps in (26, 76):
+        env._fallen.fill_(True)
+        env._pelvis_clearance.fill_(0.24)
+        for _ in range(fallen_steps):
+            step(env, 0.)
+        env._fallen.zero_()
+        env._pelvis_clearance.fill_(0.74)
+        for _ in range(25):
+            step(env, 0.)
+        assert not state.cf_active.any()
+    assert times.count.tolist() == [2, 2]
+    assert times.steps[1, :2].tolist() == [50, 100]
+    state.reset(torch.tensor([0]))
+    assert not times.steps[0].any() and times.count.tolist() == [0, 2]
+    state.cf_age[:] = torch.tensor([501, 250])
+    extras = {}
+    times.log(env, extras, torch.arange(2), state.cf_age)
+    assert extras["Metrics/cg_rise_count"] == 2 and extras["Metrics/cg_unfinished"] == 2
+    assert extras["Metrics/cg_timeout_over_10s"] == 1
+    assert extras["Metrics/cg_rise_mean_s"] == 1.5
+    assert torch.isclose(extras["Metrics/cg_rise_p90_s"], torch.tensor(1.90))
+    assert torch.isclose(extras["Metrics/cg_rise_p95_s"], torch.tensor(1.95))
+    assert extras["Metrics/cg_over_5s_rate"] == extras["Metrics/cg_over_10s_rate"] == 0.25
+    env._finished.fill_(True)
+    step(env, 0.)
+    assert not state.cf_age.any() and times.count.tolist() == [0, 2]
+    extras = {}
+    times.log(env, extras, torch.tensor([0]), state.cf_age)
+    assert extras["Metrics/cg_rise_count"] == 0 and "Metrics/cg_rise_p95_s" not in extras
+
+
+def test_cg_rejects_empty_transition_ranges():
+    for low, high in [("cg_start_height", "c2_stand_height"), ("cg_start_up", "c2_dynamic_up")]:
+        cfg = RewardsCfg()
+        cfg.c_variant = "cg"
+        setattr(cfg, low, getattr(cfg, high))
+        try:
+            configure_c2(cfg)
+        except ValueError as exc:
+            assert "C.g" in str(exc)
+        else:
+            raise AssertionError("zero-length ramp")
 
 
 def test_c22_fixed_cohorts_and_weights():

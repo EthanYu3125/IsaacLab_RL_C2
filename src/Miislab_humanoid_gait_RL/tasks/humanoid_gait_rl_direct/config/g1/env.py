@@ -320,6 +320,49 @@ class StepWidth:
         self.width = delta[:, 1] * yaw.cos() - delta[:, 0] * yaw.sin()
 
 
+class RiseTimes:
+    """Collect individual fall-to-stand intervals before the finish, including repeat falls."""
+
+    def __init__(self, env):
+        # Every completed stand consumes at least one full stability window.
+        window = math.ceil(env.cfg.rewards.level3_stand_seconds / env.step_dt)
+        slots = env.max_episode_length // window + 1
+        self.steps = torch.zeros(env.num_envs, slots, dtype=torch.long, device=env.device)
+        self.count = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+
+    def reset(self, ids):
+        self.steps[ids] = 0
+        self.count[ids] = 0
+
+    def record(self, age, ready):
+        done = ready & (age > 0)
+        self.steps.scatter_(1, self.count[:, None], (age * done)[:, None])
+        self.count += done.long()
+
+    def log(self, env, extras, ids, age):
+        # Only called for natural race episodes that reached the time limit.
+        steps = self.steps[ids]
+        completed = steps[steps > 0].float() * env.step_dt
+        pending = age[ids].float() * env.step_dt
+        observed = torch.cat((completed, pending[pending > 0]))
+        stats = {
+            "rise_count": completed.new_tensor(completed.numel()),
+            "unfinished": (pending > 0).sum().float(),
+            "timeout_over_10s": (pending > 10).sum().float(),
+        }
+        if completed.numel():
+            stats["rise_mean_s"] = completed.mean()
+            stats["rise_p90_s"], stats["rise_p95_s"] = torch.quantile(completed, completed.new_tensor([0.90, 0.95]))
+        if observed.numel():
+            for limit in (5, 10):
+                stats[f"over_{limit}s_rate"] = (observed > limit).float().mean()
+        for key, value in stats.items():
+            extras[f"Metrics/cg_{key}"] = value
+        if env.num_envs == 1:
+            times = [round(t, 2) for t in completed.tolist()]
+            print(f"[C.g] rises_s={times} unfinished_s={float(pending[0]):.2f}")
+
+
 class PedalState:
     """Per-world history for ankle winding and one-shot recovery milestones."""
 
@@ -368,16 +411,19 @@ class PedalState:
         self.heading = None
         self.step_width = None
         self.cf_age = None
+        self.rise_times = None
         if env.track.level == RaceLevel.LEVEL3 and cfg.c2_stage >= 2:
             self.stability = RecoveryStability(env)
             if cfg.c_variant == "cd":
                 self.heading = RecoveryHeading(env)
             elif cfg.c_variant == "ce":
                 self.step_width = StepWidth(env)
-            elif cfg.c_variant == "cf":
+            elif cfg.c_variant in ("cf", "cg"):
                 self.cf_age = torch.zeros_like(self.hold)
                 self.cf_active = torch.zeros_like(self.recovering)
                 self.cf_grace_steps = math.ceil(cfg.cf_grace_s / env.step_dt)
+                if cfg.c_variant == "cg":
+                    self.rise_times = RiseTimes(env)
 
     def reset(self, ids):
         for buffer in (self.previous, self.winding, self.paid_quarters, self.turn_counts, self.rate,
@@ -399,6 +445,8 @@ class PedalState:
         if self.cf_age is not None:
             self.cf_age[ids] = 0
             self.cf_active[ids] = False
+        if self.rise_times is not None:
+            self.rise_times.reset(ids)
 
     def update_balance(self, env, support, height, up, vz, active):
         """Reward transfer to planted feet, then a controlled hold. No policy input changes."""
@@ -535,6 +583,8 @@ class PedalState:
             # A squat drill alone does not start the clock. Continue through partial rises,
             # then clear it at each stand, including subsequent recoveries in one episode.
             recovering_fall = self.recovering & (self.down | (self.cf_age > 0)) & ~env._failed & ~env._finished
+            if self.rise_times is not None:
+                self.rise_times.record(self.cf_age, ready & ~env._failed & ~env._finished)
             self.cf_age = torch.where(recovering_fall, self.cf_age + 1, 0)
             self.cf_active = self.cf_age > self.cf_grace_steps
         # Re-anchor after another fall so sliding while down cannot earn progress.
@@ -862,6 +912,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             if cfg.rewards.c_variant == "cf":
                 print(f"[C.f] backward tolerance={cfg.rewards.cf_tolerance_mps} m/s "
                       f"weight={cfg.rewards.cf_backward}")
+            if cfg.rewards.c_variant == "cg":
+                print(f"[C.g] height={cfg.rewards.cg_start_height}..{cfg.rewards.c2_stand_height} m "
+                      f"up={cfg.rewards.cg_start_up}..{cfg.rewards.c2_dynamic_up} weight={cfg.rewards.cg_backward}")
             print(f"[C.2.{cfg.rewards.c2_stage}] drills={int(self._drill.sum())} weights={weights}")
         self._arm_joint_ids, _ = self._robot.find_joints(
             [
@@ -1186,6 +1239,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                             ids = ids[~self._failed[ids]]
                             if not ids.numel():
                                 continue
+                            if self._pedals.rise_times is not None:
+                                self._pedals.rise_times.log(self, extras, ids, self._pedals.cf_age)
                         self._pedals.stability.log(self, extras, prefix, ids)
                     trials = self._pedals.recovery_trial[ids].sum()
                     extras[f"Metrics/{prefix}_trials"] = trials.float()

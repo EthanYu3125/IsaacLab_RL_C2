@@ -2,7 +2,7 @@
 
 適用於[訓練步驟](training-steps.md)的 **C.2.2 平衡優先版**，使用 `c2_stage=2`、`c2_balance_first=true` 及 B2 踩踏。
 
-主表列出 **49 項共用獎勵**。C.c 另加 2 項，C.d 另加 3 項，C.e、C.f 各加 1 項，四組互斥。附錄列出 15 項未計分的設定。名稱可對照 TensorBoard 的 `Episode_Reward/<名稱>`。
+主表列出 **49 項共用獎勵**。C.c 另加 2 項，C.d 另加 3 項，C.e、C.f、C.g 各加 1 項，五組互斥。附錄列出 15 項未計分的設定。名稱可對照 TensorBoard 的 `Episode_Reward/<名稱>`。
 
 ## 如何讀取權重
 
@@ -11,6 +11,16 @@
 - 步態獎勵暫停時，動作變化懲罰降至 10%，關節加速度、機身角速度、髖部及軀幹偏移懲罰降至 20%。
 
 權重取自 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py) 的 `configure_c2` 套用各階段設定後的數值。起身判定與計分流程見 [env.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/env.py)。
+
+## C.g 專用｜放寬低姿勢調整
+
+`c_variant=cg` 沿用 C.f 的 0.30 秒緩衝、0.10 m/s 容許速度和每秒 12 分上限。只計 `cg_backward`，保留 `fallen_time`。
+
+足部承重且軀幹離地後，骨盆高度 0.45–0.60 m、直立度 0.50–0.80 各自從 0 線性增加到 1，採兩者較小值乘上懲罰。站穩即停止。
+
+| Reward 名稱 | 功能 | 說明 | 權重 |
+|---|---|---|---:|
+| `cg_backward` | 起身後段抑制倒退 | 地面調姿免扣，承重後按高度與直立度逐漸增加後退扣分。 | -8.0 |
 
 ## C.e 專用｜行走步寬
 
