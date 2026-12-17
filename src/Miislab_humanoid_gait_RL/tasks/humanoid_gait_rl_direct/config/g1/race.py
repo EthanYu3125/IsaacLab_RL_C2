@@ -86,12 +86,16 @@ class RaceProgress:
 
     def pillar_clearance(self, xy, velocity_xy):
         """Minimum distance to a pillar footprint along a short projected path."""
+        return self.pillar_distances(xy, velocity_xy).amin(dim=(1, 2))
+
+    def pillar_distances(self, xy, velocity_xy):
+        """For each pillar, return current and projected distances at 0, 0.2 and 0.4 s."""
         lower, upper = self.pillar_bounds
         half_step = 0.2 * velocity_xy
         samples = torch.stack((xy, xy + half_step, xy + 2 * half_step), dim=1)
         samples = samples[:, :, None, :]
         separation = torch.maximum(lower - samples, samples - upper).clamp_min(0.0)
-        return separation.norm(dim=-1).amin(dim=(1, 2))
+        return separation.norm(dim=-1)
 
     def reset(self, ids):
         self.previous[ids] = 0
@@ -116,6 +120,13 @@ class RaceProgress:
         tangent = torch.nn.functional.normalize(direction, dim=1)
         return (velocity_xy * tangent).sum(1), distance_sq <= (self.track.width / 2) ** 2
 
+    def navigation_target(self, xy):
+        """Use the same local 1.5 m lookahead for navigation and recovery training."""
+        candidates = self._nearby(xy)
+        i = (self.center[candidates] - xy[:, None, :]).square().sum(-1).argmin(1)
+        nearest = candidates.gather(1, i[:, None]).flatten()
+        return nearest, self.center[(nearest + round(1.5 / self.ds)) % len(self.center)] - xy
+
     def commands(self, xy, yaw):
         cmd = xy.new_zeros(len(xy), 3)
         if not self.closed:
@@ -125,10 +136,7 @@ class RaceProgress:
             cmd[:, 0] = self.speed[0] * steering_scale(error)
             cmd[:, 2] = (2 * error).clamp(-1, 1)
             return cmd
-        candidates = self._nearby(xy)
-        i = (self.center[candidates] - xy[:, None, :]).square().sum(-1).argmin(1)
-        nearest = candidates.gather(1, i[:, None]).flatten()
-        delta = self.center[(nearest + round(1.5 / self.ds)) % len(self.center)] - xy
+        nearest, delta = self.navigation_target(xy)
         error = torch.atan2(delta[:, 1], delta[:, 0]) - yaw
         error = torch.atan2(error.sin(), error.cos())
         scale = steering_scale(error) if self.track.level.value == "LEVEL2" else (error.abs() < 1.0)

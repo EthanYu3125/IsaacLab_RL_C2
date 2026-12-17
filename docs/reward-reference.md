@@ -2,7 +2,7 @@
 
 適用於[訓練步驟](training-steps.md)的 **C.2.2 平衡優先版**，使用 `c2_stage=2`、`c2_balance_first=true` 及 B2 踩踏。
 
-主表列出 **49 項生效獎勵**，附錄列出 15 項本輪未計分的設定。名稱可直接對照 TensorBoard 的 `Episode_Reward/<名稱>`。
+主表列出 **49 項共用獎勵**。C.c 另加 2 項，C.d 另加 3 項，兩組互斥。附錄列出 15 項未計分的設定。名稱可對照 TensorBoard 的 `Episode_Reward/<名稱>`。
 
 ## 如何讀取權重
 
@@ -11,6 +11,25 @@
 - 步態獎勵暫停時，動作變化懲罰降至 10%，關節加速度、機身角速度、髖部及軀幹偏移懲罰降至 20%。
 
 權重取自 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py) 的 `configure_c2` 套用各階段設定後的數值。起身判定與計分流程見 [env.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/env.py)。
+
+## C.c 專用｜柱林減速
+
+`c_variant=cc` 會啟用平衡優先版，另在距柱體 2.0 至 0.8 m 之間逐步降低追蹤目標上限至 0.55 m/s，同步減少 `level3_forward_speed`。速度提示維持原值。
+
+| Reward 名稱 | 功能 | 說明 | 權重 |
+|---|---|---|---:|
+| `cc_pillar_overspeed` | 柱前減速 | 按切線超速量平方扣分，超速量最高計至 2 m/s。 | -4.0 |
+| `cc_pillar_approach` | 避免直接撞柱 | 接近柱體且預測間距低於 0.40 m 時，間距越小扣分越多。 | -3.0 |
+
+## C.d 專用｜起身前對準方向
+
+`c_variant=cd` 會啟用平衡優先版。方向依前方導航點計算，誤差在 ±30° 內視為對準。保留原本的站穩獎勵。
+
+| Reward 名稱 | 功能 | 說明 | 權重 |
+|---|---|---|---:|
+| `cd_heading_error` | 低姿勢轉向 | 恢復時骨盆低於 55 cm，朝向偏差越大扣越多，背對時每秒扣 2 分。 | -2.0 |
+| `cd_unaligned_lift` | 抑制過早抬升 | 每次恢復首次升至 55 cm 前未連續對準 0.12 秒，或越線時偏離，扣一次。 | -3.0 |
+| `cd_aligned_stand` | 保持朝向 | 抬升前已對準，首次站穩時仍朝向導航點，每回合加分一次。 | 4.0 |
 
 ## 速度與導航
 

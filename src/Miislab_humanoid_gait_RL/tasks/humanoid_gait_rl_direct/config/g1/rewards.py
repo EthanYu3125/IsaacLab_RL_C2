@@ -124,6 +124,22 @@ class RewardsCfg:
 
     # 共用 C.1 的 PPO、速度、觀測與動作。0 保留 C.1，1 練蹲起，2 混入倒地，3 加入推擠。
     c2_stage = 0
+    # cc、cd 各自載入 C.2.2 平衡優先設定。base 保留原有 CLI 設定。
+    c_variant = "base"
+    # C.c 僅調整柱林區域的訓練回饋，保留觀測中的比賽速度提示。
+    cc_brake_start_m = 2.0  # 骨盆至最近柱體外框距離，開始逐步降低獎勵目標。
+    cc_brake_full_m = 0.8  # 進入短距掃描範圍時，應已減至目標速度。
+    cc_target_mps = 0.55  # 沿賽道切線的目標，保留橫移空間。
+    cc_clearance_m = 0.40  # 未來 0.4 秒預測間距低於此值且正在接近才扣分。
+    cc_pillar_overspeed = -4.0  # 超速量平方，最高計至 2 m/s。看 cc_zone_mps。
+    cc_pillar_approach = -3.0  # 越接近預測碰撞扣越多。看 cc_risk_fraction。
+    # C.d 僅訓練起身前對準前方導航點。保留既有站穩判定以比較成功率。
+    cd_tolerance_deg = 30.0
+    cd_align_s = 0.12  # 在骨盆越過 c2_hold_height 前，低姿勢連續對準至少 6 步。
+    cd_drill_yaw_deg = 180.0  # 一般倒地專練的隨機朝向範圍，排除牆邊蜷腿和蹲起。
+    cd_heading_error = -2.0  # 低姿勢方向誤差，背對目標每秒最多扣 2 分。
+    cd_unaligned_lift = -3.0  # 每次恢復首次越過 55 cm 前未對準，扣一次。
+    cd_aligned_stand = 4.0  # 低姿勢先對準且首次站穩仍對準，整回合只加一次。
     c2_drill_fraction = 0.30  # 512 中 307 跑步、154 專練、51 自然跌倒。先看兩組 stood、resumed。
     c2_squat_fraction = 0.20  # C.2.1 深蹲佔全部環境的比例，其餘專練為前後傾半蹲。
     # C.2.2／3 固定分組。512 個環境中 307 跑步、77 自然跌倒、51 蹲起、77 倒地。
@@ -238,6 +254,19 @@ def startup_failed(height, up):
 
 def configure_c2(cfg):
     """Resolve the selected curriculum after CLI overrides, before world creation."""
+    if cfg.c_variant not in ("base", "cc", "cd"):
+        raise ValueError("c_variant must be base, cc or cd")
+    if cfg.c_variant != "base":
+        if cfg.c2_stage not in (0, 2):
+            raise ValueError("C.c and C.d require the C.2.2 baseline without pushes")
+        cfg.c2_stage = 2
+        cfg.c2_balance_first = True
+    if cfg.c_variant == "cc" and not (0 < cfg.cc_clearance_m <= cfg.cc_brake_full_m < cfg.cc_brake_start_m
+                                      and 0 < cfg.cc_target_mps <= cfg.level3_speed_cap):
+        raise ValueError("Invalid C.c braking distances or target speed")
+    if cfg.c_variant == "cd" and not (0 < cfg.cd_tolerance_deg < 180 and 0 < cfg.cd_align_s < cfg.level3_drill_seconds
+                                      and 0 <= cfg.cd_drill_yaw_deg <= 180 and cfg.c2_hold_height < cfg.c2_stand_height):
+        raise ValueError("Invalid C.d alignment window, yaw or height")
     if cfg.c2_balance_first and cfg.c2_stage != 2:
         raise ValueError("c2_balance_first requires c2_stage=2")
     if cfg.c2_stage == 0:
@@ -387,6 +416,16 @@ def pedal_scores(env, cfg, metrics):
             bonuses["recovery_angular_damping"] = state.damping
             if cfg.c2_balance_first:
                 bonuses["recovery_rush"] = state.rush
+            if cfg.c_variant == "cd":
+                heading = state.heading
+                bonuses["cd_heading_error"] = heading.error
+                bonuses["cd_unaligned_lift"] = heading.unaligned_lift.float() / env.step_dt
+                bonuses["cd_aligned_stand"] = heading.aligned_stand.float() / env.step_dt
+                if metrics is not None:
+                    metrics["cd_lift"] = heading.lift.float()
+                    metrics["cd_prepared"] = (heading.lift & ~heading.unaligned_lift).float()
+                    metrics["cd_stand"] = state.stand_event.float()
+                    metrics["cd_error"] = heading.stand_error_deg
             if cfg.c2_stage >= 2:
                 for i, key in enumerate(("recovery_stable_05s", "recovery_stable_1s", "recovery_stable_2s")):
                     bonuses[key] = state.stability_events[:, i].float() / env.step_dt
@@ -415,6 +454,21 @@ def pedal_scores(env, cfg, metrics):
     }
 
 
+def pillar_braking(env, cfg, target_xy, cruise):
+    """Grade the approach using the closest current footprint and each pillar's projected clearance."""
+    distances = env.race.pillar_distances(env._position(), env._robot.data.root_lin_vel_w.torch[:, :2])
+    current = distances[:, 0]
+    nearest = current.amin(dim=1)
+    scale = ((cfg.cc_brake_start_m - nearest) / (cfg.cc_brake_start_m - cfg.cc_brake_full_m)).clamp(0, 1)
+    limit = cruise * cfg.speed_multiplier
+    limit = limit + scale * (cfg.cc_target_mps - limit)
+    # Only the cloned reward target changes. Never raise an existing bend or heading slowdown.
+    target_xy[:, 0] = torch.minimum(target_xy[:, 0], limit)
+    projected = distances[:, 1:].amin(dim=1)
+    risk = (1 - projected / cfg.cc_clearance_m).clamp(0, 1) * (projected < current)
+    return scale, limit, risk.amax(dim=1)
+
+
 def compute_rewards(
     env: HumanoidGaitRlEnv, cfg: RewardsCfg, metrics: dict[str, torch.Tensor] | None = None
 ) -> dict[str, torch.Tensor]:
@@ -434,6 +488,8 @@ def compute_rewards(
     # velocity tracking: linear in the gravity-aligned (yaw) frame, yaw rate in world frame
     vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch), data.root_lin_vel_w.torch[:, :3])
     level3 = env.track.level.name == "LEVEL3"
+    braking = level3 and cfg.c_variant == "cc" and env.race.pillar_bounds is not None
+    variant_terms = {}
     target_xy = commands[:, :2]
     if level3:
         # Preserve the original short-lookahead slowdown in pillars, bends and sharp turns.
@@ -441,6 +497,8 @@ def compute_rewards(
         accelerate = (commands[:, 0] >= cruise - 1e-5) & (commands[:, 0] > 0.1)
         target_xy = target_xy.clone()
         target_xy[:, 0] *= torch.where(accelerate, cfg.speed_multiplier, 1.0)
+        if braking:
+            brake, local_limit, risk = pillar_braking(env, cfg, target_xy, cruise)
     lin_vel_error = torch.sum(torch.square(target_xy - vel_yaw[:, :2]), dim=1)
     yaw_rate_error = torch.square(commands[:, 2] - data.root_ang_vel_w.torch[:, 2])
 
@@ -623,6 +681,16 @@ def compute_rewards(
         level3_forward_speed = torch.minimum(speed.clamp_min(-1.0), ceiling) * valid * accelerate
         if cfg.c2_stage:
             level3_forward_speed = level3_forward_speed * gait
+        if braking:
+            zone = (brake > 0) & valid & (gait > 0)
+            level3_forward_speed *= 1 - brake
+            excess = (speed - local_limit).clamp(0, 2)
+            variant_terms["cc_pillar_overspeed"] = excess.square() * brake * valid * gait
+            variant_terms["cc_pillar_approach"] = risk.square() * zone * gait
+            if metrics is not None:
+                metrics["cc_zone"] = zone.float()
+                metrics["cc_forward"] = speed.clamp_min(0) * zone
+                metrics["cc_risk"] = ((risk > 0) & zone).float()
         overspeed = (speed - cfg.level3_speed_cap).clamp_min(0.0).square() * valid
         if metrics is not None:
             metrics["valid_forward_mps"] = speed.clamp_min(0.0) * valid
@@ -637,6 +705,7 @@ def compute_rewards(
 
     return {
         **pedal_terms,
+        **variant_terms,
         "base_height": base_height,
         "upright": upright_score,
         "hip_pitch_excess": pitch_excess,

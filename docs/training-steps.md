@@ -1,46 +1,60 @@
-# G1 C.2.2 平衡優先續訓
+# G1 LEVEL3｜C.c 柱林減速與 C.d 起身朝向
 
-## 從 18:16:58 的 best_agent.pt 續訓
+兩輪**獨立續訓**，各自從 12/17 21:36:03 的 `best_agent.pt` 開始。已核對其策略權重與同輪 `agent_3600.pt` 相同。C.d 不接續 C.c 的輸出。
 
-同一模型在原柵欄完賽 10/20，直接出界 9 次、卡腿後出界 1 次。1.30 m 實牆重測完賽 9/10，另一次在泥地牆邊蜷腿倒地後未能起身。兩種場地分開比較。續訓先保留實牆、原巡航與 307 個跑步環境，不加推擠。
+兩輪均沿用 C.2.2 平衡優先版、seed 42、512 個環境、1.30 m 實牆與 1 m/s 巡航提示，不加推擠。因上一輪後期完賽率下降，先各跑 600 次更新（14,400 步），每 1,200 步存檔。參數與註解見 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py)，權重見[獎勵表](reward-reference.md)。
+
+## C.c｜進入柱林前減速
 
 ```bash
-uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none \
-  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_18-16-58_ppo_torch/checkpoints/best_agent.pt \
-  env.rewards.c2_stage=2 env.rewards.c2_balance_first=true
+uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none --max_iterations 600 \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.rewards.c_variant=cc
 ```
 
-確認終端顯示 `[C.2.2] balance_first pause=0.5s ramp=1.0s` 和 `drills=128`。沿用 seed 42、512 個環境及每 1,200 步存檔。參數在 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py)。關閉 `c2_balance_first` 可重現舊版起身規則。
+確認終端顯示 `[C.c] pillar braking target=0.55 m/s`。記下這輪生成的輸出目錄。
 
-首次重設時核對 `curl_envs`。上述設定應列出 384 至 402，包含上次在第 30,843 步顯示 `seated` 的 388。若不符，請保留啟動訊息與該輪 `params/env.yaml`。
+- 骨盆到最近柱體外框的水平距離從 2.0 m 縮至 0.8 m 時，逐步把訓練速度目標上限從 1.3 降至 0.55 m/s，並減少額外前進分。保留更低的彎道與偏航提示。
+- 沿賽道超速按平方扣分。再用當前速度預測 0.2、0.4 秒後的柱距，若正在逼近且預測間距小於 0.40 m，額外扣分。保留側移避障空間。
+- 核對 `Metrics/cc_zone_mps` 與 `Metrics/cc_risk_fraction`。前者是柱旁有效步的平均正向速度，後者是其中預測距離過近的比例。實際撞柱、停滯和柱林通過次數另由回放記錄。掃描範圍較短，須確認其他直道沒有一起變慢。
 
-### 失穩隔離
+## C.d｜調整朝向再起身
 
-預設啟動訊息為 `invalid_window=400 simultaneous_limit=6 num_envs=512 balance_first=True`。根部線速度與角速度同時超過 15 m/s、80 rad/s，或物理狀態或獎勵出現非有限值時，依下列規則處理。
+```bash
+uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none --max_iterations 600 \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.rewards.c_variant=cd
+```
 
-- 專練與自然跌倒組分環境追蹤。不同環境可在 400 步內各自重設。同一步有 1 至 5 個符合隔離條件的環境時，各扣 4 分後重設。累計數量看 `Metrics/invalid_drill_resets_total` 和 `Metrics/invalid_recovery_resets_total`。
-- 同一環境間隔不超過 400 步再次失穩會停止訓練，`stop=repeat` 會列出編號與前次步數。同一步達總環境數的 1% 時觸發 `stop=simultaneous`，門檻由 `level3_abort_invalid_fraction` 向上取整，最少 2 個。
-- 單環境回放或保留跑步組失穩仍會停止。動作或觀測出現 NaN／Inf 也會停止。保留完整 `isolated` 與 `stop=` 訊息以追查原因。
+確認終端顯示 `[C.d] pre-lift alignment tolerance=30.0 deg`。沿用原柱林設定。
 
-### 起身獎勵與分組
+- 一般倒地專練隨機旋轉開局方向 ±180°，牆邊蜷腿、蹲起與正常起跑沿用原姿態。
+- 以賽道中心線前方約 1.5 m 的導航點為目標。骨盆首次升至 55 cm 前，方向誤差須連續 0.12 秒在 ±30° 內，跨越時也要對準。首次站穩仍對準才有額外加分。允許先站起再修正，原本的站穩與續跑判定不變。
+- 比較 `Metrics/cd_prepared_rate`（抬升前對準比例）與 `Metrics/cd_stand_error_deg`（首次站穩時的平均角度誤差）。專練另看 `Metrics/drill_cd_prepared_rate` 和 `Metrics/drill_cd_stand_error_deg`。同時檢查 `recovery_down_seconds`、`recovery_refell_2s` 和 `recovery_resumed`，避免為轉向而長時間倒地。
 
-- 半秒內保持高度、直立、落腳和軀幹離地，允許原地調整及短暫騰空。動態判定由須前進 0.30 m 改為後退不超過 0.30 m。每次起身先暫停步態分 0.5 秒，再用 1 秒恢復。從暫停結束的位置算續跑 1 m，恢復完整步態分後才發續跑獎勵。
-- 平衡分 4 → 6，角速度懲罰 −0.25 → −0.35。起身高位與暫停期水平速度超過 0.8 m/s 才額外扣分，每秒最多 2 分。首次站起後穩定滿 0.5／1／2 秒加 3／5／7 分，兩秒內再跌倒扣 8 分，續跑分 12 → 6。正常跑步速度提示不變。
-- 77 個倒地專練中保留 58 個一般姿態，19 個改成泥地左右牆邊仰躺蜷腿，限時 8 秒。實際卡住姿勢與位置未知，這是近似情境。另有 51 個蹲起專練與 77 個自然跌倒環境。
+## 同條件回放
 
-## 對照回放
+先用下列指令測基準，再把 checkpoint 換成對應輪次的輸出。每輪先比較 `agent_3600.pt`、`agent_7200.pt`、`agent_14400.pt` 和 `best_agent.pt`，相同策略可略過。每個入選模型正常起跑 20 回合，記錄合法完賽數、成功回合平均時間、出界及失敗位置。
 
-下方回放原模型。新模型只替換 checkpoint 路徑。兩者都開啟相同判定，各跑 20 回合，記錄完賽、出界、起身後兩秒內再跌倒與卡住地點。另在指令末尾加 `env.rewards.level3_drill_replay=true` 可只測蜷腿，確認終端 `start=curl`。記錄 `stood=0` 的失敗次數，成功時比較首次起身秒數 `first_stand_s`。此專練不計完賽。
+### C.c 基準回放
 
 ```bash
 uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs 1 --visualizer newton_gl \
-  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_18-16-58_ppo_torch/checkpoints/best_agent.pt \
-  env.rewards.c2_stage=2 env.rewards.c2_balance_first=true
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.rewards.c_variant=cc
 ```
 
-確認終端顯示 `[LEVEL3] boundary=solid walls width=2.50 m`。訓練和回放預設都使用實牆。要還原舊場地，在指令尾端加 `env.level3_solid_walls=false`，應顯示 `boundary=original fences`。此開關只影響 LEVEL3。
+### C.d 基準回放
 
-先比較自然跌倒組的 `Metrics/recovery_refell_2s`、`stable_2s` 與 `resumed`，兩秒指標只計 `observed_2s` 有完整追蹤的首次起身。蜷腿組另看 `Metrics/curl_stood`、`curl_down_seconds` 和 `curl_resumed`。新舊判定不同，請用相同回放設定選模，並檢查完賽率和時間。
+```bash
+uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs 1 --visualizer newton_gl \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.rewards.c_variant=cd
+```
+
+兩輪均保留原始策略輸入與關節控制。回放使用相同的階段選項，方便對照指標。沒有符合條件的步或事件時，不輸出該比例。若要加測原柵欄，兩個對照指令都加 `env.level3_solid_walls=false`，結果分開記錄。
+
+確認啟動時 `balance_first=True`、`drills=128`、`curl_envs` 為 384 至 402。失穩仍依環境分開追蹤，400 步內同一環境重複失穩或同一步達 6 個環境時停止。保留 Git SHA、輸出目錄、終端、事件檔與回放紀錄。舊版平衡優先指令見 Git 版本 `fb1008f`。
 
 ## 與 Yu_stage3 的 L3 差異（平衡優先續訓前）
 

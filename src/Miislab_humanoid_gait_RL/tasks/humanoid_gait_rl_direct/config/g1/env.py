@@ -30,6 +30,14 @@ if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
 
 
+def randomize_floor_yaw(pose, rows, degrees):
+    """Rotate the original upright spawn before applying the floor pose, in xyzw order."""
+    half = torch.empty(rows.shape, device=pose.device).uniform_(-degrees, degrees) * (math.pi / 360)
+    z, w = pose[rows, 5], pose[rows, 6]
+    pose[rows, 5] = z * half.cos() + w * half.sin()
+    pose[rows, 6] = w * half.cos() - z * half.sin()
+
+
 def place_drill_starts(pose, joints, rows, kinds, hip_pitch, knees, ankles):
     """Place supine, prone, left/right side and seated starts relative to track yaw."""
     # The original pose is upright and includes the 4 cm road height.
@@ -237,6 +245,49 @@ class RecoveryStability:
         return ready, events, refall
 
 
+class RecoveryHeading:
+    """Remember whether the robot faced the route before each first lift, independently of stand detection."""
+
+    def __init__(self, env):
+        cfg = env.cfg.rewards
+        self.required = math.ceil(cfg.cd_align_s / env.step_dt)
+        self.threshold = math.cos(math.radians(cfg.cd_tolerance_deg))
+        self.steps = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+        self.low_seen = torch.zeros_like(self.steps, dtype=torch.bool)
+        self.lifted = torch.zeros_like(self.low_seen)
+        self.prepared = torch.zeros_like(self.low_seen)
+
+    def reset(self, ids):
+        for buf in (self.steps, self.low_seen, self.lifted, self.prepared):
+            buf[ids] = 0
+
+    def update(self, env, recovering, height, stand_event, ready):
+        # Twist about world Z remains defined when a supine robot's forward axis points straight up.
+        # Ignore the singular upside-down pose and a degenerate navigation vector.
+        _, target = env.race.navigation_target(env._position())
+        _, _, z, w = env._robot.data.root_quat_w.torch.unbind(1)
+        forward = torch.stack((w.square() - z.square(), 2 * w * z), dim=1)
+        valid = ((w.square() + z.square()) > 0.05) & (target.norm(dim=1) > 1e-5)
+        cosine = torch.nn.functional.cosine_similarity(forward, target, dim=1).clamp(-1, 1)
+        aligned = valid & (cosine >= self.threshold)
+        low = recovering & (height < env.cfg.rewards.c2_hold_height)
+        self.low_seen = (self.low_seen | low) & recovering
+        self.lifted &= recovering
+        self.prepared &= recovering
+        self.lift = self.low_seen & ~self.lifted & ~low
+        self.prepared |= self.lift & (self.steps >= self.required) & aligned
+        self.lifted |= self.lift
+        self.steps = torch.where(low & aligned, self.steps + 1, 0)
+        self.error = (1 - cosine) * 0.5 * low * valid
+        self.unaligned_lift = self.lift & ~self.prepared
+        self.aligned_stand = stand_event & self.prepared & aligned
+        self.stand_error_deg = torch.rad2deg(cosine.acos()) * stand_event
+        # Another fall may start on the very next step.
+        self.low_seen &= ~ready
+        self.lifted &= ~ready
+        self.prepared &= ~ready
+
+
 class PedalState:
     """Per-world history for ankle winding and one-shot recovery milestones."""
 
@@ -282,8 +333,11 @@ class PedalState:
         self.high_steps = torch.zeros_like(self.peak)
         self.high_errors = torch.zeros(env.num_envs, 4, device=env.device)
         self.stability = None
+        self.heading = None
         if env.track.level == RaceLevel.LEVEL3 and cfg.c2_stage >= 2:
             self.stability = RecoveryStability(env)
+            if cfg.c_variant == "cd":
+                self.heading = RecoveryHeading(env)
 
     def reset(self, ids):
         for buffer in (self.previous, self.winding, self.paid_quarters, self.turn_counts, self.rate,
@@ -298,6 +352,8 @@ class PedalState:
         self.gait_scale[ids] = 1
         if self.stability is not None:
             self.stability.reset(ids)
+        if self.heading is not None:
+            self.heading.reset(ids)
 
     def update_balance(self, env, support, height, up, vz, active):
         """Reward transfer to planted feet, then a controlled hold. No policy input changes."""
@@ -411,6 +467,8 @@ class PedalState:
             )
             resume_ok = upright & loaded
         self.stand_event = ready & ~self.stood
+        if self.heading is not None:
+            self.heading.update(env, self.recovering, height, self.stand_event, ready)
         self.stood |= ready
         start = ready & ~self.walking
         if cfg.c2_stage:
@@ -534,6 +592,22 @@ class PedalState:
         self.stood |= ready
         self.resume_event = self.walking & ~self.resumed & loaded & (root[:, 0] - self.start_x >= 1.0)
         self.resumed |= self.resume_event
+
+
+def variant_metrics(sums, ids):
+    """Normalize by observed zone frames or recovery events, not by total episode length."""
+    result = {}
+    for count, numerators in (
+        ("cc_zone", (("cc_zone_mps", "cc_forward"), ("cc_risk_fraction", "cc_risk"))),
+        ("cd_lift", (("cd_prepared_rate", "cd_prepared"),)),
+        ("cd_stand", (("cd_stand_error_deg", "cd_error"),)),
+    ):
+        if count in sums:
+            n = sums[count][ids].sum()
+            if n > 0:
+                for key, numerator in numerators:
+                    result[key] = sums[numerator][ids].sum() / n
+    return result
 
 
 def check_finite_batch(name, batch):
@@ -722,6 +796,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             if cfg.rewards.c2_balance_first:
                 weights.update(cfg.rewards.c2_balance_weights, recovery_rush=cfg.rewards.recovery_rush)
                 print(f"[C.2.2] balance_first pause={cfg.rewards.c2_pause_s}s ramp={cfg.rewards.c2_ramp_s}s")
+            if cfg.rewards.c_variant == "cc":
+                print(f"[C.c] pillar braking target={cfg.rewards.cc_target_mps} m/s")
+            if cfg.rewards.c_variant == "cd":
+                print(f"[C.d] pre-lift alignment tolerance={cfg.rewards.cd_tolerance_deg} deg")
             print(f"[C.2.{cfg.rewards.c2_stage}] drills={int(self._drill.sum())} weights={weights}")
         self._arm_joint_ids, _ = self._robot.find_joints(
             [
@@ -976,6 +1054,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             if cfg.c2_stage >= 2 and self.common_step_counter == 0:
                 print(f"[LEVEL3] curl_envs={env_ids[rows[kinds == CURL]].tolist()}")
             floor = kinds < 5
+            if cfg.c_variant == "cd":
+                randomize_floor_yaw(root_pose, rows[floor], cfg.cd_drill_yaw_deg)
             place_drill_starts(root_pose, joint_pos, rows[floor], kinds[floor], self._round_hip_joint_ids[::2],
                                self._knees, self._ankle_joint_ids)
             if cfg.c2_balance_first:
@@ -1082,7 +1162,16 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                           f"trial={int(self._pedals.recovery_trial[0])} stood={int(self._pedals.stood[0])} "
                           f"resumed={int(self._pedals.resumed[0])}{followup}")
             self._pedals.reset(env_ids)
+        if self.track.level == RaceLevel.LEVEL3 and self.cfg.rewards.c_variant != "base":
+            for group, mask in (("", ~self._drill[env_ids]), ("drill_", self._drill[env_ids])):
+                for key, value in variant_metrics(self._hip_metric_sums, env_ids[mask]).items():
+                    extras[f"Metrics/{group}{key}"] = value
+                    if self.num_envs == 1:
+                        print(f"{group}{key}={float(value):.3f}")
         for name, total in self._hip_metric_sums.items():
+            if name.startswith(("cc_", "cd_")):
+                index_fill_(total, env_ids, 0.0)
+                continue
             rate = (total[env_ids] / episode_steps).mean()
             extras["Metrics/" + name] = rate
             if self.num_envs == 1 and env_ids.numel():

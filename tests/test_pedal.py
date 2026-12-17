@@ -9,7 +9,8 @@ import torch
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import (
     HumanoidGaitRlEnv, PedalState, check_finite_batch, describe_pre_physics, handle_invalid_reward, place_drill_starts,
-    CURL, invalid_batch_limit, place_curl_starts, place_squat_starts, sample_drill_kinds,
+    CURL, invalid_batch_limit, place_curl_starts, place_squat_starts, randomize_floor_yaw, sample_drill_kinds,
+    variant_metrics,
 )
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import (
@@ -277,11 +278,12 @@ def test_c2_curriculum_and_foot_clearance():
     assert (joints[:3, 0] > -2.35).all() and (joints[:3, 2] < 2.54).all()
 
 
-def make_c2(stage=1, balance_first=False):
+def make_c2(stage=1, balance_first=False, variant="base"):
     env = make_reward_env()
     cfg = env.cfg.rewards
     cfg.c2_stage = stage
     cfg.c2_balance_first = balance_first
+    cfg.c_variant = variant
     configure_c2(cfg)
     env._pedals = PedalState(env)
     env._drill = torch.tensor([True, False])
@@ -298,6 +300,104 @@ def make_c2(stage=1, balance_first=False):
     forces[:, 0, :2, 2] = 60
     env._contact_sensor.data.net_normal_forces_w_history.torch = forces
     return env
+
+
+def test_variants_select_only_the_balance_baseline():
+    for name in ("cc", "cd"):
+        cfg = make_c2(0, variant=name).cfg.rewards
+        assert cfg.c2_stage == 2 and cfg.c2_balance_first
+        assert cfg.recovery_balance == 6 and cfg.level3_recovery_resume == 6
+        assert cfg.level3_drill_fraction == 0.25 and cfg.pillar_proximity == 0
+    for stage, name in [(3, "cc"), (1, "cd"), (0, "cc+cd")]:
+        try:
+            make_c2(stage, variant=name)
+        except ValueError:
+            continue
+        raise AssertionError("invalid combined curriculum")
+
+
+def test_cc_braking_only_near_pillars_and_no_command_change():
+    env = make_c2(0, variant="cc")
+    env._drill.zero_()
+    data, cfg = env._robot.data, env.cfg.rewards
+    env.race.pillar_bounds = torch.tensor([[[0., -0.16]], [[0.32, 0.16]]])
+    env.race.pillar_distances = lambda xy, v: RaceProgress.pillar_distances(env.race, xy, v)
+    data.root_pos_w.torch[:, 0] = torch.tensor([-0.7, -3.])
+    data.root_lin_vel_w.torch[:, 0] = 1.3
+    original = env._commands.clone()
+    step(env, 0)
+    metrics = {}
+    scores = compute_rewards(env, cfg, metrics)
+    assert not any(k.startswith("cd_") for k in scores)
+    assert torch.equal(env._commands, original)
+    assert torch.allclose(scores["cc_pillar_overspeed"], torch.tensor([0.75**2, 0.]))
+    assert scores["cc_pillar_approach"][0] > 0 and scores["cc_pillar_approach"][1] == 0
+    assert torch.allclose(scores["level3_forward_speed"], torch.tensor([0., 1.3]))
+    assert scores["track_lin_vel_xy_exp"][1] == 1
+    zone = variant_metrics(metrics, torch.arange(2))
+    assert zone["cc_zone_mps"] == 1.3 and zone["cc_risk_fraction"] == 1
+    data.root_pos_w.torch[:, 0] = torch.tensor([-0.7, -1.4])
+    data.root_lin_vel_w.torch[:, 0] = torch.tensor([0.55, 0.925])
+    scores = compute_rewards(env, cfg, {})
+    assert torch.allclose(scores["track_lin_vel_xy_exp"], torch.ones(2))
+    assert torch.allclose(scores["cc_pillar_overspeed"], torch.zeros(2))
+    data.root_lin_vel_w.torch[:, 0] = torch.tensor([-1., 3.])
+    env._fallen[1] = True
+    scores = compute_rewards(env, cfg, {})
+    assert not scores["cc_pillar_approach"].any() and not scores["cc_pillar_overspeed"].any()
+    env._commands[:, 0] = 0.
+    data.root_lin_vel_w.torch.zero_()
+    assert compute_rewards(env, cfg, {})["track_lin_vel_xy_exp"][0] == 1
+
+
+def test_cd_prepares_while_supine_before_first_lift_only():
+    env = make_c2(0, variant="cd")
+    env._drill[:] = True
+    cfg, state = env.cfg.rewards, env._pedals
+    data = env._robot.data
+    env.race.navigation_target = lambda xy: (None, torch.tensor([[1., 0.], [1., 0.]]))
+    env._pelvis_clearance.fill_(0.25)
+    env._fallen[:] = True
+    # Same supine tilt, opposite Z rotations. Horizontal projection of local X vanishes.
+    data.root_quat_w.torch[:] = torch.tensor([[0., -1., 0., 1.], [1., 0., 1., 0.]]) / math.sqrt(2)
+    for _ in range(15):
+        step(env, 0)
+    scores = compute_rewards(env, cfg, {})
+    assert not any(k.startswith("cc_") for k in scores)
+    assert torch.allclose(scores["cd_heading_error"], torch.tensor([0., 1.]))
+    # Both face the target at lift, but only world zero aligned beforehand.
+    data.root_quat_w.torch[:] = torch.tensor([0., 0., 0., 1.])
+    env._fallen.zero_()
+    env._pelvis_clearance.fill_(0.70)
+    step(env, 0)
+    metrics = {}
+    scores = compute_rewards(env, cfg, metrics)
+    assert variant_metrics(metrics, torch.arange(2))["cd_prepared_rate"] == 0.5
+    assert (scores["cd_unaligned_lift"] * cfg.cd_unaligned_lift * env.step_dt).tolist() == [0., -3.]
+    for _ in range(24):
+        step(env, 0)
+        assert not state.heading.unaligned_lift.any()
+    assert state.stand_event.all()
+    scores = compute_rewards(env, cfg, {})
+    assert (scores["cd_aligned_stand"] * cfg.cd_aligned_stand * env.step_dt).tolist() == [4., 0.]
+    env._fallen[:] = True
+    env._pelvis_clearance.fill_(0.25)
+    for _ in range(6):
+        step(env, 0)
+    state.reset(torch.tensor([0]))
+    assert state.heading.steps.tolist() == [0, 6]
+    assert state.heading.low_seen.tolist() == [False, True]
+
+
+def test_cd_yaw_sampling_is_local_and_preserves_horizontal_poses():
+    pose = torch.zeros(5, 7)
+    pose[:, 6] = 1
+    rows = torch.tensor([1, 3])
+    randomize_floor_yaw(pose, rows, 180)
+    place_drill_starts(pose, torch.zeros(5, 6), rows, torch.tensor([0, 1]), [0, 1], [2, 3], [4, 5])
+    assert torch.allclose(pose[:, 3:].norm(dim=1), torch.ones(5))
+    assert (pose[[0, 2, 4], 6] == 1).all()
+    assert torch.allclose(pose[rows, 3:5].square().sum(1), torch.full((2,), 0.5))
 
 
 def test_c22_fixed_cohorts_and_weights():
