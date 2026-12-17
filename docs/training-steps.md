@@ -12,6 +12,18 @@ uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz non
 
 確認終端顯示 `[C.2.2] balance_first pause=0.5s ramp=1.0s` 和 `drills=128`。沿用 seed 42、512 個環境及每 1,200 步存檔。參數在 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py)。關閉 `c2_balance_first` 可重現舊版起身規則。
 
+首次重設時核對 `curl_envs`。上述設定應列出 384 至 402，包含上次在第 30,843 步顯示 `seated` 的 388。若不符，請保留啟動訊息與該輪 `params/env.yaml`。
+
+### 失穩隔離
+
+預設啟動訊息為 `invalid_window=400 simultaneous_limit=6 num_envs=512 balance_first=True`。根部線速度與角速度同時超過 15 m/s、80 rad/s，或物理狀態或獎勵出現非有限值時，依下列規則處理。
+
+- 專練與自然跌倒組分環境追蹤。不同環境可在 400 步內各自重設。同一步有 1 至 5 個符合隔離條件的環境時，各扣 4 分後重設。累計數量看 `Metrics/invalid_drill_resets_total` 和 `Metrics/invalid_recovery_resets_total`。
+- 同一環境間隔不超過 400 步再次失穩會停止訓練，`stop=repeat` 會列出編號與前次步數。同一步達總環境數的 1% 時觸發 `stop=simultaneous`，門檻由 `level3_abort_invalid_fraction` 向上取整，最少 2 個。
+- 單環境回放或保留跑步組失穩仍會停止。動作或觀測出現 NaN／Inf 也會停止。保留完整 `isolated` 與 `stop=` 訊息以追查原因。
+
+### 起身獎勵與分組
+
 - 半秒內保持高度、直立、落腳和軀幹離地，允許原地調整及短暫騰空。動態判定由須前進 0.30 m 改為後退不超過 0.30 m。每次起身先暫停步態分 0.5 秒，再用 1 秒恢復。從暫停結束的位置算續跑 1 m，恢復完整步態分後才發續跑獎勵。
 - 平衡分 4 → 6，角速度懲罰 −0.25 → −0.35。起身高位與暫停期水平速度超過 0.8 m/s 才額外扣分，每秒最多 2 分。首次站起後穩定滿 0.5／1／2 秒加 3／5／7 分，兩秒內再跌倒扣 8 分，續跑分 12 → 6。正常跑步速度提示不變。
 - 77 個倒地專練中保留 58 個一般姿態，19 個改成泥地左右牆邊仰躺蜷腿，限時 8 秒。實際卡住姿勢與位置未知，這是近似情境。另有 51 個蹲起專練與 77 個自然跌倒環境。
@@ -45,4 +57,4 @@ uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs
 
 兩版都沒有一出界就終止的 L3 規則。回放的完賽旗標不會自動排除曾出界後回到賽道的案例，請將出界另行記錄。正式賽場若仍使用原柵欄，兩種場地的結果須分開比較。
 
-舊版 C.2.2 的訓練指令及判定詳見 Git 版本 `4b00772`。本輪請保留 Git SHA、指令、事件檔、逐回合回放結果及任何 `isolated recovery reset` 或 `isolated drill reset` 訊息。
+舊版 C.2.2 的訓練指令及判定詳見 Git 版本 `4b00772`。本輪請保留 Git SHA、指令、事件檔和逐回合回放結果。

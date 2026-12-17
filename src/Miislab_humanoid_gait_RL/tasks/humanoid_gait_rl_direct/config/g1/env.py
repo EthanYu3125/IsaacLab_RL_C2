@@ -577,44 +577,63 @@ def level3_invalid_steps(env, reward):
     return invalid
 
 
+def invalid_batch_limit(count, cfg):
+    """Allow isolated failures but stop a simultaneous burst, including in small batches."""
+    if not 0 < cfg.level3_abort_invalid_fraction <= 1:
+        raise ValueError("level3_abort_invalid_fraction must be in (0, 1]")
+    return max(2, math.ceil(count * cfg.level3_abort_invalid_fraction))
+
+
 def handle_invalid_reward(env, reward, weighted, metrics, invalid_mask=None):
-    """End a single unstable recovery episode via DirectRLEnv's pending reset."""
+    """Validate the whole batch before scheduling any per-world recovery resets."""
     if invalid_mask is None:
         invalid_mask = level3_invalid_steps(env, reward)
-    invalid = invalid_mask.nonzero().flatten()
-    ids = invalid[:8]
+    ids = invalid_mask.nonzero().flatten()
+    if not ids.numel():
+        return ids
+    # Limit the diagnostic trace only. Check and reset every affected world.
+    sample = ids[:8]
     data = env._robot.data
     terms = [key for key, value in weighted.items() if not torch.isfinite(value[ids]).all()]
-    starts = [DRILL_NAMES[k] if k >= 0 else "standing" for k in env._drill_kind[ids].tolist()]
+    starts = [DRILL_NAMES[k] if k >= 0 else "standing" for k in env._drill_kind[sample].tolist()]
     nonfinite = not torch.isfinite(reward[ids]).all()
     reason = "Non-finite LEVEL3 reward" if nonfinite else "Unstable LEVEL3 motion"
     msg = (
-        f"{reason}: step={env.common_step_counter} envs={ids.tolist()} "
-        f"episode_steps={env.episode_length_buf[ids].tolist()} starts={starts} "
-        f"terms={terms or (['sum'] if nonfinite else [])} clearance={env._pelvis_clearance[ids].tolist()} "
-        f"root_vel={data.root_lin_vel_w.torch[ids, :3].tolist()} "
-        f"root_rad_s={data.root_ang_vel_w.torch[ids].norm(dim=1).tolist()} "
-        f"max_joint_vel={data.joint_vel.torch[ids].abs().amax(1).tolist()} "
-        f"max_joint_acc={data.joint_acc.torch[ids].abs().amax(1).tolist()} "
-        f"max_action={env._actions[ids].abs().amax(1).tolist()}"
-        f"{describe_pre_physics(env, ids)}"
+        f"{reason}: step={env.common_step_counter} envs={sample.tolist()} invalid_count={ids.numel()} "
+        f"episode_steps={env.episode_length_buf[sample].tolist()} starts={starts} "
+        f"terms={terms or (['sum'] if nonfinite else [])} clearance={env._pelvis_clearance[sample].tolist()} "
+        f"root_vel={data.root_lin_vel_w.torch[sample, :3].tolist()} "
+        f"root_rad_s={data.root_ang_vel_w.torch[sample].norm(dim=1).tolist()} "
+        f"max_joint_vel={data.joint_vel.torch[sample].abs().amax(1).tolist()} "
+        f"max_joint_acc={data.joint_acc.torch[sample].abs().amax(1).tolist()} "
+        f"max_action={env._actions[sample].abs().amax(1).tolist()}"
+        f"{describe_pre_physics(env, sample)}"
     )
-    # Keep single-world replay, gait, clustered and simultaneous failures fail-fast.
-    drill = bool(env._drill[ids[0]])
-    recovery = env.cfg.rewards.c2_stage >= 2 and not drill and not env._reset_on_fall[ids[0]]
-    if (env.num_envs == 1 or invalid.numel() != 1 or not (drill or recovery)
-            or env.common_step_counter - env._last_invalid_step <= env._drill_steps):
-        raise FloatingPointError(msg)
+    if env.num_envs == 1:
+        raise FloatingPointError(f"{msg} stop=single_world")
+    if ids.numel() >= env._invalid_batch_limit:
+        raise FloatingPointError(f"{msg} stop=simultaneous limit={env._invalid_batch_limit}")
+    drill = env._drill[ids]
+    eligible = drill
+    if env.cfg.rewards.c2_stage >= 2:
+        eligible = drill | ~env._reset_on_fall[ids]
+    if not eligible.all():
+        raise FloatingPointError(f"{msg} stop=protected_world protected={ids[~eligible].tolist()}")
+    previous = env._last_invalid_step[ids]
+    repeated = env.common_step_counter - previous <= env._drill_steps
+    if repeated.any():
+        raise FloatingPointError(f"{msg} stop=repeat repeated={ids[repeated].tolist()} "
+                                 f"previous_steps={previous[repeated].tolist()} window={env._drill_steps}")
     penalty = env.cfg.rewards.termination * env.step_dt
     if not math.isfinite(penalty):
         raise FloatingPointError(msg)
-    group = "drill" if drill else "recovery"
-    print(f"[LEVEL3] isolated {group} reset: {msg}", flush=True)
-    env._last_invalid_step = env.common_step_counter
-    if drill:
-        env._invalid_reset_count += 1
-    else:
-        env._invalid_recovery_count += 1
+    drills = int(drill.sum())
+    recoveries = ids.numel() - drills
+    group = "mixed" if drills and recoveries else ("drill" if drills else "recovery")
+    print(f"[LEVEL3] isolated {group} reset: {msg} drills={drills} recoveries={recoveries}", flush=True)
+    env._last_invalid_step[ids] = env.common_step_counter
+    env._invalid_reset_count += drills
+    env._invalid_recovery_count += recoveries
     # _get_dones has already run. All three buffers must agree at the reset boundary.
     env.reset_terminated[ids] = True
     env.reset_time_outs[ids] = False
@@ -666,7 +685,11 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._drill = level3_drill_mask(self.num_envs, self.device, cfg.rewards)
             self._drill_steps = math.ceil(cfg.rewards.level3_drill_seconds / self.step_dt)
             self._drill_kind = torch.full((self.num_envs,), -1, device=self.device, dtype=torch.long)
-            self._last_invalid_step = -self._drill_steps - 1
+            # Retain per-world history across episode resets, including early terminations.
+            self._last_invalid_step = torch.full_like(self._drill_kind, -self._drill_steps - 1)
+            self._invalid_batch_limit = invalid_batch_limit(self.num_envs, cfg.rewards)
+            print(f"[LEVEL3] invalid_window={self._drill_steps} simultaneous_limit={self._invalid_batch_limit} "
+                  f"num_envs={self.num_envs} balance_first={cfg.rewards.c2_balance_first}")
             self._invalid_reset_count = 0
             self._invalid_recovery_count = 0
             self._control_history = deque(maxlen=4)
@@ -950,6 +973,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             rows = self._drill[env_ids].nonzero().flatten()
             cfg = self.cfg.rewards
             kinds = sample_drill_kinds(env_ids[rows], self.num_envs, cfg)
+            if cfg.c2_stage >= 2 and self.common_step_counter == 0:
+                print(f"[LEVEL3] curl_envs={env_ids[rows[kinds == CURL]].tolist()}")
             floor = kinds < 5
             place_drill_starts(root_pose, joint_pos, rows[floor], kinds[floor], self._round_hip_joint_ids[::2],
                                self._knees, self._ankle_joint_ids)

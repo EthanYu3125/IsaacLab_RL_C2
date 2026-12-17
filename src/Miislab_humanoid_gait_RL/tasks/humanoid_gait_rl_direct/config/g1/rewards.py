@@ -138,6 +138,8 @@ class RewardsCfg:
     # 依第 2409 步前的 21.25 m/s、108.45 rad/s 設定。這些門檻不裁切動作或速度。
     c2_abort_root_mps = 15.0
     c2_abort_root_rad_s = 80.0
+    # 同一環境在一個專練週期內再次失穩就停止。不同環境同一步失穩達 1% 也停止。
+    level3_abort_invalid_fraction = 0.01  # 向上取整且至少 2 個，512 個環境時第 6 個觸發。
     c2_stability_weights = {
         "recovery_balance": 4.0, "recovery_stable_hold": 5.0, "recovery_angular_damping": -0.25,
     }

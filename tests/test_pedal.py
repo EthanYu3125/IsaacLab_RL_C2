@@ -9,7 +9,7 @@ import torch
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import (
     HumanoidGaitRlEnv, PedalState, check_finite_batch, describe_pre_physics, handle_invalid_reward, place_drill_starts,
-    CURL, place_curl_starts, place_squat_starts, sample_drill_kinds,
+    CURL, invalid_batch_limit, place_curl_starts, place_squat_starts, sample_drill_kinds,
 )
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import (
@@ -108,9 +108,11 @@ def test_single_drill_failure_and_repeat_guard():
     env.reset_terminated = torch.zeros_like(env._drill)
     env._robot.data.joint_vel = NS(torch=torch.zeros(2, 4))
     env._drill_steps = 400
-    env._last_invalid_step = -401
+    env._last_invalid_step = torch.full_like(env._drill_kind, -401)
+    env._invalid_batch_limit = invalid_batch_limit(env.num_envs, env.cfg.rewards)
     env.common_step_counter = 167
     env._invalid_reset_count = 0
+    env._invalid_recovery_count = 0
     reward = torch.tensor([1., math.nan])
     terms = {"termination": torch.zeros(2), "dof_acc_l2": reward.clone()}
     metrics = {"height": env._pelvis_clearance}
@@ -559,7 +561,8 @@ def make_guard_env(stage=2):
     env.reset_time_outs = torch.zeros_like(env._drill)
     env.reset_terminated = torch.zeros_like(env._drill)
     env._drill_steps = 400
-    env._last_invalid_step = -401
+    env._last_invalid_step = torch.full_like(env._drill_kind, -401)
+    env._invalid_batch_limit = invalid_batch_limit(env.num_envs, env.cfg.rewards)
     env._invalid_reset_count = 0
     env._invalid_recovery_count = 0
     env.common_step_counter = 57497
@@ -638,7 +641,7 @@ def test_c22_recovery_nan_fallback_and_fail_fast():
     for mode in ("repeat", "gait", "replay", "multiple"):
         env = make_guard_env()
         if mode == "repeat":
-            env._last_invalid_step = env.common_step_counter - 400
+            env._last_invalid_step[1] = env.common_step_counter - 400
         elif mode == "gait":
             env._reset_on_fall[1] = True
         elif mode == "replay":
@@ -650,6 +653,76 @@ def test_c22_recovery_nan_fallback_and_fail_fast():
             assert not env.reset_buf.any()
         else:
             raise AssertionError(mode)
+
+
+def test_invalid_repeat_window_tracks_each_world_across_resets():
+    env = make_guard_env()
+    env._drill[:] = True
+    env._drill_kind[:] = torch.tensor([7, 4])
+    for step_id, world in ((30842, 0), (30843, 1), (31242, 0), (31243, 0)):
+        env.common_step_counter = step_id
+        env.reset_buf.zero_()
+        env._failed.zero_()
+        reward = torch.ones(2)
+        reward[world] = math.nan
+        try:
+            rejected = handle_invalid_reward(env, reward, {"termination": torch.zeros(2)}, {})
+        except FloatingPointError as exc:
+            assert step_id == 31242 and "stop=repeat" in str(exc) and "previous_steps=[30842]" in str(exc)
+            assert not env.reset_buf.any() and env._invalid_reset_count == 2
+        else:
+            assert step_id != 31242 and rejected.tolist() == [world]
+            assert reward[world] == -4 and reward[1 - world] == 1
+            assert env.reset_buf.sum() == 1 and env.reset_buf[world]
+    assert env._last_invalid_step.tolist() == [31243, 30843]
+    assert env._invalid_reset_count == 3 and env._invalid_recovery_count == 0
+
+
+def test_invalid_mixed_batch_and_atomic_stop():
+    env = make_guard_env()
+    env.num_envs = 512
+    cfg = env.cfg.rewards
+    env._invalid_batch_limit = invalid_batch_limit(env.num_envs, cfg)
+    assert env._invalid_batch_limit == 6
+    env._drill = level3_drill_mask(512, "cpu", cfg)
+    env._reset_on_fall = level3_reset_mask(512, "cpu", cfg)
+    env._drill_kind = torch.where(env._drill, 4, -1)
+    env._last_invalid_step = torch.full_like(env._drill_kind, -401)
+    env._finish_seconds = torch.ones(512)
+    env._pelvis_clearance = torch.ones(512)
+    env.episode_length_buf = torch.full((512,), 43)
+    env._actions = torch.zeros(512, 4)
+    for key in ("reset_buf", "reset_terminated", "reset_time_outs", "_failed", "_finished"):
+        setattr(env, key, torch.zeros(512, dtype=torch.bool))
+    for key in ("root_lin_vel_w", "root_ang_vel_w", "joint_vel", "joint_acc"):
+        setattr(env._robot.data, key, NS(torch=torch.zeros(512, 3)))
+    # Reproduce the recorded velocity guard with a finite reward.
+    affected = [310, 311, 386, 387, 388]
+    env._robot.data.root_lin_vel_w.torch[affected] = torch.tensor([-3.496, 9.676, 18.420])
+    env._robot.data.root_ang_vel_w.torch[affected, 0] = 80.762
+    reward = torch.ones(512)
+    terms = {"termination": torch.zeros(512), "other": reward.clone()}
+    metrics = {"speed": reward.clone()}
+    ids = handle_invalid_reward(env, reward, terms, metrics)
+    assert ids.tolist() == affected and torch.equal(reward, sum(terms.values()))
+    assert reward[ids].eq(-4).all() and reward[~env.reset_buf].eq(1).all()
+    assert env.reset_buf.sum() == 5 and env.reset_terminated[ids].all() and metrics["speed"][ids].eq(0).all()
+    assert env._invalid_reset_count == 3 and env._invalid_recovery_count == 2
+    env.reset_buf.zero_()
+    env.common_step_counter += 1
+    last = env._last_invalid_step.clone()
+    for worlds, reason in (([312, 388], "repeat"), ([1, 390], "protected_world"),
+                           ([390, 391, 392, 393, 394, 395], "simultaneous")):
+        mask = torch.zeros(512, dtype=torch.bool)
+        mask[worlds] = True
+        try:
+            handle_invalid_reward(env, reward, terms, metrics, mask)
+        except FloatingPointError as exc:
+            assert f"stop={reason}" in str(exc)
+            assert not env.reset_buf.any() and torch.equal(last, env._last_invalid_step)
+            assert env._invalid_reset_count == 3 and env._invalid_recovery_count == 2
+        else:
+            raise AssertionError(reason)
 
 
 def test_c22_speed_guard_requires_both_signals():
