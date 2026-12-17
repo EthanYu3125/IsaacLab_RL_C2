@@ -33,6 +33,7 @@ GAIT_TERMS = {
     "dof_acc_l2",
     "action_rate_l2",
     "dof_pos_limits",
+    "ankle_target_excess_l2",
     "joint_deviation_hip",
     "joint_deviation_arms",
     "joint_deviation_torso",
@@ -93,6 +94,7 @@ def add_neutral_gait_state(env, forces):
         ),
     )
     env._actions = env._previous_actions = joints
+    env._processed_actions = joints.clone()
     env._leg_torque_joint_ids = env._leg_acc_joint_ids = [0, 1]
     env._ankle_joint_ids = env._hip_joint_ids = [0, 1]
     env._hip_pitch_joint_ids = [2, 3]
@@ -171,10 +173,11 @@ def test_termination_penalty_scales_with_course_completion(level):
     expected = torch.tensor([1.0, 1.0, 0.8, 0.6, 0.4, 0.2, 0.2, 0.0]) * weights.termination
     torch.testing.assert_close(actual * env.step_dt * weights.termination, expected)
 
-    race.forward_progress.copy_(torch.tensor([0.02, 0.0, 0.035, 0.0, 0.01, 0.0, 0.0, 0.0]))
+    env._commands[:, 0] = torch.tensor([1.0, 0.0, 1.0, 0.8, 1.0, 0.8, 0.0, -1.0])
+    race.forward_progress.copy_(torch.tensor([0.02, 0.0, 0.035, 0.03, 0.01, 0.0, 0.01, 0.01]))
     progress_reward = compute_rewards(env, weights, command_errors=(env._commands[:, :2], env._commands[:, 2]))
     actual_progress = progress_reward["course_progress"] * env.step_dt * weights.course_progress
-    torch.testing.assert_close(actual_progress, torch.tensor([0.2, 0.0, 0.35, 0.0, 0.1, 0.0, 0.0, 0.0]))
+    torch.testing.assert_close(actual_progress, torch.tensor([0.2, 0.0, 0.2, 0.16, 0.1, 0.0, 0.0, 0.0]))
 
 
 def test_pillar_relaxation_allows_steering_and_keeps_collision_penalty():
@@ -319,6 +322,7 @@ def test_touchdown_reward_follows_same_foot_stride_and_requires_forward_motion(l
         "standstill",
         "alternating_touchdown",
         "overspeed_l2",
+        "fence_proximity_l2",
         "push_recovery_bonus",
         "same_leading_foot_l2",
         "swing_hip_flexion",
@@ -333,7 +337,8 @@ def test_touchdown_reward_follows_same_foot_stride_and_requires_forward_motion(l
     torch.testing.assert_close(touchdown_bonus, expected)
     for level in (RaceLevel.LEVEL2, RaceLevel.LEVEL3):
         env.track = RaceTrack(level)
-        race.course_tangent = torch.tensor([[1.0, 0.0]] * 4)
+        race = env.race = RaceProgress(env.track, 4, "cpu")
+        race.course_tangent[:] = torch.tensor([1.0, 0.0])
         circuit_terms = compute_rewards(env, weights)
         assert set(circuit_terms) == set(terms)
         for name, value in circuit_terms.items():
@@ -433,8 +438,8 @@ def test_forward_progress_and_stride_track_only_forward_inside_and_outside_pilla
     torch.testing.assert_close(stride_rewards[:12], expected[:12] * (0.5 * cfg.alternating_touchdown))
     sideways = terms["track_lin_vel_y_exp"] * env.step_dt * cfg.track_lin_vel_y_exp
     turning = terms["track_ang_vel_z_exp"] * env.step_dt * cfg.track_ang_vel_z_exp
-    torch.testing.assert_close(sideways[:3], torch.tensor([0.15, 0.15, 0.15 * partial]))
-    torch.testing.assert_close(turning[[0, 1, 3]], torch.tensor([0.20, 0.20, 0.20 * partial]))
+    torch.testing.assert_close(sideways[:3], torch.tensor([0.20, 0.20, 0.20 * partial]))
+    torch.testing.assert_close(turning[[0, 1, 3]], torch.tensor([0.30, 0.30, 0.30 * partial]))
     assert not sideways[8:13].any() and not turning[8:13].any()
 
 
@@ -483,12 +488,12 @@ def test_torso_heading_and_lean_penalties_follow_the_course_symmetrically(level)
         )
     )
     count = len(roll)
+    track = RaceTrack(level)
+    race = RaceProgress(track, count, "cpu")
+    race.course_tangent = torch.column_stack((course_yaw.cos(), course_yaw.sin()))
     env = SimpleNamespace(
-        track=RaceTrack(level),
-        race=SimpleNamespace(
-            forward_progress=torch.zeros(count),
-            course_tangent=torch.column_stack((course_yaw.cos(), course_yaw.sin())),
-        ),
+        track=track,
+        race=race,
         step_dt=0.02,
         _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(count, 3)))),
         _commands=commands,
@@ -647,13 +652,65 @@ def test_overspeed_penalizes_speed_along_the_course_everywhere_on_level3(level, 
     if level == RaceLevel.LEVEL3:
         race.approaching_pillars[:3] = True
         race.in_pillars[3:5] = True
-    cfg.overspeed_l2 = -0.5  # Exercise the term with the penalty enabled.
     terms = compute_rewards(env, cfg, command_errors=(commands[:, :2], commands[:, 2]))
     expected = torch.zeros(count)
     if level == RaceLevel.LEVEL3:
-        expected[2:5] = torch.tensor([-0.125, -0.5, -0.5])
-        expected[6] = -0.125
+        expected[2:5] = torch.tensor([-0.075, -0.3, -0.3])
+        expected[6] = -0.075
     torch.testing.assert_close(terms["overspeed_l2"] * cfg.overspeed_l2 * step_dt, expected)
+
+
+def test_fence_proximity_uses_lane_width_and_route_and_excludes_pillars():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    count = 8
+    race = RaceProgress(track, count, "cpu", lane_widths=[2.4, 2.4, 1.6, 1.6, 2.4, 2.4, 1.6, 1.6])
+    env = SimpleNamespace(
+        track=track,
+        race=race,
+        step_dt=0.02,
+        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(count, 3)))),
+        _commands=torch.zeros(count, 3),
+        _finished=torch.zeros(count, dtype=torch.bool),
+        _failed=torch.zeros(count, dtype=torch.bool),
+    )
+    add_neutral_gait_state(env, torch.zeros(count, 1, 3, 3))
+    segment = int(30.0 / race.ds)
+    race._previous_station.fill_((segment + 0.25) * race.ds)
+    center = race._route_centers[race._route, segment] + 0.25 * race._segment_delta[race._route, segment]
+    tx, ty = race._segment_tangent[race._route, segment].unbind(dim=1)
+    offsets = torch.tensor([0.2, 0.8, 0.8, 0.8, -0.2, -0.8, -0.8, -0.8])
+    race.previous.copy_(center + offsets[:, None] * torch.stack((-ty, tx), dim=1))
+    race.in_pillars[3] = True
+    race._previous_station[-1] = torch.nan
+    cfg = RewardsCfg()
+    terms = compute_rewards(env, cfg, command_errors=(env._commands[:, :2], env._commands[:, 2]))
+    expected = torch.tensor([0.0, -0.05, -0.20, 0.0, 0.0, -0.05, -0.20, 0.0])
+    actual = terms["fence_proximity_l2"] * env.step_dt * cfg.fence_proximity_l2
+    torch.testing.assert_close(actual, expected)
+
+
+def test_ankle_target_penalty_is_symmetric_bounded_and_graded_at_large_errors():
+    count = 6
+    track = RaceTrack()
+    env = SimpleNamespace(
+        track=track,
+        race=RaceProgress(track, count, "cpu"),
+        step_dt=0.04,
+        _robot=SimpleNamespace(data=SimpleNamespace(root_lin_vel_w=SimpleNamespace(torch=torch.zeros(count, 3)))),
+        _commands=torch.zeros(count, 3),
+        _finished=torch.zeros(count, dtype=torch.bool),
+        _failed=torch.zeros(count, dtype=torch.bool),
+    )
+    add_neutral_gait_state(env, torch.zeros(count, 1, 3, 3))
+    ankle_ids = env._ankle_joint_ids
+    env._robot.data.joint_pos.torch[:, ankle_ids] = 0.25
+    target_errors = torch.tensor([1.0, 11.0, -11.0, 26.0, 35.0, 100.0])
+    env._processed_actions[:, ankle_ids] = target_errors[:, None] + 0.25
+    cfg = RewardsCfg()
+    terms = compute_rewards(env, cfg, command_errors=(env._commands[:, :2], env._commands[:, 2]))
+    penalty = terms["ankle_target_excess_l2"] * env.step_dt * cfg.ankle_target_excess_l2
+    torch.testing.assert_close(penalty[:3], torch.tensor([0.0, -0.0125, -0.0125]))
+    assert cfg.ankle_target_excess_l2 < penalty[5] < penalty[4] < penalty[3] < penalty[1]
 
 
 def test_airborne_penalty_requires_no_current_support_from_either_foot():

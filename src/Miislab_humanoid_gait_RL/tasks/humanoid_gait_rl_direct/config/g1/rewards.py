@@ -37,10 +37,10 @@ class RewardsCfg:
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
     termination = -100.0  # Base penalty for the first failure in an episode, before the distance discount.
     obstacle_collision = -10.0
-    track_lin_vel_y_exp = 7.5
-    track_ang_vel_z_exp = 10.0
-    sideways_command_error = -1.0
-    turning_command_error = -1.5
+    track_lin_vel_y_exp = 10.0
+    track_ang_vel_z_exp = 15.0
+    sideways_command_error = -2.0
+    turning_command_error = -3.0
     ang_vel_xy_l2 = -0.01
     flat_orientation_l2 = -0.5
     torso_backward_lean_l2 = -3.0
@@ -62,7 +62,7 @@ class RewardsCfg:
 
     # Weights for command tracking, event bonuses, and penalties.
     forward_progress = 10
-    course_progress = 10.0  # Reward points per metre of new valid progress.
+    course_progress = 10.0  # Points per metre, up to the distance commanded per step.
     finish_bonus = 800.0
     terrain_pass_bonus = 100.0
     pillar_pass_bonus = 200.0
@@ -71,7 +71,9 @@ class RewardsCfg:
     prolonged_double_support = 0
     double_support_grace_steps = 2.0
     standstill = -0.5  # Penalty per policy step.
-    overspeed_l2 = 0  # Maximum penalty per policy step.
+    overspeed_l2 = -0.30  # Maximum penalty per policy step on Level 3.
+    fence_proximity_l2 = -0.20  # Maximum penalty per policy step on Level 3 outside pillars.
+    ankle_target_excess_l2 = -0.05  # Upper bound on the magnitude of the penalty per policy step.
     push_recovery_bonus = 3.0
     same_leading_foot_l2 = 0
     swing_hip_flexion = 0
@@ -88,6 +90,9 @@ class RewardsCfg:
     hip_flexion_speed_cap = 1.0  # rad/s
 
     # term parameters
+    fence_proximity_margin = 0.8  # m, measured inward from the edge of each lane.
+    ankle_target_error_tolerance = 1.0  # rad, target minus measured joint position.
+    ankle_target_error_scale = 10.0  # rad, keeps the penalty graded for large target errors.
     torso_backward_lean_free_angle = math.radians(10.0)  # rad
     torso_heading_free_angle = math.radians(10.0)  # rad
     torso_lateral_lean_free_angle = math.radians(5.0)  # rad
@@ -147,6 +152,10 @@ def compute_rewards(
     joint_pos_limits = torch.sum(
         -(ankle_pos - ankle_limits[..., 0]).clip(max=0.0) + (ankle_pos - ankle_limits[..., 1]).clip(min=0.0), dim=1
     )
+    ankle_target = env._processed_actions[:, env._ankle_joint_ids]
+    ankle_target_excess = ((ankle_target - ankle_pos).abs() - cfg.ankle_target_error_tolerance).clamp_min(0.0)
+    # A bounded curve with no flat region above the tolerance.
+    ankle_target_score = (2.0 / math.pi) * (ankle_target_excess / cfg.ankle_target_error_scale).atan()
 
     # deviation from the default pose of joints not essential for walking
     def joint_deviation(joint_ids):
@@ -157,6 +166,7 @@ def compute_rewards(
         "dof_acc_l2": joint_accel,
         "action_rate_l2": action_rate,
         "dof_pos_limits": joint_pos_limits,
+        "ankle_target_excess_l2": ankle_target_score.square().mean(dim=1) / env.step_dt,
     }
     contact = env._contact_sensor.data
     commands = env._commands
@@ -273,7 +283,8 @@ def compute_rewards(
     tracking = torch.where(in_pillars, commands[:, 0].abs() > 0.1, tracking_requested)
     tracking_score = torch.exp(-tracking_error).masked_fill(~tracking | blocked, 0.0)
     rewards["forward_progress"] = tracking_score
-    rewards["course_progress"] = env.race.forward_progress / env.step_dt
+    max_progress = commands[:, 0].clamp_min(0.0) * env.step_dt
+    rewards["course_progress"] = torch.minimum(env.race.forward_progress, max_progress) / env.step_dt
     # A long stride earns full credit when the robot follows the forward speed command.
     stride = env._touchdowns.forward_step_length.clamp_max(cfg.forward_progress_max_stride)
     stride = stride.masked_fill(~(forward_speed > 0.0), 0.0)
@@ -282,8 +293,23 @@ def compute_rewards(
         speed_excess = forward_speed - commands[:, 0]
         overspeed = ((speed_excess - 0.5) / (1.0 - 0.5)).clamp(0.0, 1.0).square()
         rewards["overspeed_l2"] = overspeed / env.step_dt
+        race = env.race
+        # Reconstruct the centerline point from the station already projected this step.
+        station = race._previous_station
+        valid_station = station.isfinite()
+        num_segments = len(race.center)
+        segment_position = (station.masked_fill(~valid_station, 0.0) / race.ds).remainder(num_segments)
+        segment = segment_position.long().remainder(num_segments)
+        fraction = (segment_position - segment_position.floor()).unsqueeze(-1)
+        start = race._route_centers[race._route, segment]
+        delta = race._segment_delta[race._route, segment]
+        offset = (race.previous - start - fraction * delta).norm(dim=1)
+        clearance = race.half_widths - offset
+        proximity = (1.0 - clearance / cfg.fence_proximity_margin).clamp(0.0, 1.0).square()
+        rewards["fence_proximity_l2"] = proximity.masked_fill(in_pillars | ~valid_station, 0.0) / env.step_dt
     else:
         rewards["overspeed_l2"] = torch.zeros_like(forward_speed)
+        rewards["fence_proximity_l2"] = torch.zeros_like(forward_speed)
     rewards["push_recovery_bonus"] = (
         env._push_recovery.awarded.float() / env.step_dt
         if env._push_recovery is not None
