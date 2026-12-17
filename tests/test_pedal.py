@@ -392,11 +392,11 @@ def test_c22_finish_counts_exclude_falls_after_finish():
     env._pelvis_clearance[:] = 0.2
     step(env, 0)
     extras = {}
-    env._pedals.stability.log(env, extras, "recovery", torch.arange(2))
+    env._pedals.stability.log_race(env, extras, torch.arange(2))
     assert extras["Metrics/race_finish_rate"] == 0.5 and extras["Metrics/race_fell"] == 1
     assert extras["Metrics/race_finish_rate_after_fall"] == 0
     env._finished[0] = True
-    env._pedals.stability.log(env, extras, "recovery", torch.arange(2))
+    env._pedals.stability.log_race(env, extras, torch.arange(2))
     assert extras["Metrics/race_finished_after_fall"] == extras["Metrics/race_finish_rate_after_fall"] == 1
 
 
@@ -467,9 +467,10 @@ def test_c2_push_requires_sustained_vertical_load_and_free_torso():
         assert bool(env._pedals.push_event[0]) == (i == 2)
 
 
-def test_c2_invalid_physics_preserves_trace_and_isolates_only_failed_drill():
-    env = make_c2()
+def make_guard_env(stage=2):
+    env = make_c2(stage)
     env.cfg.action_scale = 0.5
+    env._reset_on_fall = torch.zeros_like(env._drill)
     env._drill_kind = torch.tensor([7, -1])
     env._finish_seconds = torch.zeros(2)
     env.reset_buf = torch.zeros_like(env._drill)
@@ -478,6 +479,7 @@ def test_c2_invalid_physics_preserves_trace_and_isolates_only_failed_drill():
     env._drill_steps = 400
     env._last_invalid_step = -401
     env._invalid_reset_count = 0
+    env._invalid_recovery_count = 0
     env.common_step_counter = 57497
     env.episode_length_buf[0] = 2
     env._peak_speed = torch.zeros(2)
@@ -485,6 +487,11 @@ def test_c2_invalid_physics_preserves_trace_and_isolates_only_failed_drill():
     env._episode_sums = {}
     env._error_vel_xy_sum = torch.zeros(2)
     env._error_vel_yaw_sum = torch.zeros(2)
+    return env
+
+
+def test_c2_invalid_physics_preserves_trace_and_isolates_only_failed_drill():
+    env = make_guard_env(stage=1)
     data = env._robot.data
     actions = torch.zeros_like(env._actions)
     for value in (91., 3., -143.741):
@@ -505,6 +512,74 @@ def test_c2_invalid_physics_preserves_trace_and_isolates_only_failed_drill():
     assert env.reset_buf.tolist() == [True, False] and env._invalid_reset_count == 1
     assert all(torch.isfinite(x).all() for x in (*env._episode_sums.values(), *env._hip_metric_sums.values(),
                                                  env._error_vel_xy_sum, env._error_vel_yaw_sum))
+
+
+def test_c22_detects_runaway_before_nan_without_clipping():
+    env = make_guard_env()
+    data = env._robot.data
+    env.common_step_counter = 2406
+    env.episode_length_buf[1] = 2406
+    data.root_lin_vel_w.torch[1, 0] = 9.399
+    data.root_ang_vel_w.torch[1, 0] = 53.123
+    data.joint_vel.torch[1, 1] = 116.6
+    actions = torch.zeros_like(env._actions)
+    actions[1, 3] = -58.442
+    HumanoidGaitRlEnv._pre_physics_step(env, actions)
+    assert torch.equal(env._processed_actions, actions * 0.5)
+    # Post-step state is the next pre-physics sample in the supplied trace.
+    data.root_lin_vel_w.torch[1, 0] = 21.253
+    data.root_ang_vel_w.torch[1, 0] = 108.445
+    data.joint_vel.torch[1, 1] = 149.371
+    reward = HumanoidGaitRlEnv._get_rewards(env)
+    assert reward[1] == -4 and torch.isfinite(reward).all()
+    assert env.reset_terminated.tolist() == [False, True] and torch.equal(env.reset_buf, env.reset_terminated)
+    assert env._invalid_reset_count == 0 and env._invalid_recovery_count == 1
+    assert not env.reset_time_outs.any() and env._failed.tolist() == [False, True]
+    assert data.root_lin_vel_w.torch[1, 0] == 21.253
+    for key, total in env._episode_sums.items():
+        assert total[1] == (-4 if key == "termination" else 0)
+
+
+def test_c22_recovery_nan_fallback_and_fail_fast():
+    env = make_guard_env()
+    env.common_step_counter = 2409
+    data = env._robot.data
+    data.root_lin_vel_w.torch[1] = math.nan
+    data.root_ang_vel_w.torch[1] = math.nan
+    data.joint_vel.torch[1] = math.nan
+    data.joint_acc.torch[1] = math.nan
+    env._pelvis_clearance[1] = math.nan
+    reward = HumanoidGaitRlEnv._get_rewards(env)
+    assert reward[1] == -4 and env._invalid_recovery_count == 1
+    assert all(torch.isfinite(x).all() for x in (*env._episode_sums.values(), *env._hip_metric_sums.values(),
+                                                 env._error_vel_xy_sum, env._error_vel_yaw_sum))
+    for mode in ("repeat", "gait", "replay", "multiple"):
+        env = make_guard_env()
+        if mode == "repeat":
+            env._last_invalid_step = env.common_step_counter - 400
+        elif mode == "gait":
+            env._reset_on_fall[1] = True
+        elif mode == "replay":
+            env.num_envs = 1
+        bad = torch.tensor([math.nan if mode == "multiple" else 0.0, math.nan])
+        try:
+            handle_invalid_reward(env, bad, {"termination": bad.clone()}, {})
+        except FloatingPointError:
+            assert not env.reset_buf.any()
+        else:
+            raise AssertionError(mode)
+
+
+def test_c22_speed_guard_requires_both_signals():
+    for stage in (1, 2):
+        env = make_guard_env(stage)
+        data = env._robot.data
+        data.root_lin_vel_w.torch[:, 0] = torch.tensor([21.253, 10.604])
+        data.root_ang_vel_w.torch[:, 0] = torch.tensor([53.123, 141.56])
+        if stage == 1:
+            data.root_lin_vel_w.torch[1, 0] = 60.819
+        HumanoidGaitRlEnv._get_rewards(env)
+        assert not env.reset_buf.any()
 
 
 def test_c2_timed_push_only_for_running_non_drills():

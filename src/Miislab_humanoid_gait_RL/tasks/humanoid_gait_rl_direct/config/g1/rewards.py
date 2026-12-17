@@ -134,6 +134,10 @@ class RewardsCfg:
     c2_dynamic_progress_m = 0.30  # 同一觀察窗內沿賽道切線的淨前進量。
     c2_max_air_s = 0.12  # 最長連續騰空。太久、軀幹碰地或姿態過低都會中斷判定。
     c2_min_load_fraction = 0.20  # 0.5 秒內至少 5 步承重，最後一步也須有足部支撐。
+    # C.2.2 起只在兩種根部速度同時極端時提前終止，避免把失控狀態送入下一步。
+    # 依第 2409 步前的 21.25 m/s、108.45 rad/s 設定。這些門檻不裁切動作或速度。
+    c2_abort_root_mps = 15.0
+    c2_abort_root_rad_s = 80.0
     c2_stability_weights = {
         "recovery_balance": 4.0, "recovery_stable_hold": 5.0, "recovery_angular_damping": -0.25,
     }
@@ -230,7 +234,8 @@ def configure_c2(cfg):
     for name, weight in cfg.c2_weights.items():
         setattr(cfg, name, weight)
     if cfg.c2_stage >= 2:
-        if not (0 < cfg.c2_stability_drill_fraction <= 1 - cfg.level3_gait_fraction
+        if not (cfg.c2_abort_root_mps > 0 and cfg.c2_abort_root_rad_s > 0
+                and 0 < cfg.c2_stability_drill_fraction <= 1 - cfg.level3_gait_fraction
                 and 0 < cfg.c2_min_load_fraction <= 1 and 0 <= cfg.c2_max_air_s < cfg.level3_stand_seconds
                 and 0.5 <= cfg.c2_dynamic_up <= 1 and cfg.c2_dynamic_progress_m > 0 and cfg.c2_stand_height >= 0.45):
             raise ValueError("Invalid C.2 stability curriculum or dynamic stand criteria")

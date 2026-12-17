@@ -163,19 +163,20 @@ class RecoveryStability:
             extras[key + "observed_" + label] = count
             extras[key + "stable_" + label] = self.earned[ids, i].sum().float() / count.clamp_min(1)
         extras[key + "refell_2s"] = (self.refell[ids] & observed).sum().float() / count.clamp_min(1)
-        if prefix == "recovery":
-            # Only the normal-start, non-terminating cohort. Exclude falls after the first finish.
-            finished = env._finished[ids]
-            fell = self.fell_before_finish[ids]
-            after = (finished & fell).sum()
-            extras["Metrics/race_episodes"] = finished.new_tensor(len(ids), dtype=torch.float32)
-            extras["Metrics/race_finished"] = finished.sum().float()
-            extras["Metrics/race_finish_rate"] = finished.float().mean()
-            extras["Metrics/race_fell"] = fell.sum().float()
-            extras["Metrics/race_finished_after_fall"] = after.float()
-            extras["Metrics/race_finish_rate_after_fall"] = after.float() / fell.sum().clamp_min(1)
-            print(f"[C.2] step={env.common_step_counter} race_finished={int(finished.sum())}/{len(ids)} "
-                  f"finished_after_fall={int(after)}/{int(fell.sum())}", flush=True)
+
+    def log_race(self, env, extras, ids):
+        """Include early numerical terminations as DNFs, without sampling their corrupt state."""
+        finished = env._finished[ids]
+        fell = self.fell_before_finish[ids]
+        after = (finished & fell).sum()
+        extras["Metrics/race_episodes"] = finished.new_tensor(len(ids), dtype=torch.float32)
+        extras["Metrics/race_finished"] = finished.sum().float()
+        extras["Metrics/race_finish_rate"] = finished.float().mean()
+        extras["Metrics/race_fell"] = fell.sum().float()
+        extras["Metrics/race_finished_after_fall"] = after.float()
+        extras["Metrics/race_finish_rate_after_fall"] = after.float() / fell.sum().clamp_min(1)
+        print(f"[C.2] step={env.common_step_counter} race_finished={int(finished.sum())}/{len(ids)} "
+              f"finished_after_fall={int(after)}/{int(fell.sum())}", flush=True)
 
     def update(self, cfg, xy, direction, loaded, upright, recovering, stood, down, static):
         self.air = torch.where(loaded, 0, self.air + 1)
@@ -510,34 +511,57 @@ def describe_pre_physics(env, ids):
     return f" pre_physics_oldest_first={traces}"
 
 
-def handle_invalid_reward(env, reward, weighted, metrics):
-    """Terminate an isolated drill through DirectRLEnv's pending reset, before PPO sees it."""
-    invalid = (~torch.isfinite(reward)).nonzero().flatten()
+def level3_invalid_steps(env, reward):
+    """Inspect the result of the physics step before it becomes the next policy input."""
+    invalid = ~torch.isfinite(reward)
+    cfg = env.cfg.rewards
+    if cfg.c2_stage >= 2:
+        data = env._robot.data
+        speed = data.root_lin_vel_w.torch.norm(dim=1)
+        spin = data.root_ang_vel_w.torch.norm(dim=1)
+        invalid |= ~(torch.isfinite(speed) & torch.isfinite(spin) & torch.isfinite(data.joint_vel.torch).all(dim=1))
+        invalid |= (speed > cfg.c2_abort_root_mps) & (spin > cfg.c2_abort_root_rad_s)
+    return invalid
+
+
+def handle_invalid_reward(env, reward, weighted, metrics, invalid_mask=None):
+    """End a single unstable recovery episode via DirectRLEnv's pending reset."""
+    if invalid_mask is None:
+        invalid_mask = level3_invalid_steps(env, reward)
+    invalid = invalid_mask.nonzero().flatten()
     ids = invalid[:8]
     data = env._robot.data
     terms = [key for key, value in weighted.items() if not torch.isfinite(value[ids]).all()]
     starts = [DRILL_NAMES[k] if k >= 0 else "standing" for k in env._drill_kind[ids].tolist()]
+    nonfinite = not torch.isfinite(reward[ids]).all()
+    reason = "Non-finite LEVEL3 reward" if nonfinite else "Unstable LEVEL3 motion"
     msg = (
-        f"Non-finite LEVEL3 reward: step={env.common_step_counter} envs={ids.tolist()} "
+        f"{reason}: step={env.common_step_counter} envs={ids.tolist()} "
         f"episode_steps={env.episode_length_buf[ids].tolist()} starts={starts} "
-        f"terms={terms or ['sum']} clearance={env._pelvis_clearance[ids].tolist()} "
+        f"terms={terms or (['sum'] if nonfinite else [])} clearance={env._pelvis_clearance[ids].tolist()} "
         f"root_vel={data.root_lin_vel_w.torch[ids, :3].tolist()} "
+        f"root_rad_s={data.root_ang_vel_w.torch[ids].norm(dim=1).tolist()} "
         f"max_joint_vel={data.joint_vel.torch[ids].abs().amax(1).tolist()} "
         f"max_joint_acc={data.joint_acc.torch[ids].abs().amax(1).tolist()} "
         f"max_action={env._actions[ids].abs().amax(1).tolist()}"
         f"{describe_pre_physics(env, ids)}"
     )
-    # A single rare drill failure is recoverable. Repeated failures within one
-    # drill window, normal race failures and single-world replays require inspection.
-    if (env.num_envs == 1 or invalid.numel() != 1 or not env._drill[ids[0]]
+    # Keep single-world replay, gait, clustered and simultaneous failures fail-fast.
+    drill = bool(env._drill[ids[0]])
+    recovery = env.cfg.rewards.c2_stage >= 2 and not drill and not env._reset_on_fall[ids[0]]
+    if (env.num_envs == 1 or invalid.numel() != 1 or not (drill or recovery)
             or env.common_step_counter - env._last_invalid_step <= env._drill_steps):
         raise FloatingPointError(msg)
     penalty = env.cfg.rewards.termination * env.step_dt
     if not math.isfinite(penalty):
         raise FloatingPointError(msg)
-    print(f"[LEVEL3] isolated drill reset: {msg}", flush=True)
+    group = "drill" if drill else "recovery"
+    print(f"[LEVEL3] isolated {group} reset: {msg}", flush=True)
     env._last_invalid_step = env.common_step_counter
-    env._invalid_reset_count += 1
+    if drill:
+        env._invalid_reset_count += 1
+    else:
+        env._invalid_recovery_count += 1
     # _get_dones has already run. All three buffers must agree at the reset boundary.
     env.reset_terminated[ids] = True
     env.reset_time_outs[ids] = False
@@ -552,6 +576,7 @@ def handle_invalid_reward(env, reward, weighted, metrics):
     # Some metrics alias the robot's state. Never write into those views.
     for name, value in metrics.items():
         metrics[name] = value.index_fill(0, ids, 0)
+    return ids
 
 
 class HumanoidGaitRlEnv(DirectRLEnv):
@@ -587,6 +612,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._drill_kind = torch.full((self.num_envs,), -1, device=self.device, dtype=torch.long)
             self._last_invalid_step = -self._drill_steps - 1
             self._invalid_reset_count = 0
+            self._invalid_recovery_count = 0
             self._control_history = deque(maxlen=4)
             self._peak_speed = torch.zeros_like(self._finish_seconds)
             self._down_rays = self._commands.new_zeros((self.num_envs, 1, 3))
@@ -751,9 +777,11 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             terms[name] = value * weight * self.step_dt
             reward += terms[name]
 
+        rejected = None
         if self.track.level == RaceLevel.LEVEL3:
-            if not torch.isfinite(reward).all():
-                handle_invalid_reward(self, reward, terms, metrics)
+            invalid = level3_invalid_steps(self, reward)
+            if invalid.any():
+                rejected = handle_invalid_reward(self, reward, terms, metrics, invalid)
             self._peak_speed[:] = torch.maximum(self._peak_speed, metrics["valid_forward_mps"])
 
         for name, value in terms.items():
@@ -771,8 +799,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch), data.root_lin_vel_w.torch[:, :3])
         self._error_vel_xy_sum += torch.linalg.norm(self._commands[:, :2] - vel_yaw[:, :2], dim=1)
         self._error_vel_yaw_sum += torch.abs(self._commands[:, 2] - data.root_ang_vel_w.torch[:, 2])
-        if self.track.level == RaceLevel.LEVEL3 and self._last_invalid_step == self.common_step_counter:
-            rejected = self._drill & self._failed
+        if rejected is not None:
             self._error_vel_xy_sum[rejected] = 0
             self._error_vel_yaw_sum[rejected] = 0
         return reward
@@ -905,7 +932,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 # Keep short drills separate from natural falls and ordinary gait resets.
                 cohorts = [
                     ("recovery", ~self._reset_on_fall[env_ids] & ~self._drill[env_ids]
-                     & (episode_steps >= self.max_episode_length)),
+                     & ((episode_steps >= self.max_episode_length) | self._failed[env_ids])),
                     ("drill", self._drill[env_ids] & ~self._failed[env_ids] & (episode_steps >= self._drill_steps)),
                 ]
                 if cfg.c2_stage:
@@ -919,6 +946,11 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                         continue
                     ids = env_ids[cohort]
                     if self._pedals.stability is not None:
+                        if prefix == "recovery":
+                            self._pedals.stability.log_race(self, extras, ids)
+                            ids = ids[~self._failed[ids]]
+                            if not ids.numel():
+                                continue
                         self._pedals.stability.log(self, extras, prefix, ids)
                     trials = self._pedals.recovery_trial[ids].sum()
                     extras[f"Metrics/{prefix}_trials"] = trials.float()
@@ -969,6 +1001,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         if self.track.level == RaceLevel.LEVEL3:
             self._drill_kind[env_ids[rows]] = kinds
             extras["Metrics/invalid_drill_resets_total"] = self._finish_seconds.new_tensor(self._invalid_reset_count)
+            if cfg.c2_stage >= 2:
+                extras["Metrics/invalid_recovery_resets_total"] = self._finish_seconds.new_tensor(
+                    self._invalid_recovery_count
+                )
             times = self._finish_seconds[env_ids]
             if self.num_envs == 1 and times.numel() and episode_steps[0] > 1 and not self._drill[0]:
                 self._replay_times.append(times.item())

@@ -2,6 +2,17 @@
 
 在伺服器專案根目錄執行。沿用 C.1 任務入口，`env.rewards.c2_stage=2` 啟用 C.2.2。起始模型選 C.2.1 的 `agent_91200.pt`，同輪的 `agent_97200.pt` 可作對照。兩者尚未獨立回放排名。
 
+## 先驗證第 2409 步的中斷
+
+從 C.2.1 原始模型重新短訓。300 次更新共 7,200 步，涵蓋上次中斷點及首批完整自然跌倒回合。
+
+```bash
+uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none --max_iterations 300 \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_16-32-12_ppo_torch/checkpoints/agent_91200.pt env.rewards.c2_stage=2
+```
+
+觀察是否順利存到 `agent_7200.pt`、回合統計是否有限、Value loss 是否出現持續尖峰。若出現 `isolated recovery reset`，保留整行。單一自然跌倒或專練環境可以提前重設，當步給 −4 分。根部速度同時超過 15 m/s 和 80 rad/s 即提前觸發。這兩個試驗門檻取自本次失穩前的紀錄。若 400 步內再次觸發、多個環境同時觸發、保留步態組或單環境回放觸發，程式會停止。輸入動作或送給策略的觀測含 NaN／Inf 也會停止。
+
 ## 正式訓練
 
 ```bash
@@ -9,7 +20,7 @@ uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz non
   --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_16-32-12_ppo_torch/checkpoints/agent_91200.pt env.rewards.c2_stage=2
 ```
 
-確認終端出現 `[C.2.2] drills=128`。LEVEL3、seed 42、5,000 次更新，共 120,000 步。每 1,200 步存檔。短訓可在 `--viz none` 後加 `--max_iterations 300`，7,200 步只涵蓋一批完整自然跌倒回合。
+確認終端出現 `[C.2.2] drills=128`。LEVEL3、seed 42、5,000 次更新，共 120,000 步。每 1,200 步存檔。
 
 | 512 個環境 | 數量 | 重設方式 |
 |---|---:|---|
@@ -39,9 +50,9 @@ uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs
 
 | 觀察重點 | 檢查方式 |
 |---|---|
-| 完賽率 | 終端每 7,000 步的 `race_finished` 為自然跌倒組完賽數／完整回合數。`finished_after_fall` 僅看首次完賽前曾跌倒的回合。跨批加總分子及分母，分母為 0 時不計。單一模型另看回放的 `LEVEL3 finished` |
+| 完賽率 | 終端的 `race_finished` 為自然跌倒組完賽數／結束回合數。異常提前重設計未完賽，可能分批結算。`finished_after_fall` 僅看首次完賽前曾跌倒的回合。跨批加總分子及分母，分母為 0 時不計。單一模型另看回放的 `LEVEL3 finished` |
 | 起身穩定 | TensorBoard 的 `Metrics/recovery_*` 看自然跌倒，`floor_*` 看倒地專練，`squat_*`、`lean_*` 看蹲起。比較 `stood`、`resumed`、`dynamic_stands`、`static_stands` |
 | 二次跌倒 | 先確認 `observed_2s > 0`。`stable_2s` 和 `refell_2s` 只計首次站起後有完整兩秒紀錄的樣本。短暫失穩但未跌倒可能兩者都未達成 |
-| 跑步與數值穩定 | 比較柱林通過率、完賽時間、`Loss / Value loss` 及 `Metrics/invalid_drill_resets_total`。保留 `[LEVEL3] isolated drill reset` 整行與 `pre_physics_oldest_first` 最近四步的動作、關節速度及根部速度 |
+| 跑步與數值穩定 | 比較柱林通過率、完賽時間、`Loss / Value loss`、`Metrics/invalid_drill_resets_total` 和 `Metrics/invalid_recovery_resets_total`。保留重設整行與 `pre_physics_oldest_first` 最近四步的動作、關節速度及根部速度 |
 
 保留 Git SHA、指令、參數、訓練終端、事件檔及逐回合回放結果。C.2.1 舊指令見 Git 版本 `35dcecf`。C.2.3 待穩定度驗收後再啟用。
