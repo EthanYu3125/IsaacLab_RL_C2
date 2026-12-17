@@ -10,7 +10,7 @@ by the weight of the same name in :class:`RewardsCfg` and by ``step_dt``, then s
 
 Edit only the blocks framed by ``TODO: EDIT BELOW`` and ``TODO: END``.
 
-The C.1 task uses C1Training for run defaults and RewardsCfg for reward parameters.
+The C.1 entry point also supports C.2 via RewardsCfg.c2_stage.
 """
 
 from __future__ import annotations
@@ -122,6 +122,41 @@ class RewardsCfg:
     fallen_motion_scale = 0.20  # 作用於關節加速度、身體角速度、髖與軀幹偏移；保留關節軟限。
     fallen_time = -4.0  # 每倒地一秒扣 4 分，恢復後停扣。
 
+    # 共用 C.1 的 PPO、速度、觀測與動作。0 保留 C.1，1 練蹲起，2 混入倒地，3 加入推擠。
+    c2_stage = 0
+    c2_drill_fraction = 0.30  # 512 中 307 跑步、154 專練、51 自然跌倒。先看兩組 stood、resumed。
+    c2_squat_fraction = 0.20  # C.2.1 深蹲佔全部環境的比例，其餘專練為前後傾半蹲。
+    c2_floor_share = 0.50  # C.2.2 起把專練中的一半換成 C.1 五種倒地開局。
+    c2_deep_knee = 1.88  # 以下為弧度。由腳底水平反推髖屈角與骨盆高度。
+    c2_half_knee = 1.55
+    c2_ankle_pitch = -0.58
+    c2_deep_pitch = 0.40
+    c2_forward_pitch = 0.60
+    c2_backward_pitch = -0.12
+    c2_sole_gap_m = 0.002  # 起始腳底離路面 2 mm，避免初始穿透。
+    c2_support_n = 10.0  # 看世界 Z 向足力，排除撞柱產生的水平力。
+    c2_support_s = 0.06  # 向上推蹬前須連續支撐，且軀幹已卸載。
+    c2_balance_height = 0.45
+    c2_hold_height = 0.55
+    c2_balance_radius_m = 0.12  # 全身質心投影偏離接地腳中心連線的容許尺度。
+    c2_balance_speed = 0.8  # m/s，抑制橫向飛出與向前衝過支撐區。
+    c2_balance_budget_s = 1.0  # 只付有限的平衡分，避免半蹲不動刷分。
+    c2_damping_cap = 3.0  # rad/s，角速度平方懲罰封頂，避免落地尖峰支配更新。
+    c2_ramp_s = 0.50  # 站穩後逐步恢復速度、踩踏與動作成本。
+    c2_push_interval_s = 8.0  # C.2.3 僅對自然跌倒組施加水平速度擾動。
+    c2_push_min_mps = 0.3
+    c2_push_max_mps = 0.9
+    c2_weights = {
+        # 降低瞬間抬高的收益。比較 height_55、hold_100ms、hold_250ms 和 stood。
+        "recovery_lift": 2.0, "recovery_push_progress": 1.0,
+        "recovery_feet_under_base": 3.0, "recovery_upright_progress": 4.0,
+        "recovery_height_35": 1.0, "recovery_height_45": 1.5, "recovery_height_55": 2.0,
+        "level3_recovery_stand": 12.0, "level3_recovery_resume": 12.0,
+    }
+    recovery_balance = 3.0  # 每秒上限，僅在足部承重、軀幹離地時啟用。
+    recovery_stable_hold = 4.0  # 每秒，僅支付連續穩定時間的新紀錄，最多 0.5 秒。
+    recovery_angular_damping = -0.15  # 僅在低姿態支撐階段抑制翻滾與俯仰，保留倒地擺腿能力。
+
     # W1 步態對照：看 Metrics/pedal_pairs_per_s、左右圈速與回放，避免起身改善卻喪失踩踏。
     pedal_quarter = 0.2
     pedal_half = 0.3
@@ -162,6 +197,23 @@ class RewardsCfg:
 def startup_failed(height, up):
     """Detect a low pelvis or a tilt beyond 60 degrees."""
     return (height < 0.45) | (up < 0.5)
+
+
+def configure_c2(cfg):
+    """Resolve the selected curriculum after CLI overrides, before world creation."""
+    if cfg.c2_stage == 0:
+        return
+    if cfg.c2_stage not in (1, 2, 3) or cfg.level3_reset_on_fall or not cfg.bicycle_training:
+        raise ValueError("C.2 needs stage 1, 2 or 3, recovery enabled and bicycle_training")
+    if not (0 < cfg.c2_squat_fraction <= cfg.c2_drill_fraction <= 1 - cfg.level3_gait_fraction
+            and 0 <= cfg.c2_floor_share <= 1 and 0 <= cfg.c2_push_min_mps <= cfg.c2_push_max_mps):
+        raise ValueError("Invalid C.2 training fractions or push range")
+    if min(cfg.c2_ramp_s, cfg.c2_support_s, cfg.c2_balance_radius_m, cfg.c2_balance_speed, cfg.c2_damping_cap,
+           cfg.c2_push_interval_s, cfg.level3_stand_seconds) <= 0:
+        raise ValueError("C.2 durations and balance scales must be positive")
+    cfg.level3_drill_fraction = cfg.c2_drill_fraction
+    for name, weight in cfg.c2_weights.items():
+        setattr(cfg, name, weight)
 
 
 def level3_reset_mask(count, device, cfg):
@@ -232,6 +284,8 @@ def pedal_scores(env, cfg, metrics):
     gate = gate * (-data.projected_gravity_b.torch[:, 2]).clamp(0.0, 1.0) * ~env._failed
     if env.track.level.name == "LEVEL3":
         gate = gate * ~env._fallen
+        if cfg.c2_stage:
+            gate = gate * state.gait_scale
     if cfg.recovery_training:
         # Leave both legs free to push together. Resume the gait objective when upright.
         gate = gate * ~state.down
@@ -271,8 +325,12 @@ def pedal_scores(env, cfg, metrics):
             bonuses[f"recovery_height_{cm}"] = state.crossed[:, i].float() / env.step_dt
         bonuses["level3_recovery_stand"] = state.stand_event.float() / env.step_dt
         bonuses["level3_recovery_resume"] = state.resume_event.float() / env.step_dt
+        if cfg.c2_stage:
+            bonuses["recovery_balance"] = state.balance
+            bonuses["recovery_stable_hold"] = state.hold_gain
+            bonuses["recovery_angular_damping"] = state.damping
         if cfg.pedal_b2:
-            bonuses["pedal_rate_gap"] *= ~state.down
+            bonuses["pedal_rate_gap"] *= state.gait_scale if cfg.c2_stage else ~state.down
     else:
         bonuses["recovery_stand"] = state.stand_event.float() / env.step_dt
         bonuses["recovery_resume"] = state.resume_event.float() / env.step_dt
@@ -286,7 +344,9 @@ def pedal_scores(env, cfg, metrics):
         **bonuses,
         "pedal_motion": motion.mean(1) * gate,
         "pedal_alternate": alternating * gate,
-        "pedal_reverse": (-ratio).clamp(0.0, 1.0).mean(1) * ~state.down,
+        "pedal_reverse": (-ratio).clamp(0.0, 1.0).mean(1) * (
+            state.gait_scale if env.track.level.name == "LEVEL3" and cfg.c2_stage else ~state.down
+        ),
         "pedal_turn": turn_credit.mean(1) * gate / env.step_dt,
         "pedal_push": state.push * gate,
         "recovery_lift": state.lift,
@@ -364,13 +424,20 @@ def compute_rewards(
     if level3:
         # Only continuing worlds pay the time penalty. A.1 keeps its terminal cost.
         recovering = env._fallen & ~env._failed
+        if cfg.c2_stage:
+            recovering = env._pedals.recovering
         fallen_time = recovering.float()
-        motion_scale = torch.where(recovering, cfg.fallen_motion_scale, 1.0)
-        action_rate = action_rate * torch.where(recovering, cfg.fallen_action_scale, 1.0)
+        gait = env._pedals.gait_scale if cfg.c2_stage else (~recovering).float()
+        motion_scale = cfg.fallen_motion_scale + (1 - cfg.fallen_motion_scale) * gait
+        action_rate = action_rate * (cfg.fallen_action_scale + (1 - cfg.fallen_action_scale) * gait)
+        if cfg.c2_stage:
+            feet_air_time = feet_air_time * gait
         joint_accel = joint_accel * motion_scale
         ang_vel_xy = ang_vel_xy * motion_scale
     if level3 and metrics is not None:
         metrics["fallen_fraction"] = env._fallen.float()
+        if cfg.c2_stage:
+            metrics["recovering_fraction"] = recovering.float()
     base_height = upright_score = pitch_excess = torch.zeros_like(lin_vel_error)
     tracking_gate = 1.0
     if startup:
@@ -386,6 +453,8 @@ def compute_rewards(
         if level3:
             tracking_gate = tracking_gate * ~env._fallen
             upright_score = upright_score * ~recovering
+            if cfg.c2_stage:
+                tracking_gate = tracking_gate * gait
 
     arm_deviation = joint_deviation(env._arm_joint_ids)
     hip_deviation = joint_deviation(env._hip_joint_ids)
@@ -490,6 +559,8 @@ def compute_rewards(
         # Plateau at the tracking target. Faster motion cannot earn more speed credit.
         ceiling = target_xy[:, 0].clamp(0.0, cfg.level3_speed_cap)
         level3_forward_speed = torch.minimum(speed.clamp_min(-1.0), ceiling) * valid * accelerate
+        if cfg.c2_stage:
+            level3_forward_speed = level3_forward_speed * gait
         overspeed = (speed - cfg.level3_speed_cap).clamp_min(0.0).square() * valid
         if metrics is not None:
             metrics["valid_forward_mps"] = speed.clamp_min(0.0) * valid

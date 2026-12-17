@@ -7,11 +7,12 @@ import torch
 
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import (
-    PedalState, check_finite_batch, handle_invalid_reward, place_drill_starts,
+    HumanoidGaitRlEnv, PedalState, check_finite_batch, handle_invalid_reward, place_drill_starts,
+    place_squat_starts, sample_drill_kinds,
 )
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import (
-    RewardsCfg, compute_rewards, level3_drill_mask, level3_fall_masks, level3_reset_mask, pedal_scores,
+    RewardsCfg, compute_rewards, configure_c2, level3_drill_mask, level3_fall_masks, level3_reset_mask, pedal_scores,
 )
 
 
@@ -247,6 +248,132 @@ def test_drill_starts_and_cohorts():
     assert torch.allclose(pose[:, 3:].norm(dim=1), torch.ones(6))
     assert (joint[4, :2] == -1.5).all() and (joint[5] == 1).all()
     assert (pose[:4, 2] < 0.45).all() and pose[5, 2] == 0
+
+
+def test_c2_curriculum_and_foot_clearance():
+    cfg = RewardsCfg()
+    cfg.c2_stage = 1
+    configure_c2(cfg)
+    assert cfg.level3_recovery_stand == 12 and RewardsCfg().level3_recovery_stand == 8
+    ids = level3_drill_mask(512, "cpu", cfg).nonzero().flatten()
+    kinds = sample_drill_kinds(ids, 512, cfg)
+    assert len(ids) == 154 and (kinds == 5).sum() == 102 and (kinds >= 6).sum() == 52
+    assert not level3_reset_mask(512, "cpu", cfg)[ids].any()
+    cfg.c2_stage = 2
+    cfg.c2_floor_share = 1.0
+    assert (sample_drill_kinds(ids, 512, cfg) < 5).all()
+    pose = torch.zeros(4, 7)
+    pose[:, 5:] = math.sqrt(0.5)
+    joints = torch.zeros(4, 6)
+    for n in (0, 3):
+        place_squat_starts(pose, joints, torch.arange(n), torch.arange(5, 5 + n), [0, 1], [2, 3], [4, 5], cfg)
+    assert torch.allclose(pose[:, 3:].norm(dim=1), torch.ones(4))
+    assert pose[0, 2] < 0.45 and (pose[1:3, 2] > 0.45).all() and not joints[3].any()
+    pitch = 2 * torch.atan2(pose[:3, 4], pose[:3, 6])
+    assert torch.allclose(joints[:3, ::2].sum(1) + pitch, torch.zeros(3), atol=1e-6)
+    assert (joints[:3, 0] > -2.35).all() and (joints[:3, 2] < 2.54).all()
+
+
+def make_c2():
+    env = make_reward_env()
+    cfg = env.cfg.rewards
+    cfg.c2_stage = 1
+    configure_c2(cfg)
+    env._drill = torch.tensor([True, False])
+    env._torso_sensor_ids = [2]
+    env._mass_properties = (torch.zeros(2, 3), torch.tensor([0.5, 0.5]))
+    data = env._robot.data
+    data.body_quat_w = NS(torch=data.root_quat_w.torch[:, None].expand(-1, 2, -1))
+    data.root_lin_vel_w.torch.zero_()
+    env._commands[:, 0] = 1.0
+    forces = torch.zeros(2, 3, 3, 3)
+    forces[:, 0, :2, 2] = 60
+    env._contact_sensor.data.net_normal_forces_w_history.torch = forces
+    return env
+
+
+def test_c2_hold_gait_and_second_fall():
+    env = make_c2()
+    cfg, state = env.cfg.rewards, env._pedals
+    env._pelvis_clearance[0] = 0.56
+    for _ in range(90):
+        step(env, 0.0)
+    assert state.recovery_trial.tolist() == [True, False] and not state.stood.any()
+    assert state.best_hold.tolist() == [25, 0] and not state.hold_gain.any()
+    assert state.high_steps.tolist() == [75, 0] and not state.high_errors.any()
+    assert state.balance_paid[0] <= cfg.c2_balance_budget_s and not state.balance.any()
+    env._robot.data.root_lin_vel_w.torch[:, 0] = 1.3
+    scores = compute_rewards(env, cfg, {})
+    assert scores["fallen_time"].tolist() == [1, 0]
+    assert scores["track_lin_vel_xy_exp"].tolist() == [0, 1]
+    assert torch.allclose(scores["level3_forward_speed"], torch.tensor([0., 1.3]))
+    assert all(hasattr(cfg, key) and torch.isfinite(value).all() for key, value in scores.items())
+    env._robot.data.root_lin_vel_w.torch.zero_()
+    env._pelvis_clearance[0] = 0.65
+    for _ in range(25):
+        step(env, 0.0)
+    assert state.stand_event.tolist() == [True, False] and state.gait_scale[0] == 0
+    step(env, 0.0)
+    assert 0 < state.gait_scale[0] < 1
+    for _ in range(25):
+        step(env, 0.0)
+    assert state.gait_scale[0] == 1
+    env._fallen[0] = True
+    env._pelvis_clearance[0] = 0.2
+    step(env, 0.0)
+    assert state.gait_scale[0] == 0 and state.recovering[0]
+    env._fallen[0] = False
+    env._pelvis_clearance[0] = 0.65
+    for _ in range(25):
+        step(env, 0.0)
+        assert not state.stand_event.any()
+    env._robot.data.root_pos_w.torch[0, 1] = 1.1
+    step(env, 0.0)
+    assert state.resume_event.tolist() == [True, False]
+    state.reset(torch.tensor([0]))
+    assert not state.best_hold.any() and not state.balance_paid.any() and (state.gait_scale == 1).all()
+    assert not state.high_steps.any() and not state.high_errors.any()
+
+
+def test_c2_push_requires_sustained_vertical_load_and_free_torso():
+    env = make_c2()
+    forces = env._contact_sensor.data.net_normal_forces_w_history.torch[:, 0]
+    forces[0, :2, 2] = 0
+    forces[0, :2, 0] = 90
+    env._pelvis_clearance[0] = 0.3
+    env._robot.data.root_lin_vel_w.torch[0, 2] = 0.3
+    for _ in range(16):
+        step(env, 0.0)
+    env._pelvis_clearance[0] += 0.01
+    step(env, 0.0)
+    assert not env._pedals.pushed.any()
+    forces[0, :, 2] = 50
+    for _ in range(4):
+        env._pelvis_clearance[0] += 0.01
+        step(env, 0.0)
+    assert not env._pedals.pushed.any()
+    forces[0, 2, 2] = 0
+    for i in range(3):
+        env._pelvis_clearance[0] += 0.01
+        step(env, 0.0)
+        assert bool(env._pedals.push_event[0]) == (i == 2)
+
+
+def test_c2_timed_push_only_for_running_non_drills():
+    env = make_c2()
+    env.cfg.rewards.c2_stage = 3
+    env.cfg.action_scale = 0.5
+    env._reset_on_fall = torch.zeros_like(env._drill)
+    env.episode_length_buf.fill_(400)
+    writes = []
+    env._robot.write_root_velocity_to_sim_index = lambda **kwargs: writes.append(kwargs)
+    for step_id, scale in ((0, 1), (399, 1), (400, 0.5), (400, 1)):
+        env.episode_length_buf.fill_(step_id)
+        env._pedals.gait_scale[1] = scale
+        HumanoidGaitRlEnv._pre_physics_step(env, env._actions)
+    assert len(writes) == 1 and writes[0]["env_ids"].tolist() == [1]
+    velocity = writes[0]["root_velocity"]
+    assert 0.3 <= velocity[0, :2].norm() <= 0.9 and not velocity[0, 2:].any()
 
 
 def test_level3_mixed_recovery():

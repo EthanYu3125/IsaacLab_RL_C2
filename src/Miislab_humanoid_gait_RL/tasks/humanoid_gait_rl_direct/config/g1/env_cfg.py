@@ -36,7 +36,7 @@ from isaaclab_assets import G1_MINIMAL_CFG
 from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 
-from .rewards import C1Training, RewardsCfg
+from .rewards import C1Training, RewardsCfg, configure_c2
 
 
 @configclass
@@ -141,6 +141,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
         """Apply the final CLI overrides before the scene is constructed."""
         self.episode_length_s = 140.0 if track.level == RaceLevel.LEVEL3 else track.timeout
         if track.level == RaceLevel.LEVEL3:
+            configure_c2(self.rewards)
             self.rewards.pedal_b2 = self.rewards.level3_pedal_b2
         self.scene.env_spacing = track.spacing
         self.scene.terrain.env_spacing = track.spacing
