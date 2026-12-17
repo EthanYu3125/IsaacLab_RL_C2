@@ -6,7 +6,9 @@ from types import SimpleNamespace as NS
 import torch
 
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel
-from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import PedalState, place_drill_starts
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import (
+    PedalState, check_finite_batch, handle_invalid_reward, place_drill_starts,
+)
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import (
     RewardsCfg, compute_rewards, level3_drill_mask, level3_fall_masks, level3_reset_mask, pedal_scores,
@@ -92,6 +94,51 @@ def make_reward_env():
     env._position = lambda: data.root_pos_w.torch[:, :2]
     env.race.lane_speed = lambda xy, vel: (vel[:, 0], xy[:, 1].abs() <= 1.25)
     return env
+
+
+def test_single_drill_failure_and_repeat_guard():
+    env = make_reward_env()
+    env._drill = torch.tensor([False, True])
+    env._drill_kind = torch.tensor([-1, 4])
+    env._finish_seconds = torch.zeros(2)
+    env.reset_buf = torch.zeros_like(env._drill)
+    env.reset_time_outs = env._drill.clone()
+    env.reset_terminated = torch.zeros_like(env._drill)
+    env._robot.data.joint_vel = NS(torch=torch.zeros(2, 4))
+    env._drill_steps = 400
+    env._last_invalid_step = -401
+    env.common_step_counter = 167
+    env._invalid_reset_count = 0
+    reward = torch.tensor([1., math.nan])
+    terms = {"termination": torch.zeros(2), "dof_acc_l2": reward.clone()}
+    metrics = {"height": env._pelvis_clearance}
+    handle_invalid_reward(env, reward, terms, metrics)
+    assert reward.tolist() == [1., -4.] and torch.equal(sum(terms.values()), reward)
+    assert env.reset_terminated.tolist() == [False, True]
+    assert torch.equal(env.reset_buf, env.reset_terminated) and not env.reset_time_outs.any()
+    assert metrics["height"][1] == 0 and env._pelvis_clearance[1] > 0
+    assert env._invalid_reset_count == 1
+    for step_id, values in ((168, [0., math.inf]), (900, [math.nan, 0.]), (901, [math.nan, math.nan])):
+        env.common_step_counter = step_id
+        try:
+            handle_invalid_reward(env, torch.tensor(values), terms, metrics)
+        except FloatingPointError as exc:
+            assert "episode_steps" in str(exc) and "max_joint_acc" in str(exc)
+        else:
+            raise AssertionError("Repeated, race or multi-world failures must stop training")
+
+
+def test_nonfinite_policy_boundary():
+    for name, width in (("actions", 37), ("observations", 310)):
+        batch = torch.zeros(2, width)
+        check_finite_batch(name, batch)
+        batch[1, 3] = math.nan
+        try:
+            check_finite_batch(name, batch)
+        except FloatingPointError as exc:
+            assert name in str(exc) and "[1, 3]" in str(exc)
+        else:
+            raise AssertionError("Invalid policy batches must stop training")
 
 
 def test_level3_speed_bonus():

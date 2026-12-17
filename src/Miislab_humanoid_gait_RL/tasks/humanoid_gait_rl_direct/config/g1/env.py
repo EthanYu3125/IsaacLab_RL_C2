@@ -241,6 +241,57 @@ class PedalState:
         self.resumed |= self.resume_event
 
 
+def check_finite_batch(name, batch):
+    """Never submit invalid actions to physics or invalid observations to PPO."""
+    if not torch.isfinite(batch).all():
+        indices = (~torch.isfinite(batch)).nonzero()[:8].tolist()
+        raise FloatingPointError(f"Non-finite LEVEL3 {name}: [env, component]={indices}")
+
+
+def handle_invalid_reward(env, reward, weighted, metrics):
+    """Terminate an isolated drill through DirectRLEnv's pending reset, before PPO sees it."""
+    invalid = (~torch.isfinite(reward)).nonzero().flatten()
+    ids = invalid[:8]
+    data = env._robot.data
+    terms = [key for key, value in weighted.items() if not torch.isfinite(value[ids]).all()]
+    poses = ("supine", "prone", "left_side", "right_side", "seated")
+    starts = [poses[k] if k >= 0 else "standing" for k in env._drill_kind[ids].tolist()]
+    msg = (
+        f"Non-finite LEVEL3 reward: step={env.common_step_counter} envs={ids.tolist()} "
+        f"episode_steps={env.episode_length_buf[ids].tolist()} starts={starts} "
+        f"terms={terms or ['sum']} clearance={env._pelvis_clearance[ids].tolist()} "
+        f"root_vel={data.root_lin_vel_w.torch[ids, :3].tolist()} "
+        f"max_joint_vel={data.joint_vel.torch[ids].abs().amax(1).tolist()} "
+        f"max_joint_acc={data.joint_acc.torch[ids].abs().amax(1).tolist()} "
+        f"max_action={env._actions[ids].abs().amax(1).tolist()}"
+    )
+    # A single rare drill failure is recoverable. Repeated failures within one
+    # drill window, normal race failures and single-world replays require inspection.
+    if (env.num_envs == 1 or invalid.numel() != 1 or not env._drill[ids[0]]
+            or env.common_step_counter - env._last_invalid_step <= env._drill_steps):
+        raise FloatingPointError(msg)
+    penalty = env.cfg.rewards.termination * env.step_dt
+    if not math.isfinite(penalty):
+        raise FloatingPointError(msg)
+    print(f"[C.1] isolated drill reset: {msg}", flush=True)
+    env._last_invalid_step = env.common_step_counter
+    env._invalid_reset_count += 1
+    # _get_dones has already run. All three buffers must agree at the reset boundary.
+    env.reset_terminated[ids] = True
+    env.reset_time_outs[ids] = False
+    env.reset_buf[ids] = True
+    env._failed[ids] = True
+    env._finished[ids] = False
+    env._finish_seconds[ids] = 0
+    for value in weighted.values():
+        value[ids] = 0
+    weighted["termination"][ids] = penalty
+    reward[ids] = penalty
+    # Some metrics alias the robot's state. Never write into those views.
+    for name, value in metrics.items():
+        metrics[name] = value.index_fill(0, ids, 0)
+
+
 class HumanoidGaitRlEnv(DirectRLEnv):
     """Unitree G1 learning to follow commands on three race courses."""
 
@@ -271,6 +322,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._reset_on_fall = level3_reset_mask(self.num_envs, self.device, cfg.rewards)
             self._drill = level3_drill_mask(self.num_envs, self.device, cfg.rewards)
             self._drill_steps = math.ceil(cfg.rewards.level3_drill_seconds / self.step_dt)
+            self._drill_kind = torch.full((self.num_envs,), -1, device=self.device, dtype=torch.long)
+            self._last_invalid_step = -self._drill_steps - 1
+            self._invalid_reset_count = 0
             self._peak_speed = torch.zeros_like(self._finish_seconds)
             self._down_rays = self._commands.new_zeros((self.num_envs, 1, 3))
             self._down_rays[..., 2] = -1.0
@@ -330,6 +384,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._commands[:] = self.race.commands(self._position(), self._robot.data.heading_w.torch)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        if self.track.level == RaceLevel.LEVEL3:
+            check_finite_batch("actions", actions)
         self._actions = actions.clone()
         self._processed_actions = self.cfg.action_scale * self._actions + self._robot.data.default_joint_pos.torch
 
@@ -364,6 +420,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             ),
             dim=-1,
         )
+        if self.track.level == RaceLevel.LEVEL3:
+            check_finite_batch("observations", obs)
         return {"policy": obs}
 
     def _log_height_scan(self, step, rays, surface_rise, height_scan):
@@ -395,37 +453,39 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._pedals.update(self)
         metrics = {}
         terms = compute_rewards(self, self.cfg.rewards, metrics)
-        if self.track.level == RaceLevel.LEVEL3:
-            self._peak_speed[:] = torch.maximum(self._peak_speed, metrics["valid_forward_mps"])
         if self.cfg.rewards.pedal_b2:
             metrics["arm_deviation_rad"] = terms["joint_deviation_arms"]
         for name, value in terms.items():
             weight = getattr(self.cfg.rewards, name, None)
             if weight is None:
                 raise KeyError(f"Reward term '{name}' has no weight: add `{name} = ...` to RewardsCfg in rewards.py")
-            value = value * weight * self.step_dt
+            terms[name] = value * weight * self.step_dt
+            reward += terms[name]
+
+        if self.track.level == RaceLevel.LEVEL3:
+            if not torch.isfinite(reward).all():
+                handle_invalid_reward(self, reward, terms, metrics)
+            self._peak_speed[:] = torch.maximum(self._peak_speed, metrics["valid_forward_mps"])
+
+        for name, value in terms.items():
             if name not in self._episode_sums:
                 self._episode_sums[name] = torch.zeros(self.num_envs, device=self.device)
             self._episode_sums[name] += value
-            reward += value
 
         for name, value in metrics.items():
             if name not in self._hip_metric_sums:
                 self._hip_metric_sums[name] = torch.zeros_like(value)
             self._hip_metric_sums[name] += value
 
-        # Stop before a non-finite batch reaches PPO and corrupts subsequent checkpoints.
-        if self.track.level == RaceLevel.LEVEL3 and not torch.isfinite(reward).all():
-            bad = (~torch.isfinite(reward)).nonzero().flatten()[:8]
-            raise FloatingPointError(
-                f"Non-finite LEVEL3 reward: envs={bad.tolist()}, steps={self.episode_length_buf[bad].tolist()}"
-            )
-
         # tracking errors for logging only, they do not enter the reward
         data = self._robot.data
         vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch), data.root_lin_vel_w.torch[:, :3])
         self._error_vel_xy_sum += torch.linalg.norm(self._commands[:, :2] - vel_yaw[:, :2], dim=1)
         self._error_vel_yaw_sum += torch.abs(self._commands[:, 2] - data.root_ang_vel_w.torch[:, 2])
+        if self.track.level == RaceLevel.LEVEL3 and self._last_invalid_step == self.common_step_counter:
+            rejected = self._drill & self._failed
+            self._error_vel_xy_sum[rejected] = 0
+            self._error_vel_yaw_sum[rejected] = 0
         return reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -511,6 +571,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         if self.track.level == RaceLevel.LEVEL3:
             rows = self._drill[env_ids].nonzero().flatten()
             kinds = torch.randint(5, (len(rows),), device=self.device)
+            self._drill_kind[env_ids[rows]] = kinds
             place_drill_starts(root_pose, joint_pos, rows, kinds, self._round_hip_joint_ids[::2],
                                self._knees, self._ankle_joint_ids)
             root_pose[rows, 2] += self._terrain.env_origins[env_ids[rows], 2] + 0.04
@@ -552,7 +613,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 for prefix, cohort in (
                     ("recovery", ~self._reset_on_fall[env_ids] & ~self._drill[env_ids]
                      & (episode_steps >= self.max_episode_length)),
-                    ("drill", self._drill[env_ids] & (episode_steps >= self._drill_steps)),
+                    ("drill", self._drill[env_ids] & ~self._failed[env_ids] & (episode_steps >= self._drill_steps)),
                 ):
                     if not cohort.any():
                         continue
@@ -581,6 +642,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         extras["Episode_Termination/finished"] = self._finished[env_ids].sum()
         self._failed[env_ids] = False
         if self.track.level == RaceLevel.LEVEL3:
+            extras["Metrics/invalid_drill_resets_total"] = self._finish_seconds.new_tensor(self._invalid_reset_count)
             times = self._finish_seconds[env_ids]
             if self.num_envs == 1 and times.numel() and episode_steps[0] > 1 and not self._drill[0]:
                 self._replay_times.append(times.item())

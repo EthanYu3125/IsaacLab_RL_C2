@@ -11,6 +11,8 @@ uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz non
 
 預設 LEVEL3、512 個環境、seed 42、5,000 次更新。每 1,200 步存檔，每 240 步記錄指標。要先短訓，在指令最後加 `--max_iterations 300`，結束時檢查 `agent_7200.pt`。
 
+短訓時查看 `Metrics/invalid_drill_resets_total`。若數值增加，保留終端的 `[C.1] isolated drill reset` 整行，尤其是開局姿態 `starts`、異常獎勵項 `terms` 和關節峰值。單一專練環境偶發異常會重設。400 步內再次發生、同時多個環境異常、正常跑步或回放異常，以及動作或觀測含 NaN／Inf 時會停止訓練。
+
 ## 回放
 
 把下方路徑換成要測的模型。預設正常起跑。要檢查五種倒地開局，在指令最後加 `env.rewards.level3_drill_replay=true`。
