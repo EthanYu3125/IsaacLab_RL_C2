@@ -6,10 +6,10 @@ from types import SimpleNamespace as NS
 
 import torch
 
-from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel
+from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import (
     HumanoidGaitRlEnv, PedalState, check_finite_batch, describe_pre_physics, handle_invalid_reward, place_drill_starts,
-    place_squat_starts, sample_drill_kinds,
+    CURL, place_curl_starts, place_squat_starts, sample_drill_kinds,
 )
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import (
@@ -275,10 +275,11 @@ def test_c2_curriculum_and_foot_clearance():
     assert (joints[:3, 0] > -2.35).all() and (joints[:3, 2] < 2.54).all()
 
 
-def make_c2(stage=1):
+def make_c2(stage=1, balance_first=False):
     env = make_reward_env()
     cfg = env.cfg.rewards
     cfg.c2_stage = stage
+    cfg.c2_balance_first = balance_first
     configure_c2(cfg)
     env._pedals = PedalState(env)
     env._drill = torch.tensor([True, False])
@@ -309,6 +310,87 @@ def test_c22_fixed_cohorts_and_weights():
         assert torch.equal(sample_drill_kinds(ids[::3], 512, cfg) < 5, kinds[::3] < 5)
         assert (cfg.recovery_balance, cfg.recovery_stable_hold, cfg.recovery_angular_damping) == (4, 5, -0.25)
     assert make_c2().cfg.rewards.recovery_balance == 3
+
+
+def test_balance_first_curl_cohort_and_partial_reset():
+    cfg = make_c2(2, True).cfg.rewards
+    ids = level3_drill_mask(512, "cpu", cfg).nonzero().flatten()
+    kinds = sample_drill_kinds(ids, 512, cfg)
+    assert (kinds == CURL).sum() == 19 and (kinds < 5).sum() == 58
+    assert ((kinds >= 5) & (kinds < CURL)).sum() == 51
+    assert torch.equal(sample_drill_kinds(ids[::4], 512, cfg) == CURL, kinds[::4] == CURL)
+    assert not level3_drill_mask(1, "cpu", cfg).any()
+    cfg.level3_drill_replay = True
+    assert sample_drill_kinds(torch.tensor([0]), 1, cfg).item() == CURL
+    race = RaceProgress(RaceTrack("LEVEL3", 2.5, 10, 50), 6, "cpu", 1.0)
+    origins = torch.arange(18).reshape(6, 3).float()
+    pose, joints = torch.zeros(3, 7), torch.ones(3, 8)
+    rows, worlds = torch.tensor([0, 2]), torch.tensor([5, 1])
+    for subset in (rows[:0], rows):
+        place_curl_starts(pose, joints, subset, worlds[:len(subset)], origins, race,
+                          [0, 1], [2, 3], [4, 5, 6, 7], cfg)
+    assert not pose[1].any() and joints[1].eq(1).all()
+    assert torch.allclose(pose[rows, 3:].norm(dim=1), torch.ones(2))
+    assert (pose[rows, 2] == cfg.c2_curl_height_m).all()
+    assert (joints[rows, :2] == cfg.c2_curl_hip).all() and (joints[rows, 2:4] == cfg.c2_curl_knee).all()
+    assert not joints[rows, 4:].any()
+    gate = race.gate[worlds]
+    assert (race.gate > 0).sum() == 2 and ((gate / len(race.gates) - 0.89).abs() < 0.01).all()
+    xy = pose[rows, :2] - origins[worlds, :2]
+    assert torch.allclose(xy, race.previous[worlds])
+    assert torch.allclose((xy - race.gates[gate - 1]).norm(dim=1), torch.full((2,), 0.85))
+    assert not race.update(race.previous.clone()).any()
+    assert torch.equal(gate, race.gate[worlds])
+
+
+def test_balance_first_corrective_steps_pause_and_resume_distance():
+    env = make_c2(2, True)
+    state, cfg = env._pedals, env.cfg.rewards
+    forces = env._contact_sensor.data.net_normal_forces_w_history.torch
+    data = env._robot.data
+    for i in range(40):
+        forces[0, 0, :2, 2] = 60 if i % 5 == 4 else 0
+        step(env, 0)
+    assert state.stand_event.tolist() == [True, False] and state.stability.dynamic[0]
+    assert state.pause_steps.tolist() == [25, 0] and state.balance[0] > 0
+    data.root_lin_vel_w.torch[:, 0] = 1.3
+    for _ in range(25):
+        data.root_pos_w.torch[0, 1] += 0.05
+        step(env, 0)
+        assert state.gait_scale.tolist() == [0, 1] and not state.resume_event.any()
+    terms = compute_rewards(env, cfg, {})
+    assert torch.allclose(terms["recovery_rush"], torch.tensor([0.25, 0.0]))
+    assert terms["track_lin_vel_xy_exp"].tolist() == [0, 1]
+    assert torch.allclose(terms["level3_forward_speed"], torch.tensor([0., 1.3]))
+    assert all(hasattr(cfg, key) and torch.isfinite(value).all() for key, value in terms.items())
+    for i in range(50):
+        step(env, 0)
+        assert abs(state.gait_scale[0] - (i + 1) / 50) < 1e-5
+        assert not state.resume_event.any() and not state.rush.any()
+    data.root_pos_w.torch[0, 1] += 1.1
+    step(env, 0)
+    assert state.resume_event.tolist() == [True, False]
+
+
+def test_balance_first_refall_restarts_pause_without_bonus():
+    env = make_c2(2, True)
+    state = env._pedals
+    for _ in range(40):
+        step(env, 0)
+    assert state.stand_event[0] and not state.stability.dynamic.any()
+    env._fallen[0] = True
+    env._pelvis_clearance[0] = 0.25
+    env._robot.data.root_lin_vel_w.torch[0, 0] = 3
+    step(env, 0)
+    assert state.refall_event[0] and not state.pause_steps.any() and not state.rush.any()
+    env._fallen[0] = False
+    env._pelvis_clearance[0] = 0.74
+    for _ in range(25):
+        step(env, 0)
+        assert not state.stand_event.any() and not state.refall_event.any()
+    assert state.pause_steps[0] == 25 and state.rush[0] == 1
+    state.reset(torch.tensor([0]))
+    assert not state.pause_steps.any() and state.gait_scale.eq(1).all()
 
 
 def test_c22_running_stand_and_stability_events():

@@ -47,7 +47,8 @@ def place_drill_starts(pose, joints, rows, kinds, hip_pitch, knees, ankles):
     joints[rows[:, None], ankles] = 0.0
 
 
-DRILL_NAMES = ("supine", "prone", "left_side", "right_side", "seated", "squat", "forward", "backward")
+DRILL_NAMES = ("supine", "prone", "left_side", "right_side", "seated", "squat", "forward", "backward", "curl")
+CURL = DRILL_NAMES.index("curl")
 
 
 def sample_drill_kinds(ids, count, cfg):
@@ -55,6 +56,9 @@ def sample_drill_kinds(ids, count, cfg):
     kinds = torch.randint(5, ids.shape, device=ids.device)
     if not cfg.c2_stage:
         return kinds
+    if count == 1 and cfg.c2_balance_first:
+        # Only called for a drill row. Normal single-world replay has no such row.
+        return torch.full_like(kinds, CURL)
     deep_share = cfg.c2_squat_fraction / cfg.c2_drill_fraction
     if count == 1:
         deep = torch.rand(ids.shape, device=ids.device) < deep_share
@@ -63,6 +67,9 @@ def sample_drill_kinds(ids, count, cfg):
         drills = round(count * cfg.level3_drill_fraction)
         crouches = drills - round(drills * cfg.c2_floor_share)
         floor = ids < count - crouches
+        if cfg.c2_balance_first:
+            curls = round((drills - crouches) * cfg.c2_curl_share)
+            kinds = torch.where(ids < count - drills + curls, CURL, kinds)
         deep = ids >= count - round(crouches * deep_share)
     else:
         deep = ids >= count - round(count * cfg.c2_squat_fraction)
@@ -70,6 +77,26 @@ def sample_drill_kinds(ids, count, cfg):
     if cfg.c2_stage == 1:
         return squat
     return torch.where(floor, kinds, squat)
+
+
+def place_curl_starts(pose, joints, rows, ids, origins, race, hip_pitch, knees, ankles, cfg):
+    """Supine on mud beside either wall. Keep the next gate and crossing history local to this start."""
+    gate = round(cfg.c2_curl_station * len(race.gates))
+    normal = race.normals[gate - 1]
+    side = 2 * torch.randint(2, rows.shape, device=rows.device) - 1
+    offset = side * (race.track.width / 2 - cfg.c2_curl_wall_gap_m)
+    xy = race.gates[gate - 1] + offset[:, None] * normal
+    pose[rows, :2] = origins[ids, :2] + xy
+    yaw = torch.atan2(-normal[0], normal[1]) / 2
+    # Same yaw then -90 degree pitch as the ordinary supine drill.
+    s, c = yaw.sin(), yaw.cos()
+    pose[rows, 3:7] = torch.stack((s, -c, s, c)) * math.sqrt(0.5)
+    pose[rows, 2] = cfg.c2_curl_height_m
+    joints[rows[:, None], hip_pitch] = cfg.c2_curl_hip
+    joints[rows[:, None], knees] = cfg.c2_curl_knee
+    joints[rows[:, None], ankles] = 0.0
+    race.gate[ids] = gate
+    race.previous[ids] = xy
 
 
 def place_squat_starts(pose, joints, rows, kinds, hip_pitch, knees, ankle_pitch, cfg):
@@ -190,7 +217,12 @@ class RecoveryStability:
         origin = self.history[:, 0]
         progress = ((xy - origin[:, :2]) * origin[:, 2:4]).sum(1)
         moving = ((self.valid_steps >= self.history.shape[1]) & loaded
-                  & (self.history[:, :, 4].sum(1) >= self.min_load) & (progress >= cfg.c2_dynamic_progress_m))
+                  & (self.history[:, :, 4].sum(1) >= self.min_load))
+        # Allow short corrective steps without requiring a forward lunge to qualify.
+        if cfg.c2_balance_first:
+            moving &= ~static & (progress >= -cfg.c2_dynamic_progress_m)
+        else:
+            moving &= progress >= cfg.c2_dynamic_progress_m
         ready = static | moving
         first = ready & ~stood
         self.dynamic |= first & moving
@@ -244,6 +276,7 @@ class PedalState:
         self.low_hold = torch.zeros_like(self.hold)
         self.balance_paid = torch.zeros_like(self.peak)
         self.gait_scale = torch.ones_like(self.peak)
+        self.pause_steps = torch.zeros_like(self.hold)
         self.recovering = torch.zeros_like(self.down)
         self.previous_height = torch.zeros_like(self.peak)
         self.high_steps = torch.zeros_like(self.peak)
@@ -260,7 +293,7 @@ class PedalState:
                        self.recovery_trial, self.stand_xy, self.stand_direction,
                        self.recovery_age, self.best_up, self.best_foot, self.paid,
                        self.support_steps, self.best_hold, self.low_hold, self.balance_paid,
-                       self.recovering, self.previous_height, self.high_steps, self.high_errors):
+                       self.recovering, self.previous_height, self.high_steps, self.high_errors, self.pause_steps):
             buffer[ids] = 0
         self.gait_scale[ids] = 1
         if self.stability is not None:
@@ -286,11 +319,18 @@ class PedalState:
         tilt_rate = data.root_ang_vel_b.torch[:, :2].square().sum(1)
         supported = active & (self.support_steps >= math.ceil(cfg.c2_support_s / env.step_dt))
         balancing = supported & (height >= cfg.c2_balance_height) & (up >= 0.5)
+        damp = balancing
+        if cfg.c2_balance_first:
+            # Credit brief loaded steps. Keep momentum free while rolling on the floor.
+            elevated = active & (height >= cfg.c2_hold_height) & (up >= cfg.c2_dynamic_up)
+            balancing = balancing | (elevated & (self.support_steps > 0))
+            damp = balancing | elevated
+            self.rush = (speed - cfg.c2_balance_speed).clamp(0, 1).square() * elevated
         quality = 1 / (1 + (error / cfg.c2_balance_radius_m).square() + (speed / cfg.c2_balance_speed).square())
         remaining = (cfg.c2_balance_budget_s - self.balance_paid).clamp_min(0)
         self.balance = torch.minimum(quality * balancing, remaining / env.step_dt)
         self.balance_paid += self.balance * env.step_dt
-        self.damping = tilt_rate.clamp(max=cfg.c2_damping_cap**2) * balancing
+        self.damping = tilt_rate.clamp(max=cfg.c2_damping_cap**2) * damp
         # Sample only while trying to stabilize above 55 cm. A trial with no such frames is not a zero error.
         high = active & (height >= cfg.c2_hold_height)
         self.high_steps += high
@@ -327,7 +367,10 @@ class PedalState:
         baseline = self.recovery_age == settle
         active = (self.recovery_age > settle) & ~self.stood
         if cfg.c2_stage:
-            self.update_balance(env, support, height, up, vz, active)
+            balancing = active
+            if cfg.c2_balance_first:
+                balancing = (self.recovery_age > settle) & (self.recovering | (self.pause_steps > 0))
+            self.update_balance(env, support, height, up, vz, balancing)
         # Anchor progress after the initial impact. Repeating a motion cannot repay it.
         foot = ((1 - relative[..., :2].norm(dim=-1) / 0.6).clamp(0, 1) * support).mean(1)
         self.best_up = torch.where(baseline, up, self.best_up)
@@ -369,13 +412,23 @@ class PedalState:
             resume_ok = upright & loaded
         self.stand_event = ready & ~self.stood
         self.stood |= ready
+        start = ready & ~self.walking
         if cfg.c2_stage:
             # A second fall suspends gait again, without repaying one-shot bonuses.
             ramp = (self.gait_scale + env.step_dt / cfg.c2_ramp_s).clamp_max(1)
             self.gait_scale = torch.where(self.recovering, 0.0, ramp)
+            if cfg.c2_balance_first:
+                paused = self.pause_steps > 0
+                self.gait_scale.masked_fill_(paused, 0)
+                self.pause_steps = torch.where(self.recovering & ready, math.ceil(cfg.c2_pause_s / env.step_dt),
+                                               (self.pause_steps - 1).clamp_min(0))
+                self.pause_steps.masked_fill_(self.down, 0)
+                # Account for rounding when accumulating 50 float32 increments of 0.02.
+                resume_ok &= self.gait_scale >= 1 - 1e-6
+                # Count only ground covered after the balance interval.
+                start |= paused & (self.pause_steps == 0) & ~self.down
             self.recovering &= ~ready
         # Re-anchor after another fall so sliding while down cannot earn progress.
-        start = ready & ~self.walking
         self.stand_xy = torch.where(start[:, None], xy, self.stand_xy)
         self.stand_direction = torch.where(start[:, None], direction, self.stand_direction)
         self.walking = (self.walking | ready) & ~self.down
@@ -643,6 +696,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             weights = dict(cfg.rewards.c2_weights)
             if cfg.rewards.c2_stage >= 2:
                 weights.update(cfg.rewards.c2_stability_weights)
+            if cfg.rewards.c2_balance_first:
+                weights.update(cfg.rewards.c2_balance_weights, recovery_rush=cfg.rewards.recovery_rush)
+                print(f"[C.2.2] balance_first pause={cfg.rewards.c2_pause_s}s ramp={cfg.rewards.c2_ramp_s}s")
             print(f"[C.2.{cfg.rewards.c2_stage}] drills={int(self._drill.sum())} weights={weights}")
         self._arm_joint_ids, _ = self._robot.find_joints(
             [
@@ -821,6 +877,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 self._pelvis_clearance, -data.projected_gravity_b.torch[:, 2], self._reset_on_fall
             )
             first = self.race.update(self._position()) & ~self._fallen & ~self._finished
+            # A curled drill starts partway through the course and cannot complete a lap.
+            first &= self._drill_kind != CURL
             self._finish_seconds[:] = torch.where(first, self.episode_length_buf * self.step_dt, self._finish_seconds)
             self._finished |= first
             if self.num_envs == 1 and first.item():
@@ -887,6 +945,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         # joints: default pose at rest
         joint_pos = self._robot.data.default_joint_pos.torch[env_ids].clone()
         joint_vel = torch.zeros_like(joint_pos)
+        self.race.reset(env_ids)
         if self.track.level == RaceLevel.LEVEL3:
             rows = self._drill[env_ids].nonzero().flatten()
             cfg = self.cfg.rewards
@@ -894,8 +953,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             floor = kinds < 5
             place_drill_starts(root_pose, joint_pos, rows[floor], kinds[floor], self._round_hip_joint_ids[::2],
                                self._knees, self._ankle_joint_ids)
+            if cfg.c2_balance_first:
+                curled = rows[kinds == CURL]
+                place_curl_starts(root_pose, joint_pos, curled, env_ids[curled], self._terrain.env_origins,
+                                  self.race, self._round_hip_joint_ids[::2], self._knees, self._ankle_joint_ids, cfg)
             if cfg.c2_stage:
-                place_squat_starts(root_pose, joint_pos, rows[~floor], kinds[~floor], self._round_hip_joint_ids[::2],
+                squat = ~floor & (kinds != CURL)
+                place_squat_starts(root_pose, joint_pos, rows[squat], kinds[squat], self._round_hip_joint_ids[::2],
                                    self._knees, self._ankle_pitch_ids, cfg)
             root_pose[rows, 2] += self._terrain.env_origins[env_ids[rows], 2] + 0.04
         self._robot.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=env_ids)
@@ -903,8 +967,6 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
         self._robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
 
-        # Reset checkpoint progression only for the worlds that just ended.
-        self.race.reset(env_ids)
         if self.track.level == RaceLevel.LEVEL1:
             self._previous_finish_xy[env_ids] = 0.0
 
@@ -941,7 +1003,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                 if cfg.c2_stage:
                     previous = self._drill_kind[env_ids]
                     complete = cohorts[1][1]
-                    cohorts.extend([("squat", complete & (previous == 5)), ("lean", complete & (previous >= 6))])
+                    cohorts.extend([("squat", complete & (previous == 5)),
+                                    ("lean", complete & ((previous == 6) | (previous == 7)))])
+                    if cfg.c2_balance_first:
+                        cohorts.append(("curl", complete & (previous == CURL)))
                     if cfg.c2_stage >= 2:
                         cohorts.append(("floor", complete & (previous < 5)))
                 for prefix, cohort in cohorts:
@@ -985,6 +1050,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                     if stability is not None:
                         followup = (f" dynamic={int(stability.dynamic[0])} stable_2s={int(stability.earned[0, 2])}"
                                     f" refell_2s={int(stability.refell[0])}")
+                        if kind == CURL and self._pedals.stood[0]:
+                            first_stand_s = (episode_steps[0] - stability.since_stand[0]) * self.step_dt
+                            followup += f" first_stand_s={float(first_stand_s):.2f}"
                     print(f"[C.2] start={DRILL_NAMES[kind] if kind >= 0 else 'standing'} "
                           f"trial={int(self._pedals.recovery_trial[0])} stood={int(self._pedals.stood[0])} "
                           f"resumed={int(self._pedals.resumed[0])}{followup}")

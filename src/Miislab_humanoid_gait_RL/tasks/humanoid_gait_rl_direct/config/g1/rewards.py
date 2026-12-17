@@ -141,6 +141,22 @@ class RewardsCfg:
     c2_stability_weights = {
         "recovery_balance": 4.0, "recovery_stable_hold": 5.0, "recovery_angular_damping": -0.25,
     }
+    # C.2.2 平衡優先續訓。關閉時保留原版，兩版都不更改策略收到的速度指令。
+    c2_balance_first = False
+    c2_pause_s = 0.50  # 每次起身後先練承重。此期間不累計續跑距離。
+    c2_balance_ramp_s = 1.0  # 暫停結束後線性恢復步態分。觀察 resumed 是否退化。
+    c2_balance_weights = {
+        "recovery_balance": 6.0, "recovery_angular_damping": -0.35,
+        "recovery_stable_05s": 3.0, "recovery_stable_1s": 5.0, "recovery_stable_2s": 7.0,
+        "recovery_refall_2s": -8.0, "level3_recovery_resume": 6.0,
+    }
+    recovery_rush = -2.0  # 起身高位及暫停期水平速度超出 c2_balance_speed 才扣分，每秒最多扣 2。
+    c2_curl_share = 0.25  # 倒地組 77 個中抽出 19 個在泥地兩側仰躺蜷腿。比較 curl_stood、curl_down_seconds。
+    c2_curl_station = 0.89  # 取最接近全長 89% 的檢查點，位於 L3 的泥地段。
+    c2_curl_wall_gap_m = 0.40  # 骨盆中心至賽道邊緣的橫向距離，保留落地空間。
+    c2_curl_height_m = 0.10  # 相對路面，G1 碰撞外框最低處約離地 3.4 cm，減少落地反彈。
+    c2_curl_hip = -1.65  # rad，髖屈曲、膝彎曲。起身時不限制伸腿方式。
+    c2_curl_knee = 2.15
     # 首次站起才啟動觀察，時間從站穩的下一步算起。比較 stable_2s 與 refell_2s。
     recovery_stable_05s = 2.0
     recovery_stable_1s = 3.0
@@ -220,6 +236,8 @@ def startup_failed(height, up):
 
 def configure_c2(cfg):
     """Resolve the selected curriculum after CLI overrides, before world creation."""
+    if cfg.c2_balance_first and cfg.c2_stage != 2:
+        raise ValueError("c2_balance_first requires c2_stage=2")
     if cfg.c2_stage == 0:
         return
     if cfg.c2_stage not in (1, 2, 3) or cfg.level3_reset_on_fall or not cfg.bicycle_training:
@@ -242,6 +260,14 @@ def configure_c2(cfg):
         cfg.level3_drill_fraction = cfg.c2_stability_drill_fraction
         for name, weight in cfg.c2_stability_weights.items():
             setattr(cfg, name, weight)
+        if cfg.c2_balance_first:
+            if not (0 < cfg.c2_curl_share <= 1 and 0.82 <= cfg.c2_curl_station <= 0.92
+                    and min(cfg.c2_curl_height_m, cfg.c2_curl_wall_gap_m, cfg.c2_pause_s,
+                            cfg.c2_balance_ramp_s) > 0):
+                raise ValueError("Invalid C.2 balance timing or curled start")
+            cfg.c2_ramp_s = cfg.c2_balance_ramp_s
+            for name, weight in cfg.c2_balance_weights.items():
+                setattr(cfg, name, weight)
 
 
 def level3_reset_mask(count, device, cfg):
@@ -357,6 +383,8 @@ def pedal_scores(env, cfg, metrics):
             bonuses["recovery_balance"] = state.balance
             bonuses["recovery_stable_hold"] = state.hold_gain
             bonuses["recovery_angular_damping"] = state.damping
+            if cfg.c2_balance_first:
+                bonuses["recovery_rush"] = state.rush
             if cfg.c2_stage >= 2:
                 for i, key in enumerate(("recovery_stable_05s", "recovery_stable_1s", "recovery_stable_2s")):
                     bonuses[key] = state.stability_events[:, i].float() / env.step_dt
