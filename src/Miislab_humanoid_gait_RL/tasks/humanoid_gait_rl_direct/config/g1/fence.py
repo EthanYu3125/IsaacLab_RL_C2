@@ -1,4 +1,4 @@
-"""Test the robot's link vertices against the outer fence footprint."""
+"""Test the robot's non-hand link vertices against the outer fence footprint."""
 
 import torch
 import warp as wp
@@ -8,6 +8,12 @@ from isaaclab.utils.warp import convert_to_warp_mesh
 from Miislab_humanoid_gait_RL.assets.race_track import FENCE_OUTSIDE_OFFSET_M
 
 from .race import finish_vertices
+
+G1_HAND_LINKS = {
+    f"{side}_{part}_link"
+    for side in ("left", "right")
+    for part in ("palm", "zero", "one", "two", "three", "four", "five", "six")
+}
 
 
 @wp.kernel
@@ -38,6 +44,11 @@ def _check_fence(
 class FenceBoundary:
     def __init__(self, robot, layouts, device):
         self.link_ids, self.vertices = finish_vertices(robot, device)
+        # Keep the full geometry available for the finish line and the ground penetration check.
+        checked_links = torch.tensor([name not in G1_HAND_LINKS for name in robot.body_names], device=device)
+        checked_vertices = checked_links[self.link_ids]
+        self._checked_link_ids = self.link_ids[checked_vertices]
+        self._checked_vertices = self.vertices[checked_vertices]
         self.limits = torch.tensor(
             [track.width / 2 + FENCE_OUTSIDE_OFFSET_M + 1e-4 for track, _ in layouts], device=device
         )
@@ -57,10 +68,10 @@ class FenceBoundary:
         result = torch.zeros(len(origins), dtype=torch.int32, device=origins.device)
         wp.launch(
             _check_fence,
-            dim=(len(origins), len(self.vertices)),
+            dim=(len(origins), len(self._checked_vertices)),
             inputs=[
-                wp.from_torch(self.link_ids),
-                wp.from_torch(self.vertices, dtype=wp.vec3),
+                wp.from_torch(self._checked_link_ids),
+                wp.from_torch(self._checked_vertices, dtype=wp.vec3),
                 wp.from_torch(positions, dtype=wp.vec3),
                 wp.from_torch(rotations, dtype=wp.quat),
                 wp.from_torch(origins, dtype=wp.vec3),

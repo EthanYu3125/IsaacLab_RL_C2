@@ -126,6 +126,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         )
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._new_fall = self._failed.clone()
+        self._termination_penalty_due = self._failed.clone()
+        self._termination_penalty_paid = self._failed.clone()
         self._new_obstacle_collision = self._failed.clone()
         self._failure_active = self._failed.clone()
         self._knee_on_ground = self._failed.clone()
@@ -250,9 +252,23 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
     def step(self, action: torch.Tensor):
         self.extras.pop("log", None)
+        self._step_reset_causes = None
         result = super().step(action)
         self.extras["numerics"] = self._numerics_step
         self._logged_step = None
+        if self._step_reset_causes is not None and self._play_outcomes is None:
+            outside, fall, stationary = self._step_reset_causes
+            valid = ~self._invalid_transition
+            magnitude = action.abs().nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
+            self.extras["gait_diagnostics"] = {
+                "Metrics/action_abs_max": magnitude.amax(),
+                "Metrics/action_abs_mean": magnitude.mean(),
+                "Metrics/ankle_target_abs_mean": self._processed_actions[:, self._ankle_joint_ids].abs().mean(),
+                "Episode_Termination/outside": (outside & valid).sum(),
+                "Episode_Termination/fall": (fall & valid).sum(),
+                "Episode_Termination/stationary": (stationary & valid).sum(),
+                "Episode_Termination/numerical": self._invalid_transition.sum(),
+            }
         if self._play_outcomes is not None:
             self._record_play_outcomes(result[2], result[3])
             if not self.sim.is_running():
@@ -513,8 +529,17 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         if self._push_recovery is not None:
             self._push_recovery.update(self._push_force_w.ne(0).any(dim=(1, 2)), fallen)
         self._finished[:] = crossed & ~(fallen | outside | self._invalid_transition)
-        terminated = self._finished | outside | penetrated | reset_for_fall | reset_for_stationary
+        failure_event = (new_fall | outside | reset_for_stationary) & ~self._finished
+        self._termination_penalty_due.copy_(failure_event & ~self._termination_penalty_paid)
+        self._termination_penalty_paid |= self._termination_penalty_due
+        terminated = self._finished | outside | reset_for_fall | reset_for_stationary
         truncated = time_out & ~terminated
+        # Count each world once, with numerical failure taking precedence after observations.
+        self._step_reset_causes = (
+            outside,
+            reset_for_fall & ~outside,
+            reset_for_stationary & ~(outside | reset_for_fall | self._finished),
+        )
         if self._play_outcomes is not None:
             self._play_finish_steps = self.episode_length_buf * self._finished
         return terminated, truncated
@@ -563,6 +588,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         )
         self._robot.write_root_velocity_to_sim_index(root_velocity=root_vel, env_ids=env_ids)
 
+        # Sample episode progress before clearing the course state for these worlds.
+        extras = {
+            "Metrics/farthest_valid_progress_m": self.race.farthest_valid_progress[env_ids].mean(),
+        }
+        if self.track.level == RaceLevel.LEVEL3:
+            extras["Metrics/terrain_pass_fraction"] = self.race.terrain_pass_fraction(env_ids)
+
         # Reset checkpoint progression only for the worlds that just ended.
         self.race.reset(env_ids, spawn_xy=default_root_pose[:, :2])
         self._touchdowns.reset(env_ids)
@@ -572,7 +604,6 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._fallen_steps[env_ids] = 0
 
         # logging
-        extras = dict()
         for key in self._episode_sums:
             totals = self._episode_sums[key][env_ids]
             extras["Episode_Reward/" + key] = totals.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0).mean() / (
@@ -583,6 +614,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         extras["Episode_Termination/finished"] = self._finished[env_ids].sum()
         self._failed[env_ids] = False
         self._new_fall[env_ids] = False
+        self._termination_penalty_due[env_ids] = False
+        self._termination_penalty_paid[env_ids] = False
         self._new_obstacle_collision[env_ids] = False
         self._failure_active[env_ids] = False
         self._knee_on_ground[env_ids] = False

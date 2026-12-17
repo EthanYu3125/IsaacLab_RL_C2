@@ -53,7 +53,7 @@ def test_play_mode_shows_all_environments_and_enables_outcome_report():
     cfg = HumanoidGaitRlEnvCfg()
     cfg.scene.num_envs = 128
     assert not cfg.level3_speed_randomization
-    assert cfg.pillar_route_guidance
+    assert not cfg.pillar_route_guidance
     assert not cfg.flat_ground_pushes
     assert cfg.sim.default_visualizer_cfg.max_visible_envs == 1
     cfg.play_mode()
@@ -652,6 +652,7 @@ def test_level2_opposite_laps_have_matching_progress_and_mirrored_commands():
     assert saw_turn
     assert finishes.tolist() == [1, 1]
     torch.testing.assert_close(credited, torch.full((2,), track.length), atol=0.001, rtol=0.0)
+    torch.testing.assert_close(race.farthest_valid_progress, torch.full((2,), track.length), atol=0.001, rtol=0.0)
 
     race.reset(torch.arange(2))
     for station in (-0.1, -1.0, 0.1, track.length - 2.0, 0.1):
@@ -703,6 +704,7 @@ def test_level3_both_directions_follow_the_asymmetric_track_and_finish(count):
     assert saw_turn.all()
     assert finishes.tolist() == [1] * count
     torch.testing.assert_close(credited, torch.full((count,), track.length), atol=0.001, rtol=0.0)
+    torch.testing.assert_close(race.farthest_valid_progress, torch.full((count,), track.length), atol=0.001, rtol=0.0)
 
     race.reset(torch.arange(count))
     for station in (-0.1, -1.0, 0.1, track.length - 2.0, 0.1):
@@ -736,20 +738,21 @@ def test_ordered_lap_and_independent_reset(level):
 def test_circuit_progress_does_not_credit_backtracking_or_reentry(level):
     track = RaceTrack(level)
     race = RaceProgress(track, 1, "cpu")
-    for station, lateral, failed, expected in (
-        (0.4, 0.0, False, 0.4),
-        (0.2, 0.0, False, 0.0),
-        (0.4, 0.0, False, 0.0),
-        (0.7, 3.0, False, 0.0),
-        (0.8, 0.0, False, 0.0),
-        (1.0, 0.0, False, 0.2),
-        (1.2, 0.0, True, 0.0),
-        (1.4, 0.0, False, 0.2),
+    for station, lateral, failed, expected, valid_progress in (
+        (0.4, 0.0, False, 0.4, 0.4),
+        (0.2, 0.0, False, 0.0, 0.4),
+        (0.4, 0.0, False, 0.0, 0.4),
+        (0.7, 3.0, False, 0.0, 0.4),
+        (0.8, 0.0, False, 0.0, 0.4),
+        (1.0, 0.0, False, 0.2, 1.0),
+        (1.2, 0.0, True, 0.0, 1.0),
+        (1.4, 0.0, False, 0.2, 1.4),
     ):
         point, normal = track.frame(station)
         xy = torch.as_tensor(point + lateral * normal, dtype=torch.float32)[None]
         assert not race.update(xy, torch.tensor([failed])).item()
         assert race.forward_progress.item() == pytest.approx(expected, abs=0.01)
+        assert race.farthest_valid_progress.item() == pytest.approx(valid_progress, abs=0.01)
 
 
 @pytest.mark.parametrize("shape", list(PillarShape))

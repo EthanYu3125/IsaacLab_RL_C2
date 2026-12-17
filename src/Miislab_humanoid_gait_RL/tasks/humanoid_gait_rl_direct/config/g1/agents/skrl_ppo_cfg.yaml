@@ -49,23 +49,26 @@ agent:
   value_preprocessor_kwargs: null
   # ==================== TODO: EDIT BELOW (PPO hyperparameters) ====================
   rollouts: 24
-  learning_epochs: 4
+  learning_epochs: 2
   mini_batches: 4
-  discount_factor: 0.99
+  discount_factor: 0.995
   lambda: 0.95
-  learning_rate: 0.0003
+  learning_rate: 0.000001
   learning_rate_scheduler: KLAdaptiveLR
   learning_rate_scheduler_kwargs:
-    kl_threshold: 0.01
+    kl_threshold: 0.005
+    min_lr: 0.0000001
+    max_lr: 0.000003
   random_timesteps: 0
   learning_starts: 0
-  grad_norm_clip: 1.0
-  ratio_clip: 0.2
+  grad_norm_clip: 0.5
+  ratio_clip: 0.05
   value_clip: 0.2
   clip_predicted_values: True
-  entropy_loss_scale: 0.005
-  value_loss_scale: 1.0
-  kl_threshold: 0.0
+  entropy_loss_scale: 0.0
+  value_loss_scale: 0.1
+  kl_threshold: 0.01
+  freeze_shared_on_resume: True
   rewards_shaper_scale: 1.0
   time_limit_bootstrap: False
   # ==================== TODO: END ====================
@@ -74,7 +77,7 @@ agent:
     directory: "humanoid_gait_rl_g1"
     experiment_name: ""
     write_interval: auto
-    checkpoint_interval: 2048
+    checkpoint_interval: 512
 
 
 # Sequential trainer

@@ -186,7 +186,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     # For Levels 1 and 2, zero selects a speed from the configured length and time budget.
     forward_speed = 0.0
     level3_speed_randomization: bool = False
-    pillar_route_guidance: bool = True
+    pillar_route_guidance: bool = False
     batch_track_clones: bool = True
     track_width_randomization: bool = True
     track_friction_randomization: bool = True

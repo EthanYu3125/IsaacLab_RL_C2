@@ -34,6 +34,7 @@ class RaceProgress:
         )
         self.gate = torch.zeros(count, device=device, dtype=torch.long)
         self.farthest_progress = self.previous.new_zeros(count)
+        self.farthest_valid_progress = torch.zeros_like(self.farthest_progress)
         self.forward_progress = torch.zeros_like(self.farthest_progress)
         self.in_pillars = torch.zeros(count, device=device, dtype=torch.bool)
         self.pillar_guidance_active = torch.zeros_like(self.in_pillars)
@@ -152,6 +153,7 @@ class RaceProgress:
         self._stationary_steps[ids] = 0
         self.gate[ids] = 0
         self.farthest_progress[ids] = 0
+        self.farthest_valid_progress[ids] = 0
         self.forward_progress[ids] = 0
         self.in_pillars[ids] = False
         self.pillar_guidance_active[ids] = False
@@ -180,11 +182,18 @@ class RaceProgress:
         return self._stationary_steps > math.floor(STATIONARY_TIMEOUT_S / step_dt)
 
     def _record_progress(self, station, eligible):
-        station = torch.where(station.isfinite(), station.clamp(0.0, self.track.length), self.farthest_progress)
+        finite = station.isfinite()
+        station = torch.where(finite, station.clamp(0.0, self.track.length), self.farthest_progress)
+        valid_station = station.masked_fill(~(eligible & finite), 0.0)
+        self.farthest_valid_progress.copy_(torch.maximum(self.farthest_valid_progress, valid_station))
         farthest = torch.maximum(self.farthest_progress, station)
         self.forward_progress[:] = torch.where(eligible, farthest - self.farthest_progress, 0.0)
         # Keep the high-water mark even on invalid steps so re-entry cannot earn that distance again.
         self.farthest_progress.copy_(farthest)
+
+    def terrain_pass_fraction(self, ids):
+        """Mean fraction of special terrain sections passed by the selected Level 3 worlds."""
+        return self._terrain_paid[ids, : self._section_count].float().mean()
 
     def on_flat_road(self):
         """Select ordinary road inside the lane, including ordinary bends."""

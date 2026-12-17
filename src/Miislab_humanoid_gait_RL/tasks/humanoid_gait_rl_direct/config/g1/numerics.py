@@ -12,7 +12,7 @@ class NumericsCfg:
     joint_acc_limit: float = 20_000.0  # rad/s², per joint
     root_lin_vel_limit: float = 20.0  # m/s, 3D norm
     root_ang_vel_limit: float = 50.0  # rad/s, 3D norm
-    step_reward_limit: float = 1_000.0  # weighted reward per step, excluding the expected finish bonus
+    step_reward_limit: float = 5_000.0  # weighted reward per step, excluding the expected finish bonus
 
     def validate_limits(self):
         for name in ("joint_acc_limit", "root_lin_vel_limit", "root_ang_vel_limit", "step_reward_limit"):

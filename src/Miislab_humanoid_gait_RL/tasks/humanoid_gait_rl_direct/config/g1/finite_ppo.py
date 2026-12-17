@@ -1,11 +1,13 @@
-"""Numerical isolation for G1's skrl Torch PPO runner."""
+"""Numerical isolation and checkpoint fine-tuning for G1's skrl Torch PPO runner."""
 
 import math
+from dataclasses import dataclass
 from functools import wraps
 
 import torch
-from skrl.agents.torch.ppo import PPO
+from skrl.agents.torch.ppo import PPO, PPO_CFG
 from skrl.memories.torch import RandomMemory
+from skrl.resources.schedulers.torch import KLAdaptiveLR
 from skrl.utils.runner.torch import Runner
 
 MAX_TENSORBOARD_SCALAR = torch.finfo(torch.float32).max
@@ -47,13 +49,52 @@ class FiniteMemory(RandomMemory):
         return subset
 
 
+@dataclass(kw_only=True)
+class FinitePPOCfg(PPO_CFG):
+    freeze_shared_on_resume: bool = True
+
+
 class FinitePPO(PPO):
+    def __init__(self, *, cfg, **kwargs):
+        super().__init__(cfg=FinitePPOCfg(**cfg) if isinstance(cfg, dict) else cfg, **kwargs)
+        self._freeze_pending = False
+        self._loaded_checkpoint = False
+        self._action_probe = None
+
+    def load(self, path):
+        super().load(path)
+        self._loaded_checkpoint = True
+        self._freeze_pending = self.cfg.freeze_shared_on_resume
+        self._action_probe = None
+
     def init(self, **kwargs):
         super().init(**kwargs)
         self.optimizer.register_step_pre_hook(check_gradients)
         self.invalid_worlds = torch.zeros(self.memory.num_envs, dtype=torch.bool, device=self.device)
         self.memory.invalid_worlds = self.invalid_worlds
         self._numeric_window = {}
+        self._diagnostic_window = {}
+        self._diagnostic_steps = 0
+        if self.write_interval > 0 and isinstance(self.scheduler, KLAdaptiveLR):
+            scheduler_step = self.scheduler.step
+
+            @wraps(scheduler_step)
+            def record_kl(kl=None, *args, **kwargs):
+                if kl is not None and math.isfinite(kl):
+                    self.track_data("Metrics/approx_kl", kl)
+                return scheduler_step(kl, *args, **kwargs)
+
+            self.scheduler.step = record_kl
+
+    def act(self, observations, states, *, timestep, timesteps):
+        actions, outputs = super().act(observations, states, timestep=timestep, timesteps=timesteps)
+        if self.training and self.write_interval > 0 and self._loaded_checkpoint and self._action_probe is None:
+            stride = math.ceil(len(observations) / 64)
+            self._action_probe = (
+                observations[::stride].detach().clone(),
+                outputs["mean_actions"][::stride].detach().clone(),
+            )
+        return actions, outputs
 
     def record_transition(self, **transition):
         if not self.training:
@@ -69,6 +110,17 @@ class FinitePPO(PPO):
                     torch.maximum(previous, sample, out=previous)
                 else:
                     previous.add_(sample)
+            diagnostics = transition["infos"].get("gait_diagnostics")
+            if diagnostics:
+                self._diagnostic_steps += 1
+                for name, sample in diagnostics.items():
+                    previous = self._diagnostic_window.get(name)
+                    if previous is None:
+                        self._diagnostic_window[name] = sample.clone()
+                    elif name == "Metrics/action_abs_max":
+                        torch.maximum(previous, sample, out=previous)
+                    else:
+                        previous.add_(sample)
         # skrl retains the original sampled action, even if the simulator replaced it.
         bad = torch.zeros_like(self.invalid_worlds)
         if "invalid_transition" in transition["infos"]:
@@ -95,9 +147,25 @@ class FinitePPO(PPO):
                 scalar = 0.0
             self.track_data(f"Numerics / {tag}", max(-MAX_TENSORBOARD_SCALAR, min(scalar, MAX_TENSORBOARD_SCALAR)))
         self._numeric_window.clear()
+        for name, total in self._diagnostic_window.items():
+            if name in ("Metrics/action_abs_mean", "Metrics/ankle_target_abs_mean"):
+                total = total / self._diagnostic_steps
+            scalar = total.item()
+            if math.isfinite(scalar):
+                self.track_data(name, scalar)
+        self._diagnostic_window.clear()
+        self._diagnostic_steps = 0
         super().write_tracking_data(timestep=timestep, timesteps=timesteps)
 
     def update(self, **kwargs):
+        if self._freeze_pending:
+            if self.policy is not self.value:
+                raise ValueError("G1 checkpoint fine-tuning requires the shared policy and value model")
+            # Keep the original Adam parameter groups and checkpoint layout.
+            self.policy.net_container.requires_grad_(False)
+            self.policy.log_std_parameter.requires_grad_(False)
+            self.optimizer.zero_grad(set_to_none=True)
+            self._freeze_pending = False
         memory = self.memory
         observations = self._current_next_observations
         states = self._current_next_states
@@ -113,6 +181,13 @@ class FinitePPO(PPO):
                 if states is not None:
                     self._current_next_states = states[ids]
             super().update(**kwargs)
+            if self._action_probe is not None:
+                with torch.no_grad():
+                    probe, reference = self._action_probe
+                    actions = self.policy.policy_layer(self.policy.net_container(self._observation_preprocessor(probe)))
+                    drift = (actions - reference).square().mean().sqrt().item()
+                if math.isfinite(drift):
+                    self.track_data("Metrics/policy_action_drift", drift)
         except InvalidUpdate:
             self.optimizer.zero_grad(set_to_none=True)
             skipped = True
@@ -138,6 +213,8 @@ def install_gait_ppo(env_type):
         ):
             if name.lower() == "ppo":
                 return FinitePPO
+            if name.lower() == "ppo_cfg":
+                return FinitePPOCfg
             if name.lower() == "randommemory":
                 return FiniteMemory
         return original(runner, name)

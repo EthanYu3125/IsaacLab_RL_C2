@@ -25,7 +25,7 @@ def test_isolate_invalid_worlds_before_accumulating_rewards(monkeypatch):
     env.cfg = SimpleNamespace(
         action_scale=0.5,
         observation_noise_model=None,
-        numerics=NumericsCfg(),
+        numerics=NumericsCfg(step_reward_limit=1_000.0),
         rewards=SimpleNamespace(dense=1.0, opposite=1.0, finish_bonus=800.0, disabled=0.0),
         sim=SimpleNamespace(dt=0.005),
         decimation=4,
@@ -119,16 +119,16 @@ def test_isolate_invalid_worlds_before_accumulating_rewards(monkeypatch):
     assert env._episode_sums["dense"][11].item() == 1.0
 
 
-def test_runner_excludes_bad_samples_and_blocks_nan_gradients(tmp_path, monkeypatch):
+def make_gait_runner(tmp_path, monkeypatch):
     class Task:
         pass
 
     monkeypatch.setattr(Runner, "_component", Runner._component)
     finite_ppo.install_gait_ppo(Task)
     cfg = Runner.load_cfg_from_yaml(str(Path(finite_ppo.__file__).parent / "agents/skrl_ppo_cfg.yaml"))
-    assert cfg["agent"]["learning_epochs"] == 3
-    assert cfg["agent"]["learning_rate"] == 0.0003
-    assert cfg["agent"]["entropy_loss_scale"] == 0.0005
+    assert cfg["agent"]["learning_epochs"] == 2
+    assert cfg["agent"]["learning_rate"] == 1e-6
+    assert cfg["agent"]["entropy_loss_scale"] == 0.0
     cfg["agent"].update(rollouts=2, mini_batches=1, learning_epochs=1)
     cfg["agent"]["experiment"].update(directory=str(tmp_path), write_interval=2, checkpoint_interval=0)
     cfg["trainer"]["close_environment_at_exit"] = False
@@ -141,7 +141,11 @@ def test_runner_excludes_bad_samples_and_blocks_nan_gradients(tmp_path, monkeypa
         state_space=None,
         action_space=gym.spaces.Box(-1, 1, shape=(37,)),
     )
-    agent = Runner(env, cfg).agent
+    return Runner(env, cfg)
+
+
+def test_runner_excludes_bad_samples_and_blocks_nan_gradients(tmp_path, monkeypatch):
+    agent = make_gait_runner(tmp_path, monkeypatch).agent
     assert isinstance(agent, finite_ppo.FinitePPO)
     agent.training = True
     obs = torch.zeros(3, 310)
@@ -200,4 +204,87 @@ def test_runner_excludes_bad_samples_and_blocks_nan_gradients(tmp_path, monkeypa
     agent.update(timestep=5, timesteps=6)
     assert agent.tracking_data["Numerics / Aborted updates"][-1] == 0
     assert param.isfinite().all()
+    agent.writer.close()
+
+
+def test_gait_resume_freezes_shared_weights_and_keeps_checkpoint_compatible(tmp_path, monkeypatch):
+    runner = make_gait_runner(tmp_path, monkeypatch)
+    agent = runner.agent
+    assert all(param.requires_grad for param in agent.policy.parameters())
+    assert [layer.out_features for layer in agent.policy.net_container if isinstance(layer, torch.nn.Linear)] == [
+        512,
+        256,
+        128,
+    ]
+    obs = torch.linspace(-1.0, 1.0, 3 * 310).reshape(3, 310)
+    before = {name: tensor.detach().clone() for name, tensor in agent.policy.state_dict().items()}
+    with torch.no_grad():
+        expected, _ = agent.policy.compute({"observations": obs, "states": None}, role="policy")
+    assert expected.shape == (3, 37)
+    source = tmp_path / "source.pt"
+    torch.save({"policy": before, "value": before}, source)
+    agent.load(str(source))
+    assert not agent.optimizer.state
+    agent.training = True
+    agent.invalid_worlds.fill_(True)
+    agent.update(timestep=0, timesteps=2)
+    assert not agent.policy.log_std_parameter.requires_grad
+    for step in range(2):
+        with torch.no_grad():
+            actions, outputs = agent.act(obs, None, timestep=step, timesteps=2)
+        if step == 0:
+            torch.testing.assert_close(outputs["mean_actions"], expected, rtol=0.0, atol=0.0)
+        agent.record_transition(
+            observations=obs,
+            states=None,
+            actions=actions,
+            rewards=torch.tensor([[1.0], [0.0], [-1.0]]),
+            next_observations=obs,
+            next_states=None,
+            terminated=torch.zeros(3, 1, dtype=torch.bool),
+            truncated=torch.zeros(3, 1, dtype=torch.bool),
+            infos={
+                "gait_diagnostics": {
+                    "Metrics/action_abs_max": torch.tensor(3.0 + step),
+                    "Metrics/action_abs_mean": torch.tensor(0.5 + step),
+                    "Metrics/ankle_target_abs_mean": torch.tensor(1.0 + step),
+                    "Episode_Termination/outside": torch.tensor(2),
+                    "Episode_Termination/fall": torch.tensor(step),
+                    "Episode_Termination/stationary": torch.tensor(0),
+                    "Episode_Termination/numerical": torch.tensor(1),
+                },
+            },
+            timestep=step,
+            timesteps=2,
+        )
+    agent.update(timestep=1, timesteps=2)
+    for name, param in agent.policy.named_parameters():
+        frozen = name.startswith("net_container.") or name == "log_std_parameter"
+        assert param.requires_grad is not frozen
+        assert torch.equal(param, before[name]) is frozen
+    assert len(agent.optimizer.param_groups[0]["params"]) == len(before)
+
+    target = tmp_path / "fine_tuned.pt"
+    agent.save(str(target))
+    saved = torch.load(target, weights_only=True)
+    assert set(saved) == {"policy", "value", "optimizer"}
+    assert {name: tensor.shape for name, tensor in saved["policy"].items()} == {
+        name: tensor.shape for name, tensor in before.items()
+    }
+    agent.policy.load_state_dict(saved["policy"], strict=True)
+    agent.write_tracking_data(timestep=2, timesteps=2)
+    agent.writer.flush()
+    events = EventAccumulator(agent.experiment_dir).Reload()
+    for tag, value in {
+        "Metrics/action_abs_max": 4,
+        "Metrics/action_abs_mean": 1,
+        "Metrics/ankle_target_abs_mean": 1.5,
+        "Episode_Termination/outside": 4,
+        "Episode_Termination/fall": 1,
+        "Episode_Termination/stationary": 0,
+        "Episode_Termination/numerical": 2,
+    }.items():
+        assert events.Scalars(tag)[-1].value == pytest.approx(value)
+    assert events.Scalars("Metrics/approx_kl")[-1].value >= 0
+    assert events.Scalars("Metrics/policy_action_drift")[-1].value > 0
     agent.writer.close()

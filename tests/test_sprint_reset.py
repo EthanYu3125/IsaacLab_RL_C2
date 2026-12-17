@@ -32,6 +32,8 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     env.reset_terminated = torch.zeros(3, dtype=torch.bool)
     env._failed = torch.zeros(3, dtype=torch.bool)
     env._new_fall = torch.ones(3, dtype=torch.bool)
+    env._termination_penalty_due = torch.ones(3, dtype=torch.bool)
+    env._termination_penalty_paid = torch.ones(3, dtype=torch.bool)
     env._new_obstacle_collision = torch.ones(3, dtype=torch.bool)
     env._push_force_w = torch.ones(3, 1, 3)
     env._push_recovery = PushRecovery(3, "cpu")
@@ -84,11 +86,17 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
         write_root_velocity_to_sim_index=write_root_velocity,
     )
     ids = torch.tensor([0, 2])
+    env.race.farthest_valid_progress[ids] = 2.0
+    if level == RaceLevel.LEVEL3:
+        env.race._terrain_paid[ids, : env.race._section_count] = True
     with torch.random.fork_rng(devices=[]):
-        for seed in (42, 31):
+        for run, seed in enumerate((42, 31)):
             torch.manual_seed(seed)
             rng_state = torch.get_rng_state()
             env._reset_idx(ids)
+            assert env.extras["log"]["Metrics/farthest_valid_progress_m"].item() == (2.0 if run == 0 else 0.0)
+            if level == RaceLevel.LEVEL3:
+                assert env.extras["log"]["Metrics/terrain_pass_fraction"].item() == (1.0 if run == 0 else 0.0)
             assert torch.equal(torch.get_rng_state(), rng_state)
             torch.testing.assert_close(simulator_joints[ids], nominal[ids], atol=0.0, rtol=0.0)
 
@@ -109,6 +117,8 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     assert env._touchdowns.double_support_steps.tolist() == [0, 11, 0]
     assert env._touchdowns.same_lead_steps.tolist() == [0, 40, 0]
     assert env._failure_active.tolist() == [False, True, False]
+    assert env._termination_penalty_due.tolist() == [False, True, False]
+    assert env._termination_penalty_paid.tolist() == [False, True, False]
     assert env._knee_on_ground.tolist() == [False, True, False]
     assert env._fence_contact_active.tolist() == [False, True, False]
     assert env._pillar_contact_active.tolist() == [False, True, False]
