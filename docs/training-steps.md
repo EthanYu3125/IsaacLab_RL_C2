@@ -1,6 +1,67 @@
-# G1 LEVEL3｜C.h 臀部朝上、雙腳收近髖部、上身側轉起身專練
+# G1 LEVEL3｜D7 柱林減速與撞柱懲罰
 
-## 從 C.3 直接加訓
+## 從 D6 的 agent_2400.pt 續訓
+
+```bash
+uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none --max_iterations 300 \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-18_02-11-08_ppo_torch/checkpoints/agent_2400.pt \
+  env.rewards.c_variant=d7
+```
+
+確認終端顯示 `[D7] pillar target=0.5 m/s hit=-0.5` 和 `[D6 drills] prone left/right/front=[16, 16, 8]`。D6 的 `best_agent.pt` 對應第 3,600 步，這輪指定回放偏好的第 2,400 步。
+
+- 先跑 300 次更新（7,200 步），每 1,200 步存檔。保留 seed 42、512 個環境、1.30 m 實牆、1 m/s 巡航提示及收腿起身專練。設定見 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py) 與[獎勵表](reward-reference.md)。
+- 骨盆距最近柱體外框 0.85 m 內，前進速度追蹤目標最多 0.50 m/s。保留更低的轉向提示。這是訓練目標，實際速度仍由策略決定。
+- 同一腳底或軀幹靠近柱子且出現至少 10 N 水平接觸力，推估為一次撞柱，扣 0.5 分。同一根柱子連續無接觸 0.20 秒後才重新計次。既有感測器無法直接辨識接觸物件，需回放核對擦柱或碰牆。
+
+## D7 與 D1 的差別
+
+| 項目 | D1 | D7 |
+|---|---|---|
+| 起始模型 | D0 的 best_agent.pt | D6 的 agent_2400.pt |
+| 減速方式 | 2.0 至 0.8 m 間逐步降到 0.55 m/s，並減少前進獎勵 | 0.85 m 內將速度追蹤目標限制在 0.50 m/s |
+| 額外扣分 | 超速平方 × −4，預測 0.2 或 0.4 秒後距柱不足 0.40 m 且正在接近時按風險平方 × −3 | 只對疑似撞柱事件扣 0.5 分，不加 D1 的超速或預測扣分 |
+
+## 同條件回放
+
+先用下列指令跑 D6 基準。再只換 `--checkpoint`，測 D7 的 `agent_2400.pt`、`agent_4800.pt`、`agent_7200.pt` 及 `best_agent.pt`，相同策略可略過。各跑 20 回合，保留 `d7` 以同一標準記錄速度與撞柱。若加測 D1，可用 `2026-12-17_23-13-35_ppo_torch/checkpoints/best_agent.pt`。D1 起始模型不同，主要對照用 D6。
+
+```bash
+uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs 1 --visualizer newton_gl \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-18_02-11-08_ppo_torch/checkpoints/agent_2400.pt \
+  env.rewards.c_variant=d7
+```
+
+| TensorBoard 或回放指標 | 判讀 |
+|---|---|
+| `Metrics/d7_zone_mps` | 柱旁有效行走影格的平均正向速度。核對是否變慢，並觀察是否停在柱前。 |
+| `Metrics/d7_hit_rate` | 進入柱旁區或發生撞柱的回合中，至少撞一次的比例。 |
+| `Metrics/d7_hits_per_run` | 同一批回合的平均撞柱次數。未到柱林不列入分母。 |
+| `race_finished`、`race_episodes`、`first_finish_s` | 自然跌倒組完賽數、總回合及對應完賽均秒。7,200 步通常只有一批完整結算。 |
+
+另記錄進入柱林、通過柱林、撞柱後跌倒、合法完賽、超時及未完賽剩餘距離。分開比較完賽率與成功回合平均時間，避免漏計停在柱前的失敗。帶回 Git SHA、啟動指令、終端、事件檔及回放紀錄。
+
+## D 系列編號
+
+| 編號 | 舊稱 | 目標 |
+|---|---|---|
+| D0 | C.3 | 起身後先平衡再續跑 |
+| D1 | C.c | 柱前減速與預測間距 |
+| D2 | C.d | 起身前對準方向 |
+| D3 | C.e | 行走步寬 |
+| D4 | C.f | 起身時減少倒退 |
+| D5 | C.g | 放寬低姿勢調整 |
+| D6 | C.h | 俯臥、收腿、扭腰起身 |
+| D7 | 本輪 | 近柱減速與小額撞柱懲罰 |
+
+`env.rewards.c_variant` 支援 `d0` 到 `d7`，舊指令的 `cc` 到 `ch` 仍有效。編號選擇訓練設定，模型路徑由 `--checkpoint` 指定。
+
+## 前輪對照指令
+
+<details>
+<summary>D6（C.h）臀部朝上、雙腳收近髖部、上身側轉</summary>
+
+### 從 C.3 直接加訓
 
 使用 12/17 21:36:03 的 `best_agent.pt`（同輪第 3,600 步）。保留 C.3 的 49 項共用獎勵，不加 C.f 或 C.g 的倒退懲罰。這輪只換部分起身專練的開局，參數見 [rewards.py](../src/Miislab_humanoid_gait_RL/tasks/humanoid_gait_rl_direct/config/g1/rewards.py)。
 
@@ -10,11 +71,11 @@ uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz non
   env.rewards.c_variant=ch
 ```
 
-- 訓練啟動時確認 `[C.h] prone left/right/front=[16, 16, 8]`、`[C.2.2] balance_first` 和 `drills=128`。先跑 300 次更新（7,200 步），每 1,200 步存檔。
+- 訓練啟動時確認 `[D6 drills] prone left/right/front=[16, 16, 8]`、`[C.2.2] balance_first` 和 `drills=128`。先跑 300 次更新（7,200 步），每 1,200 步存檔。
 - 沿用 seed 42、512 個環境、1.30 m 實牆、1 m/s 巡航提示，不加推擠。307 個練跑、77 個自然跌倒、128 個專練。專練中另保留 19 個牆邊蜷腿、18 個一般倒地、51 個蹲起或傾身。
 - 三組都從起跑線俯臥，骨盆前俯 105°、離路面 22 cm。雙膝向外打開並深屈，雙腳收近髖部，初始每側腳踝距同側髖關節約 16.1 cm。只在重設時擺姿，起身時可自由伸腿。側轉組左右各扭腰 60–90°，正面組在 ±10° 內。每回合 8 秒。
 
-## 卡姿回放
+### 卡姿回放
 
 先用下列指令測 C.3，再只換 `--checkpoint` 測 C.h 的 `best_agent.pt`、`agent_2400.pt`、`agent_4800.pt`、`agent_7200.pt`。相同策略可略過。每個模型先看 30 回合，左扭、右扭、正面依序輪替，各 10 次。
 
@@ -27,7 +88,7 @@ uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs
 - 核對 `start=ch_left`、`ch_right`、`ch_front`。開局 0.30 秒時取樣，回合結束時列出兩側踝髖距離 `ankle_hip_m`、腰角 `twist_deg` 和骨盆朝地程度 `facing_down`（越接近 1 越朝下）。搭配畫面確認雙腳是否仍縮在髖旁。各組的 `max_ankle_hip_m` 先取每個環境較遠的一腳，再算組內平均。
 - 分組比較 8 秒內站穩率、首次站穩時間 `first_stand_s`、續跑率和二次跌倒率。TensorBoard 例如 `Metrics/ch_left_stood`、`ch_left_resumed`、`ch_left_refell_2s`，其餘兩組換成 `ch_right`、`ch_front` 前綴。
 
-## L3 正常起跑對照
+### L3 正常起跑對照
 
 先回放 C.3，再把路徑換成 C.h 入選模型，各跑 20 回合。保留 `ch` 計時，正常起跑指令不開啟專練。
 
@@ -39,7 +100,7 @@ uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs
 
 比較合法完賽率、成功回合平均用時和超時原因。保留 `[C.h] rises_s`、`unfinished_s`、未完賽剩餘距離、出界位置及起身時的姿態。訓練看 `Metrics/ch_rise_p95_s` 和 `Metrics/ch_timeout_over_10s`，7,200 步通常只有一批完整賽道結算。帶回 Git SHA、啟動指令、輸出目錄、終端及事件檔。
 
-## 前輪對照指令
+</details>
 
 <details>
 <summary>C.g 放寬地面調姿</summary>

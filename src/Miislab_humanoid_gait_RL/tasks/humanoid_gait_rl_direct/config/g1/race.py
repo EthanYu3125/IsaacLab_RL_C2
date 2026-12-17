@@ -53,11 +53,13 @@ class RaceProgress:
         self.closed = track.level.value != "LEVEL1"
         self.center = torch.as_tensor(track.center[:-1].copy(), device=device, dtype=torch.float32)
         self.ds = track.stations[1]
-        pillars = [piece.vertices[:4, :2] for piece in track.pieces if piece.name.startswith("Pillar_")]
+        pillars = [piece.vertices for piece in track.pieces if piece.name.startswith("Pillar_")]
         if pillars:
-            footprints = np.stack(pillars)
-            self.pillar_bounds = self.center.new_tensor(np.stack((footprints.min(axis=1), footprints.max(axis=1))))
+            vertices = np.stack(pillars)
+            self.pillar_boxes = self.center.new_tensor(np.stack((vertices.min(axis=1), vertices.max(axis=1))))
+            self.pillar_bounds = self.pillar_boxes[:, :, :2]
         else:
+            self.pillar_boxes = None
             self.pillar_bounds = None
         self.previous = torch.zeros((count, 2), device=device)
         self.gate = torch.zeros(count, device=device, dtype=torch.long)

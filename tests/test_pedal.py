@@ -287,7 +287,6 @@ def make_c2(stage=1, balance_first=False, variant="base"):
     cfg.c2_balance_first = balance_first
     cfg.c_variant = variant
     configure_c2(cfg)
-    env._pedals = PedalState(env)
     env._drill = torch.tensor([True, False])
     env._control_history = deque(maxlen=4)
     env._robot.joint_names = ["hip", "knee", "ankle", "arm"]
@@ -296,16 +295,20 @@ def make_c2(stage=1, balance_first=False, variant="base"):
     env._mass_properties = (torch.zeros(2, 3), torch.tensor([0.5, 0.5]))
     data = env._robot.data
     data.body_quat_w = NS(torch=data.root_quat_w.torch[:, None].expand(-1, 2, -1))
-    if variant == "ch":
+    if cfg.c_variant in ("ch", "d7"):
         env._hip_pitch_body_ids = [2, 3]
-        data.body_pos_w.torch = torch.zeros(2, 4, 3)
-        data.body_quat_w.torch = data.root_quat_w.torch[:, None].expand(-1, 4, -1)
-        env._mass_properties = (torch.zeros(4, 3), torch.tensor([0.5, 0.5, 0., 0.]))
+        env._torso_body_ids = [4]
+        data.body_pos_w.torch = torch.zeros(2, 5, 3)
+        data.body_quat_w.torch = data.root_quat_w.torch[:, None].expand(-1, 5, -1)
+        env._mass_properties = (torch.zeros(5, 3), torch.tensor([0.5, 0.5, 0., 0., 0.]))
+        env.race.pillar_boxes = torch.tensor([[[0., -0.16, 0.04], [1., -0.16, 0.04]],
+                                              [[0.32, 0.16, 1.14], [1.32, 0.16, 1.14]]])
     data.root_lin_vel_w.torch.zero_()
     env._commands[:, 0] = 1.0
     forces = torch.zeros(2, 3, 3, 3)
     forces[:, 0, :2, 2] = 60
     env._contact_sensor.data.net_normal_forces_w_history.torch = forces
+    env._pedals = PedalState(env)
     return env
 
 
@@ -321,6 +324,86 @@ def test_variants_select_only_the_balance_baseline():
         except ValueError:
             continue
         raise AssertionError("invalid combined curriculum")
+
+
+def test_d_variants_preserve_legacy_stages_and_d6_drills():
+    for i, name in enumerate(("base", "cc", "cd", "ce", "cf", "cg", "ch", "d7")):
+        cfg = make_c2(0, variant=f"D{i}").cfg.rewards
+        assert cfg.c_variant == name and cfg.c2_balance_first and cfg.c2_stage == 2
+        if i >= 6:
+            kinds = sample_drill_kinds(torch.arange(384, 512), 512, cfg)
+            assert [(kinds == k).sum().item() for k in (CH_LEFT, CH_RIGHT, CH_FRONT)] == [16, 16, 8]
+
+
+def test_d7_local_speed_target_preserves_commands_and_slower_turns():
+    env = make_c2(0, variant="d7")
+    env._drill.zero_()
+    data, cfg = env._robot.data, env.cfg.rewards
+    data.root_pos_w.torch[:, 0] = torch.tensor([-0.7, -3.])
+    data.root_lin_vel_w.torch[:, 0] = torch.tensor([0.50, 1.30])
+    original = env._commands.clone()
+    step(env, 0.)
+    metrics = {}
+    scores = compute_rewards(env, cfg, metrics)
+    assert torch.equal(env._commands, original)
+    assert torch.allclose(scores["track_lin_vel_xy_exp"], torch.ones(2))
+    assert not scores["d7_pillar_hit"].any() and not any(k.startswith("cc_") for k in scores)
+    assert variant_metrics(metrics, torch.arange(2))["d7_zone_mps"] == 0.5
+    env._commands[:, 0] = 0.3
+    data.root_lin_vel_w.torch[:, 0] = 0.3
+    step(env, 0.)
+    assert torch.allclose(compute_rewards(env, cfg, {})["track_lin_vel_xy_exp"], torch.ones(2))
+
+
+def test_d7_same_body_contact_only_and_no_duplicate_hits():
+    env = make_c2(0, variant="d7")
+    env._drill.zero_()
+    cfg, data = env.cfg.rewards, env._robot.data
+    env._terrain.env_origins[1] = torch.tensor([100., 20., 2.])
+    origins = env._terrain.env_origins
+    env._position = lambda: data.root_pos_w.torch[:, :2] - origins[:, :2]
+    data.root_pos_w.torch[:] = origins + torch.tensor([-0.30, 0., 0.74])
+    data.body_pos_w.torch[:, 4] = origins + torch.tensor([-0.12, 0., 0.78])
+    forces = env._contact_sensor.data.net_normal_forces_w_history.torch
+    forces[:, 1, 2, 0] = -40  # Torso contact in recent physics history.
+    data.body_pos_w.torch[0, 4, 1] = 1.1  # Wall, feet near pillar with vertical force only.
+    step(env, 0.)
+    metrics = {}
+    scores = compute_rewards(env, cfg, metrics)
+    assert (scores["d7_pillar_hit"] * cfg.d7_pillar_hit * env.step_dt).tolist() == [0., -0.5]
+    assert variant_metrics(metrics, torch.arange(2))["d7_hit_rate"] == 0.5
+    forces[:, 0, 0, 0] = -30  # Ankle contact, same pillar.
+    step(env, 0.)
+    assert env._pedals.pillars.hit.tolist() == [True, False]
+    for _ in range(12):
+        step(env, 0.)
+        assert not env._pedals.pillars.hit.any()
+    env._pedals.reset(torch.tensor([1]))
+    step(env, 0.)
+    assert env._pedals.pillars.hit.tolist() == [False, True]
+    forces.zero_()
+    for _ in range(10):
+        step(env, 0.)
+    forces[:, 0, 2, 0] = -20
+    step(env, 0.)
+    assert env._pedals.pillars.hit.tolist() == [False, True]
+
+
+def test_d7_excludes_drills_and_recovery_but_counts_impact_on_fall():
+    env = make_c2(0, variant="d7")
+    env._fallen.fill_(True)
+    env._robot.data.body_pos_w.torch[:, 4, 2] = 0.5
+    forces = env._contact_sensor.data.net_normal_forces_w_history.torch
+    forces[:, 0, 2, 0] = 25
+    step(env, 0.)
+    assert env._pedals.pillars.hit.tolist() == [False, True]
+    env._robot.data.body_pos_w.torch[:, 4, 0] = 1.0
+    step(env, 0.)
+    assert not env._pedals.pillars.hit.any()
+    env.race.pillar_boxes = None
+    env._pedals = PedalState(env)
+    step(env, 0.)
+    assert not env._pedals.pillars.zone.any() and not env._pedals.pillars.hit.any()
 
 
 def test_cc_braking_only_near_pillars_and_no_command_change():
@@ -639,7 +722,7 @@ def test_ch_pelvis_faces_down_while_torso_turns_independently():
 
 def test_ch_keeps_c3_rewards_and_samples_pose_after_impact():
     env, base = make_c2(0, variant="ch"), make_c2(2, True)
-    env._robot.data.body_pos_w.torch[:, 2:, :] = torch.tensor([[0.02, 0., -0.58], [-0.06, 0., -0.58]])
+    env._robot.data.body_pos_w.torch[:, env._hip_pitch_body_ids] = torch.tensor([[0.02, 0., -0.58], [-0.06, 0., -0.58]])
     for sim in (env, base):
         sim._fallen.fill_(True)
         sim._pelvis_clearance.fill_(0.22)

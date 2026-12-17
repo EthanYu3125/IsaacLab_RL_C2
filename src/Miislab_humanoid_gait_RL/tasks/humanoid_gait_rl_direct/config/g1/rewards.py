@@ -124,8 +124,16 @@ class RewardsCfg:
 
     # 共用 C.1 的 PPO、速度、觀測與動作。0 保留 C.1，1 練蹲起，2 混入倒地，3 加入推擠。
     c2_stage = 0
-    # cc 至 ch 各自載入 C.2.2 平衡優先設定。base 保留原有 CLI 設定。
+    # d0 至 d7 都用 C.2.2 平衡優先設定。base 保留原有 CLI 設定。
     c_variant = "base"
+    # D7 從 D6 的 agent_2400.pt 續訓。只調柱旁速度追蹤，不改觀測中的速度提示。
+    d7_zone_m = 0.85  # 骨盆至最近柱體外框的水平距離。看 d7_zone_mps 及全程完賽時間。
+    d7_target_mps = 0.50  # 柱旁速度追蹤上限，保留更低的彎道或偏航目標。
+    d7_pillar_hit = -0.50  # 疑似撞柱時扣一次，觀察 d7_hit_rate、d7_hits_per_run。
+    d7_min_force_n = 10.0  # 同一部位須出現水平法向力，排除單純落腳。
+    d7_release_s = 0.20  # 同柱連續無接觸達此時間才可再計，避免摩擦時逐幀扣分。
+    d7_torso_radius_m = 0.22  # G1 軀幹碰撞外框中心至柱體的容許距離。
+    d7_foot_radius_m = 0.14  # 腳底碰撞外框較小，避免路面或牆面接觸被誤計。
     # C.c 僅調整柱林區域的訓練回饋，保留觀測中的比賽速度提示。
     cc_brake_start_m = 2.0  # 骨盆至最近柱體外框距離，開始逐步降低獎勵目標。
     cc_brake_full_m = 0.8  # 進入短距掃描範圍時，應已減至目標速度。
@@ -276,15 +284,26 @@ def startup_failed(height, up):
     return (height < 0.45) | (up < 0.5)
 
 
+D_VARIANTS = {"d0": "base", "d1": "cc", "d2": "cd", "d3": "ce", "d4": "cf", "d5": "cg", "d6": "ch", "d7": "d7"}
+PRONE_VARIANTS = ("ch", "d7")
+
+
 def configure_c2(cfg):
     """Resolve the selected curriculum after CLI overrides, before world creation."""
-    if cfg.c_variant not in ("base", "cc", "cd", "ce", "cf", "cg", "ch"):
-        raise ValueError("c_variant must be base, cc, cd, ce, cf, cg or ch")
-    if cfg.c_variant != "base":
+    selected = cfg.c_variant.lower()
+    if selected not in D_VARIANTS and selected not in D_VARIANTS.values():
+        raise ValueError("Select d0 through d7, base, or a legacy cc through ch variant")
+    cfg.c_variant = D_VARIANTS.get(selected, selected)
+    if selected != "base":
         if cfg.c2_stage not in (0, 2):
-            raise ValueError("C.c through C.h require the C.2.2 baseline without pushes")
+            raise ValueError("D variants require the C.2.2 baseline without pushes")
         cfg.c2_stage = 2
         cfg.c2_balance_first = True
+    if cfg.c_variant == "d7" and not (
+        0 < cfg.d7_target_mps <= cfg.level3_speed_cap and cfg.d7_min_force_n > 0 and cfg.d7_release_s > 0
+        and 0 < cfg.d7_foot_radius_m < cfg.d7_torso_radius_m < cfg.d7_zone_m and cfg.d7_pillar_hit <= 0
+    ):
+        raise ValueError("Invalid D7 pillar contact or speed settings")
     if cfg.c_variant == "cc" and not (0 < cfg.cc_clearance_m <= cfg.cc_brake_full_m < cfg.cc_brake_start_m
                                       and 0 < cfg.cc_target_mps <= cfg.level3_speed_cap):
         raise ValueError("Invalid C.c braking distances or target speed")
@@ -299,7 +318,7 @@ def configure_c2(cfg):
     if cfg.c_variant == "cg" and not (0 <= cfg.cg_start_height < cfg.c2_stand_height
                                       and 0 <= cfg.cg_start_up < cfg.c2_dynamic_up):
         raise ValueError("Invalid C.g height or upright range")
-    if cfg.c_variant == "ch" and not (
+    if cfg.c_variant in PRONE_VARIANTS and not (
         0 < cfg.ch_drill_fraction <= cfg.c2_floor_share * (1 - cfg.c2_curl_share)
         and 0.5 < cfg.ch_side_share < 1 and 0 <= cfg.ch_front_deg < cfg.ch_twist_min_deg < cfg.ch_twist_max_deg < 150
         and 90 < cfg.ch_pitch_deg < 135 and 0 < cfg.ch_height_m < 0.45
@@ -538,6 +557,9 @@ def compute_rewards(
         target_xy[:, 0] *= torch.where(accelerate, cfg.speed_multiplier, 1.0)
         if braking:
             brake, local_limit, risk = pillar_braking(env, cfg, target_xy, cruise)
+        elif cfg.c_variant == "d7":
+            pillars = env._pedals.pillars
+            target_xy[:, 0] = torch.where(pillars.zone, target_xy[:, 0].clamp_max(cfg.d7_target_mps), target_xy[:, 0])
     lin_vel_error = torch.sum(torch.square(target_xy - vel_yaw[:, :2]), dim=1)
     yaw_rate_error = torch.square(commands[:, 2] - data.root_ang_vel_w.torch[:, 2])
 
@@ -720,6 +742,13 @@ def compute_rewards(
         level3_forward_speed = torch.minimum(speed.clamp_min(-1.0), ceiling) * valid * accelerate
         if cfg.c2_stage:
             level3_forward_speed = level3_forward_speed * gait
+        if cfg.c_variant == "d7":
+            variant_terms["d7_pillar_hit"] = pillars.hit.float() / env.step_dt
+            if metrics is not None:
+                zone = pillars.zone & valid & (gait > 0) & ~env._drill
+                metrics["d7_zone"] = zone.float()
+                metrics["d7_forward"] = speed.clamp_min(0) * zone
+                metrics["d7_hits"] = pillars.hit.float()
         if cfg.c_variant == "ce":
             landing = env._pedals.step_width
             width = landing.width
