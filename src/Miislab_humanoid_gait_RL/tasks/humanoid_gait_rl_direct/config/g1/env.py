@@ -19,9 +19,9 @@ from isaaclab.utils import index_fill_
 from isaaclab.utils.math import quat_apply, quat_apply_inverse, yaw_quat
 from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
 
-from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel, RaceTrack
+from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel
 
-from .race import RaceProgress, finish_vertices
+from .race import RaceProgress, build_race_track, finish_vertices
 from .rewards import (
     advance_turn, compute_rewards, heading_forward, level3_drill_mask, level3_fall_masks, level3_reset_mask, startup_failed,
 )
@@ -585,7 +585,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
     cfg: HumanoidGaitRlEnvCfg
 
     def __init__(self, cfg: HumanoidGaitRlEnvCfg, render_mode: str | None = None, **kwargs):
-        self.track = RaceTrack(cfg.race_level, cfg.track_width, cfg.sprint_length, cfg.oval_length)
+        self.track = build_race_track(cfg)
+        if self.track.level == RaceLevel.LEVEL3:
+            boundary = "solid walls" if cfg.level3_solid_walls else "original fences"
+            print(f"[LEVEL3] boundary={boundary} width={self.track.width:.2f} m")
         cfg.configure_race(self.track)
         super().__init__(cfg, render_mode, **kwargs)
 

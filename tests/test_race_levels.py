@@ -1,10 +1,12 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
 
 from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
-from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress, build_race_track
 
 
 @pytest.mark.parametrize(
@@ -75,3 +77,45 @@ def test_obstacles_and_friction_are_in_collision_asset():
         assert len(UsdGeom.Mesh(prim).GetPointsAttr().Get()) == 8
         bound, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial("physics")
         assert UsdPhysics.MaterialAPI(bound.GetPrim()).GetDynamicFrictionAttr().Get() == pytest.approx(friction)
+
+
+def test_level3_solid_walls_match_road_and_usd():
+    cfg = SimpleNamespace(race_level="LEVEL3", track_width=2.5, sprint_length=10, oval_length=50,
+                          level3_solid_walls=True)
+    track = build_race_track(cfg)
+    cfg.level3_solid_walls = False
+    original = build_race_track(cfg)
+    assert track.usd_path() != original.usd_path()
+    stage = Usd.Stage.Open(track.usd_path())
+    assert not any(p.GetName().startswith("Fence_") for p in stage.Traverse())
+    roads = [p for p in track.pieces if p.name.startswith("Surface_")]
+    assert len(roads) == 111
+    for side, inner in (("Left", [0, 1]), ("Right", [3, 2])):
+        walls = [p for p in track.pieces if p.name.startswith(f"Wall_{side}_")]
+        assert len(walls) == len(roads)
+        for wall, road, following in zip(walls, roads, walls[1:] + walls[:1], strict=True):
+            v = wall.vertices
+            assert wall.collision and wall.material == "fence"
+            np.testing.assert_array_equal(v[inner, :2], road.vertices[[3, 2] if side == "Left" else [0, 1], :2])
+            np.testing.assert_allclose(v[[1, 2, 5, 6]], following.vertices[[0, 3, 4, 7]], atol=1e-10)
+            np.testing.assert_allclose(v[:, 2], [1.30] * 4 + [0.0] * 4)
+            np.testing.assert_allclose(np.linalg.norm(v[[0, 1]] - v[[3, 2]], axis=1), 0.12)
+            prim = stage.GetPrimAtPath("/RaceTrack/" + wall.name)
+            assert prim.HasAPI(UsdPhysics.CollisionAPI)
+            assert UsdPhysics.MeshCollisionAPI(prim).GetApproximationAttr().Get() == "convexHull"
+            np.testing.assert_array_equal(UsdGeom.Mesh(prim).GetPointsAttr().Get(), v.astype(np.float32))
+    # Only the boundary changes. Everything else, including randomized terrain, must match.
+    before = [p for p in original.pieces if not p.name.startswith("Fence_")]
+    after = [p for p in track.pieces if not p.name.startswith("Wall_")]
+    for a, b in zip(before, after, strict=True):
+        assert (a.name, a.material, a.collision) == (b.name, b.material, b.collision)
+        np.testing.assert_array_equal(a.vertices, b.vertices)
+
+
+@pytest.mark.parametrize("level", list(RaceLevel))
+def test_original_fences_available_on_all_levels(level):
+    cfg = SimpleNamespace(race_level=level, track_width=2.5, sprint_length=10, oval_length=50,
+                          level3_solid_walls=level != RaceLevel.LEVEL3)
+    track = build_race_track(cfg)
+    assert any(p.name.startswith("Fence_") and p.collision for p in track.pieces)
+    assert track.usd_path() == RaceTrack(level).usd_path()

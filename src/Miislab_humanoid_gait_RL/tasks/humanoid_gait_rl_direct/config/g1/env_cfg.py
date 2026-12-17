@@ -129,6 +129,7 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
 
     race_level: RaceLevel = RaceLevel.LEVEL1
     track_width = 2.5
+    level3_solid_walls = True  # LEVEL3 兩側實牆。False 可用相同 checkpoint 回放原始柵欄。
     sprint_length = 10.0
     oval_length = 50.0
     # Zero selects a speed derived from the configured length and time budget.

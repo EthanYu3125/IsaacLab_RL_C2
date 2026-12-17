@@ -5,6 +5,40 @@ import math
 import numpy as np
 import torch
 
+from Miislab_humanoid_gait_RL.assets.race_track import Piece, RaceLevel, RaceTrack
+
+
+def build_race_track(cfg) -> RaceTrack:
+    """Build the shared geometry before USD generation and the height-scan mesh."""
+    track = RaceTrack(cfg.race_level, cfg.track_width, cfg.sprint_length, cfg.oval_length)
+    if track.level != RaceLevel.LEVEL3 or not cfg.level3_solid_walls:
+        return track
+
+    # Use the road cross-sections verbatim so adjacent convex walls meet even
+    # around bends and the start seam. Extend outwards to preserve lane width.
+    thickness = 0.12
+    top = 1.30  # Measured from the wall base at track-local z = 0.
+    pieces = []
+    for part in track.pieces:
+        if part.name.startswith("Fence_"):
+            continue
+        pieces.append(part)
+        if not part.name.startswith("Surface_"):
+            continue
+        right = part.vertices[[0, 1], :2]
+        left = part.vertices[[3, 2], :2]
+        offset = (left - right) * (thickness / track.width)
+        for side, lo, hi in (("Right", right - offset, right), ("Left", left, left + offset)):
+            xy = np.vstack((lo, hi[::-1]))
+            vertices = np.empty((8, 3))
+            vertices[:4, :2] = vertices[4:, :2] = xy
+            vertices[:4, 2] = top
+            vertices[4:, 2] = 0.0
+            pieces.append(Piece(f"Wall_{side}_{part.name}", vertices, "fence"))
+    # RaceTrack.pieces is cached per instance. Both consumers read this same list.
+    track.pieces[:] = pieces
+    return track
+
 
 def steering_scale(error):
     """Keep a crawl command while turning, including when facing backward."""
