@@ -59,7 +59,7 @@ LEVEL3 全賽道都會計算 `overspeed_l2`。沿賽道速度比前進命令快�
 
 `feet_toe_first_l2` 在支撐開始後 0.10 秒內，腳掌前後方向相對接觸面傾斜超過 12° 時，每策略步扣 3 分。腳尖或腳跟先著地皆適用，雙腳同時觸發也只扣一次。膝蓋碰地每策略步扣 1 分。骨盆相對支撐腳踝越高、軀幹越直，直立獎勵越高。
 
-PPO 每次更新使用 24 步 rollout、2 個 epoch 和 4 個 mini-batch，初始學習率為 `1e-6`。預設每 512 個環境步存一次 checkpoint。透過 `--checkpoint` 續訓時凍結共享的三層網路和探索標準差，可用 `agent.agent.freeze_shared_on_resume=false` 恢復全網路更新。使用含 optimizer 的 checkpoint 時會載入已儲存的 Adam 狀態。
+PPO 每次更新使用 24 步 rollout、3 個 epoch 和 4 個 mini-batch。初始學習率為 `3e-6`，KL 排程的學習率上限為 `1e-5`，PPO ratio clip 為 `0.10`。預設每 512 個環境步存一次 checkpoint。透過 `--checkpoint` 續訓時，預設更新整個網路與探索標準差，可用 `agent.agent.freeze_shared_on_resume=true` 凍結共享的三層網路與探索標準差。使用含 optimizer 的 checkpoint 時會載入已儲存的 Adam 狀態。
 
 TensorBoard 的 `Metrics/policy_action_drift` 記錄固定起跑觀測下的平均動作 RMS 漂移，單位為 action 值。`Metrics/approx_kl` 記錄 PPO 傳給學習率排程器的 approximate KL。`Metrics/ankle_target_abs_mean` 的單位為 rad。跌倒、越界、停滯和數值異常的重設次數各自累加到同一紀錄區間，重疊時依數值異常、越界、跌倒、停滯的順序歸類。
 

@@ -119,16 +119,21 @@ def test_isolate_invalid_worlds_before_accumulating_rewards(monkeypatch):
     assert env._episode_sums["dense"][11].item() == 1.0
 
 
-def make_gait_runner(tmp_path, monkeypatch):
+def make_gait_runner(tmp_path, monkeypatch, *, freeze_shared_on_resume=None):
     class Task:
         pass
 
     monkeypatch.setattr(Runner, "_component", Runner._component)
     finite_ppo.install_gait_ppo(Task)
     cfg = Runner.load_cfg_from_yaml(str(Path(finite_ppo.__file__).parent / "agents/skrl_ppo_cfg.yaml"))
-    assert cfg["agent"]["learning_epochs"] == 2
-    assert cfg["agent"]["learning_rate"] == 1e-6
+    assert cfg["agent"]["learning_epochs"] == 3
+    assert cfg["agent"]["learning_rate"] == 3e-6
     assert cfg["agent"]["entropy_loss_scale"] == 0.0
+    assert cfg["agent"]["ratio_clip"] == 0.1
+    assert cfg["agent"]["learning_rate_scheduler_kwargs"]["max_lr"] == 1e-5
+    assert not cfg["agent"]["freeze_shared_on_resume"]
+    if freeze_shared_on_resume is not None:
+        cfg["agent"]["freeze_shared_on_resume"] = freeze_shared_on_resume
     cfg["agent"].update(rollouts=2, mini_batches=1, learning_epochs=1)
     cfg["agent"]["experiment"].update(directory=str(tmp_path), write_interval=2, checkpoint_interval=0)
     cfg["trainer"]["close_environment_at_exit"] = False
@@ -207,8 +212,9 @@ def test_runner_excludes_bad_samples_and_blocks_nan_gradients(tmp_path, monkeypa
     agent.writer.close()
 
 
-def test_gait_resume_freezes_shared_weights_and_keeps_checkpoint_compatible(tmp_path, monkeypatch):
-    runner = make_gait_runner(tmp_path, monkeypatch)
+@pytest.mark.parametrize("freeze_shared", [True, False])
+def test_gait_resume_respects_freeze_setting_and_keeps_checkpoint_compatible(tmp_path, monkeypatch, freeze_shared):
+    runner = make_gait_runner(tmp_path, monkeypatch, freeze_shared_on_resume=freeze_shared)
     agent = runner.agent
     assert all(param.requires_grad for param in agent.policy.parameters())
     assert [layer.out_features for layer in agent.policy.net_container if isinstance(layer, torch.nn.Linear)] == [
@@ -228,7 +234,7 @@ def test_gait_resume_freezes_shared_weights_and_keeps_checkpoint_compatible(tmp_
     agent.training = True
     agent.invalid_worlds.fill_(True)
     agent.update(timestep=0, timesteps=2)
-    assert not agent.policy.log_std_parameter.requires_grad
+    assert agent.policy.log_std_parameter.requires_grad is (not freeze_shared)
     for step in range(2):
         with torch.no_grad():
             actions, outputs = agent.act(obs, None, timestep=step, timesteps=2)
@@ -259,7 +265,7 @@ def test_gait_resume_freezes_shared_weights_and_keeps_checkpoint_compatible(tmp_
         )
     agent.update(timestep=1, timesteps=2)
     for name, param in agent.policy.named_parameters():
-        frozen = name.startswith("net_container.") or name == "log_std_parameter"
+        frozen = freeze_shared and (name.startswith("net_container.") or name == "log_std_parameter")
         assert param.requires_grad is not frozen
         assert torch.equal(param, before[name]) is frozen
     assert len(agent.optimizer.param_groups[0]["params"]) == len(before)
