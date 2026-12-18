@@ -56,3 +56,24 @@ def test_c1_training_defaults():
     assert ppo["agent"]["experiment"]["write_interval"] == C1Training.write_interval
     for name in ("policy", "value"):
         assert ppo["models"][name]["network"][0]["layers"] == [512, 256, 128]
+
+
+def test_level4_runtime_settings():
+    from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel
+    from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env_cfg import c1_env_cfg
+    from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import build_race_track
+    from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import (
+        level3_drill_mask, level3_reset_mask,
+    )
+
+    cfg = c1_env_cfg()
+    cfg.race_level = RaceLevel.LEVEL4
+    cfg.rewards.c_variant = "d0"
+    cfg.configure_race(build_race_track(cfg))
+    assert cfg.forward_speed == 1.0 and cfg.track_width == 3.5 and cfg.episode_length_s == 140.0
+    assert not cfg.rewards.level3_reset_on_fall and cfg.rewards.level3_gait_fraction == 0
+    for count in (1, 512):
+        assert not level3_reset_mask(count, "cpu", cfg.rewards).any()
+    assert not level3_drill_mask(1, "cpu", cfg.rewards).any()
+    assert level3_drill_mask(512, "cpu", cfg.rewards).sum() == 128
+    assert level3_reset_mask(512, "cpu", c1_env_cfg().rewards).sum() == 307

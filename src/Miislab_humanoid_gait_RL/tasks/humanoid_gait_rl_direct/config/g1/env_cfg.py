@@ -34,7 +34,7 @@ from isaaclab_tasks.utils import PresetCfg
 from isaaclab_assets import G1_MINIMAL_CFG
 
 from Miislab_humanoid_gait_RL.assets import MIISLAB_HUMANOID_GAIT_RL_ASSETS_DIR
-from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
+from Miislab_humanoid_gait_RL.assets.race_track import MIXED_LEVELS, RaceLevel, RaceTrack
 
 from .rewards import C1Training, RewardsCfg, configure_c2
 
@@ -140,8 +140,14 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
 
     def configure_race(self, track: RaceTrack):
         """Apply the final CLI overrides before the scene is constructed."""
-        self.episode_length_s = 140.0 if track.level == RaceLevel.LEVEL3 else track.timeout
-        if track.level == RaceLevel.LEVEL3:
+        self.episode_length_s = 140.0 if track.level in MIXED_LEVELS else track.timeout
+        if track.level == RaceLevel.LEVEL4:
+            self.track_width = track.width
+            self.forward_speed = C1Training.forward_speed
+            self.rewards.level3_reset_on_fall = False
+            # The LEVEL3 gait cohort also resets on falls, even with the global switch off.
+            self.rewards.level3_gait_fraction = 0.0
+        if track.level in MIXED_LEVELS:
             configure_c2(self.rewards)
             self.rewards.pedal_b2 = self.rewards.level3_pedal_b2
         self.scene.env_spacing = track.spacing

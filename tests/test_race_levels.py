@@ -11,7 +11,8 @@ from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race impor
 
 @pytest.mark.parametrize(
     ("level", "length", "timeout"),
-    [(RaceLevel.LEVEL1, 12.0, 10), (RaceLevel.LEVEL2, 63.0, 25), (RaceLevel.LEVEL3, 110.655, 40)],
+    [(RaceLevel.LEVEL1, 12.0, 10), (RaceLevel.LEVEL2, 63.0, 25), (RaceLevel.LEVEL3, 110.655, 40),
+     (RaceLevel.LEVEL4, 110.655, 140)],
 )
 def test_track_geometry_and_speed_budget(level, length, timeout):
     track = RaceTrack(level, sprint_length=12, oval_length=63)
@@ -45,7 +46,7 @@ def test_sprint_steering_and_speed_floor():
     assert cmd[5, 2] < 0 < cmd[6, 2]
 
 
-@pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3])
+@pytest.mark.parametrize("level", [RaceLevel.LEVEL2, RaceLevel.LEVEL3, RaceLevel.LEVEL4])
 def test_ordered_lap_and_independent_reset(level):
     track = RaceTrack(level)
     race = RaceProgress(track, 2, "cpu")
@@ -62,6 +63,29 @@ def test_ordered_lap_and_independent_reset(level):
     # Crossing the start stripe backwards or jumping to the last gate cannot finish.
     for s in (-0.1, -1.0, 0.1, track.length - 2.0, 0.1):
         assert not race.update(torch.tensor([track.frame(s)[0].tolist()] * 2)).any()
+
+
+def test_level4_huang_geometry_and_commands():
+    cfg = SimpleNamespace(race_level="LEVEL4", track_width=2.5, level3_solid_walls=True)
+    track = build_race_track(cfg)
+    assert track.width == 3.5 and len(track.pillar_starts) == 5
+    assert sum(p.name.startswith("Pillar_") for p in track.pieces) == 9
+    assert max(p.vertices[:, 2].max() for p in track.pieces if p.name.startswith("Stair_")) == pytest.approx(0.4855)
+    fences = [p for p in track.pieces if p.name.startswith("Fence_")]
+    assert len(fences) == 222 and all(p.collision and not p.visible for p in fences)
+    assert all(p.vertices[:, 2].max() == 0.91 for p in fences)
+    assert not any(p.collision for p in track.pieces if p.name.startswith(("FencePost_", "FenceRail_")))
+    stage = Usd.Stage.Open(track.usd_path())
+    for material, friction in (("mud", 0.5), ("dirt", 1.5)):
+        part = next(p for p in track.pieces if p.material == material and p.collision)
+        prim = stage.GetPrimAtPath("/RaceTrack/" + part.name)
+        bound, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial("physics")
+        assert UsdPhysics.MaterialAPI(bound.GetPrim()).GetDynamicFrictionAttr().Get() == pytest.approx(friction)
+    race = RaceProgress(track, 2, "cpu")
+    assert race.commands(torch.zeros(2, 2), torch.zeros(2))[:, 0].tolist() == [1., 1.]
+    assert race.speed.max() == 1.
+    rows = np.searchsorted(track.stations, track.pillar_starts + 0.16)
+    assert torch.allclose(race.speed[rows], torch.full((5,), 0.65))
 
 
 def test_obstacles_and_friction_are_in_collision_asset():

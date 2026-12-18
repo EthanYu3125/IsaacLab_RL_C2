@@ -101,6 +101,31 @@ def make_reward_env():
     return env
 
 
+def test_level4_fall_continues_until_timeout(monkeypatch):
+    from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1 import env as env_module
+
+    env = make_c2(0, variant="d0")
+    env.track.level = RaceLevel.LEVEL4
+    env.cfg.rewards.level3_gait_fraction = 0
+    env._reset_on_fall = level3_reset_mask(2, "cpu", env.cfg.rewards)
+    env._drill.zero_()
+    env._drill_kind = torch.full((2,), -1)
+    env._drill_steps = 400
+    env._finish_seconds = torch.zeros(2)
+    env._down_rays = torch.zeros(2, 1, 3)
+    env._track_mesh = None
+    env._robot.data.root_pos_w.torch[:, 2] = 0.25
+    env.race.update = lambda xy: torch.zeros(2, dtype=torch.bool)
+    monkeypatch.setattr(env_module, "raycast_mesh", lambda rays, *_: (torch.zeros_like(rays),))
+    env._pedals = PedalState(env)
+    env.episode_length_buf[:] = torch.tensor([500, env.max_episode_length])
+    failed, timeout = HumanoidGaitRlEnv._get_dones(env)
+    assert env._fallen.all() and not failed.any()
+    assert timeout.tolist() == [False, True]
+    step(env, 0)
+    assert compute_rewards(env, env.cfg.rewards)["fallen_time"].all()
+
+
 def test_single_drill_failure_and_repeat_guard():
     env = make_reward_env()
     env._drill = torch.tensor([False, True])

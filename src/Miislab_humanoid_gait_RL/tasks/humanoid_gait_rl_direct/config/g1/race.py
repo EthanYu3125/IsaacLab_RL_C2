@@ -10,6 +10,9 @@ from Miislab_humanoid_gait_RL.assets.race_track import Piece, RaceLevel, RaceTra
 
 def build_race_track(cfg) -> RaceTrack:
     """Build the shared geometry before USD generation and the height-scan mesh."""
+    if cfg.race_level == RaceLevel.LEVEL4:
+        # Keep Huang's 3.5 m lane and hidden fence colliders, independent of our LEVEL3 wall toggle.
+        return RaceTrack(RaceLevel.LEVEL4)
     track = RaceTrack(cfg.race_level, cfg.track_width, cfg.sprint_length, cfg.oval_length)
     if track.level != RaceLevel.LEVEL3 or not cfg.level3_solid_walls:
         return track
@@ -79,6 +82,11 @@ class RaceProgress:
         factor = np.ones_like(cap)
         if track.level.value == "LEVEL3":
             factor[(track.stations[:-1] > 0.275 * track.length) & (track.stations[:-1] < 0.32 * track.length)] = 0.65
+        elif track.level == RaceLevel.LEVEL4:
+            # Same reduction as LEVEL3, covering the full five-row forest on this course.
+            first, last = track.pillar_bounds
+            factor[(track.stations[:-1] >= first) & (track.stations[:-1] <= last)] = 0.65
+            speed = speed or 1.0
         cruise = track.length / (0.9 * track.timeout)
         for _ in range(120):
             if np.sum(self.ds / np.minimum(cruise * factor, cap)) <= 0.9 * track.timeout:

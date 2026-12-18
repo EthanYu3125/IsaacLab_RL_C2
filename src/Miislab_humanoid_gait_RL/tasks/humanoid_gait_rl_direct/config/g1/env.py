@@ -19,7 +19,7 @@ from isaaclab.utils import index_fill_
 from isaaclab.utils.math import quat_apply, quat_apply_inverse, yaw_quat
 from isaaclab.utils.warp import convert_to_warp_mesh, raycast_mesh
 
-from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel
+from Miislab_humanoid_gait_RL.assets.race_track import MIXED_LEVELS, RaceLevel, combine_piece_meshes
 
 from .race import RaceProgress, build_race_track, finish_vertices
 from .rewards import (
@@ -501,7 +501,7 @@ class PedalState:
         self.rise_times = None
         self.settled_pose = None
         self.pillars = None
-        if env.track.level == RaceLevel.LEVEL3 and cfg.c2_stage >= 2:
+        if env.track.level in MIXED_LEVELS and cfg.c2_stage >= 2:
             self.stability = RecoveryStability(env)
             if cfg.c_variant == "cd":
                 self.heading = RecoveryHeading(env)
@@ -744,7 +744,7 @@ class PedalState:
         support = forces.norm(dim=-1) > 10.0
         relative_vel = data.root_lin_vel_w.torch[:, None, :2] - data.body_lin_vel_w.torch[:, env._feet_body_ids, :2]
         vx = relative_vel[..., 0]
-        if env.track.level == RaceLevel.LEVEL3:
+        if env.track.level in MIXED_LEVELS:
             vx = heading_forward(relative_vel, data.heading_w.torch[:, None])
         drive = vx.clamp(0.0, 1.0) * support * (self.delta > 0) * (z < 0)
         self.push = drive.amax(1)
@@ -758,7 +758,7 @@ class PedalState:
         self.lift = torch.zeros_like(self.peak)
         self.stand_event = torch.zeros_like(self.down)
         self.resume_event = torch.zeros_like(self.down)
-        if env.track.level == RaceLevel.LEVEL3:
+        if env.track.level in MIXED_LEVELS:
             if self.pillars is not None:
                 # Use pre-impact gait so the strike that caused a fall is still counted.
                 self.pillars.update(env, self.gait_scale > 0)
@@ -831,11 +831,11 @@ def variant_metrics(sums, ids):
     return result
 
 
-def check_finite_batch(name, batch):
+def check_finite_batch(name, batch, level=RaceLevel.LEVEL3):
     """Never submit invalid actions to physics or invalid observations to PPO."""
     if not torch.isfinite(batch).all():
         indices = (~torch.isfinite(batch)).nonzero()[:8].tolist()
-        raise FloatingPointError(f"Non-finite LEVEL3 {name}: [env, component]={indices}")
+        raise FloatingPointError(f"Non-finite {level} {name}: [env, component]={indices}")
 
 
 def describe_pre_physics(env, ids):
@@ -892,7 +892,7 @@ def handle_invalid_reward(env, reward, weighted, metrics, invalid_mask=None):
     terms = [key for key, value in weighted.items() if not torch.isfinite(value[ids]).all()]
     starts = [DRILL_NAMES[k] if k >= 0 else "standing" for k in env._drill_kind[sample].tolist()]
     nonfinite = not torch.isfinite(reward[ids]).all()
-    reason = "Non-finite LEVEL3 reward" if nonfinite else "Unstable LEVEL3 motion"
+    reason = f"Non-finite {env.track.level} reward" if nonfinite else f"Unstable {env.track.level} motion"
     msg = (
         f"{reason}: step={env.common_step_counter} envs={sample.tolist()} invalid_count={ids.numel()} "
         f"episode_steps={env.episode_length_buf[sample].tolist()} starts={starts} "
@@ -925,7 +925,7 @@ def handle_invalid_reward(env, reward, weighted, metrics, invalid_mask=None):
     drills = int(drill.sum())
     recoveries = ids.numel() - drills
     group = "mixed" if drills and recoveries else ("drill" if drills else "recovery")
-    print(f"[LEVEL3] isolated {group} reset: {msg} drills={drills} recoveries={recoveries}", flush=True)
+    print(f"[{env.track.level}] isolated {group} reset: {msg} drills={drills} recoveries={recoveries}", flush=True)
     env._last_invalid_step[ids] = env.common_step_counter
     env._invalid_reset_count += drills
     env._invalid_recovery_count += recoveries
@@ -947,7 +947,7 @@ def handle_invalid_reward(env, reward, weighted, metrics, invalid_mask=None):
 
 
 class HumanoidGaitRlEnv(DirectRLEnv):
-    """Unitree G1 learning to follow commands on three race courses."""
+    """Unitree G1 learning to follow commands on the race courses."""
 
     cfg: HumanoidGaitRlEnvCfg
 
@@ -972,18 +972,21 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self.race = RaceProgress(self.track, self.num_envs, self.device, cfg.forward_speed)
         self._failed = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._finished = self._failed.clone()
-        if self.track.level == RaceLevel.LEVEL3:
+        if self.track.level in MIXED_LEVELS:
             self._fallen = self._failed.clone()
             self._finish_seconds = self._commands.new_zeros(self.num_envs)
             self._replay_times: list[float] = []
             self._reset_on_fall = level3_reset_mask(self.num_envs, self.device, cfg.rewards)
+            if self.track.level == RaceLevel.LEVEL4:
+                print(f"[LEVEL4] stage3.3_huang width={self.track.width:.2f} m cruise={cfg.forward_speed:.2f} m/s "
+                      f"fall_resets={int(self._reset_on_fall.sum())}/{self.num_envs} timeout={cfg.episode_length_s}s")
             self._drill = level3_drill_mask(self.num_envs, self.device, cfg.rewards)
             self._drill_steps = math.ceil(cfg.rewards.level3_drill_seconds / self.step_dt)
             self._drill_kind = torch.full((self.num_envs,), -1, device=self.device, dtype=torch.long)
             # Retain per-world history across episode resets, including early terminations.
             self._last_invalid_step = torch.full_like(self._drill_kind, -self._drill_steps - 1)
             self._invalid_batch_limit = invalid_batch_limit(self.num_envs, cfg.rewards)
-            print(f"[LEVEL3] invalid_window={self._drill_steps} simultaneous_limit={self._invalid_batch_limit} "
+            print(f"[{self.track.level}] invalid_window={self._drill_steps} simultaneous_limit={self._invalid_batch_limit} "
                   f"num_envs={self.num_envs} balance_first={cfg.rewards.c2_balance_first}")
             self._invalid_reset_count = 0
             self._invalid_recovery_count = 0
@@ -995,9 +998,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
             self._max_lateral = torch.zeros(self.num_envs, device=self.device)
             self._previous_finish_xy = torch.zeros(self.num_envs, len(self._finish_bodies), 2, device=self.device)
-        colliders = [p.vertices for p in self.track.pieces if p.collision]
-        faces = np.asarray(FACES)[None, :, :] + 8 * np.arange(len(colliders))[:, None, None]
-        self._track_mesh = convert_to_warp_mesh(np.concatenate(colliders), faces.reshape(-1, 3), self.device)
+        vertices, faces = combine_piece_meshes([p for p in self.track.pieces if p.collision])
+        self._track_mesh = convert_to_warp_mesh(vertices, faces, self.device)
         # joint groups used by the rewards
         self._leg_torque_joint_ids, _ = self._robot.find_joints([".*_hip_.*", ".*_knee_joint", ".*_ankle_.*"])
         self._leg_acc_joint_ids, _ = self._robot.find_joints([".*_hip_.*", ".*_knee_joint"])
@@ -1008,7 +1010,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         hip_id_by_name = dict(zip(matched_names, round_hip_ids, strict=True))
         self._round_hip_joint_ids = [hip_id_by_name[name] for name in round_hip_names]
         self._knees, _ = self._robot.find_joints([".*_knee_joint"])
-        if self.track.level == RaceLevel.LEVEL3 and cfg.rewards.c2_stage:
+        if self.track.level in MIXED_LEVELS and cfg.rewards.c2_stage:
             self._ankle_pitch_ids, _ = self._robot.find_joints([".*_ankle_pitch_joint"])
             self._mass_properties = g1_mass_properties(self._robot, self.device)
             weights = dict(cfg.rewards.c2_weights)
@@ -1065,7 +1067,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._hip_pitch_body_ids = [hip_ids[name.replace("ankle_roll", "hip_pitch")] for name in foot_names]
 
         if cfg.rewards.pedal_b2 and (not cfg.rewards.bicycle_training or self.track.level == RaceLevel.LEVEL2):
-            raise ValueError("B2 requires LEVEL1 or LEVEL3 and bicycle_training")
+            raise ValueError("B2 requires LEVEL1, LEVEL3 or LEVEL4 and bicycle_training")
         if cfg.rewards.recovery_training and (not cfg.rewards.bicycle_training or self.track.level != RaceLevel.LEVEL2):
             raise ValueError("Recovery practice requires LEVEL2 and bicycle_training")
         if not 0.0 <= cfg.rewards.fallen_fraction <= 1.0:
@@ -1086,8 +1088,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._commands[:] = self.race.commands(self._position(), self._robot.data.heading_w.torch)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
-        if self.track.level == RaceLevel.LEVEL3:
-            check_finite_batch("actions", actions)
+        if self.track.level in MIXED_LEVELS:
+            check_finite_batch("actions", actions, self.track.level)
             cfg = self.cfg.rewards
             if cfg.c2_stage == 3 and self.num_envs > 1:
                 interval = math.ceil(cfg.c2_push_interval_s / self.step_dt)
@@ -1103,7 +1105,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                     self._robot.write_root_velocity_to_sim_index(root_velocity=velocity, env_ids=ids)
         self._actions = actions.clone()
         self._processed_actions = self.cfg.action_scale * self._actions + self._robot.data.default_joint_pos.torch
-        if self.track.level == RaceLevel.LEVEL3:
+        if self.track.level in MIXED_LEVELS:
             # Snapshot simulator views before stepping. Keep on device until a failure needs inspection.
             data = self._robot.data
             self._control_history.append(torch.cat((
@@ -1141,8 +1143,8 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             ),
             dim=-1,
         )
-        if self.track.level == RaceLevel.LEVEL3:
-            check_finite_batch("observations", obs)
+        if self.track.level in MIXED_LEVELS:
+            check_finite_batch("observations", obs, self.track.level)
         return {"policy": obs}
 
     def _log_height_scan(self, step, rays, surface_rise, height_scan):
@@ -1184,7 +1186,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             reward += terms[name]
 
         rejected = None
-        if self.track.level == RaceLevel.LEVEL3:
+        if self.track.level in MIXED_LEVELS:
             invalid = level3_invalid_steps(self, reward)
             if invalid.any():
                 rejected = handle_invalid_reward(self, reward, terms, metrics, invalid)
@@ -1212,7 +1214,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self.max_episode_length
-        if self.track.level == RaceLevel.LEVEL3:
+        if self.track.level in MIXED_LEVELS:
             # Sample the local surface under the pelvis without changing policy observations.
             time_out |= self._drill & (self.episode_length_buf >= self._drill_steps)
             data = self._robot.data
@@ -1229,7 +1231,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._finish_seconds[:] = torch.where(first, self.episode_length_buf * self.step_dt, self._finish_seconds)
             self._finished |= first
             if self.num_envs == 1 and first.item():
-                print(f"LEVEL3 first_finish_s={self._finish_seconds[0].item():.2f} peak_mps={self._peak_speed[0].item():.6f}")
+                print(f"{self.track.level} first_finish_s={self._finish_seconds[0].item():.2f} peak_mps={self._peak_speed[0].item():.6f}")
             return self._failed.clone(), time_out & ~self._failed
         if self.track.level == RaceLevel.LEVEL1:
             data = self._robot.data
@@ -1293,12 +1295,12 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         joint_pos = self._robot.data.default_joint_pos.torch[env_ids].clone()
         joint_vel = torch.zeros_like(joint_pos)
         self.race.reset(env_ids)
-        if self.track.level == RaceLevel.LEVEL3:
+        if self.track.level in MIXED_LEVELS:
             rows = self._drill[env_ids].nonzero().flatten()
             cfg = self.cfg.rewards
             kinds = sample_drill_kinds(env_ids[rows], self.num_envs, cfg, self._drill_kind[env_ids[rows]])
             if cfg.c2_stage >= 2 and self.common_step_counter == 0:
-                print(f"[LEVEL3] curl_envs={env_ids[rows[kinds == CURL]].tolist()}")
+                print(f"[{self.track.level}] curl_envs={env_ids[rows[kinds == CURL]].tolist()}")
                 if cfg.c_variant in PRONE_VARIANTS:
                     counts = [int((kinds == k).sum()) for k in (CH_LEFT, CH_RIGHT, CH_FRONT)]
                     print(f"[D6 drills] prone left/right/front={counts}")
@@ -1351,7 +1353,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                         summary.append(f"{name}={float(rate):.0f}")
                 if self.num_envs == 1 and count.item():
                     print("recovery " + " ".join(summary))
-            if self.track.level == RaceLevel.LEVEL3:
+            if self.track.level in MIXED_LEVELS:
                 # Keep short drills separate from natural falls and ordinary gait resets.
                 cohorts = [
                     ("recovery", ~self._reset_on_fall[env_ids] & ~self._drill[env_ids]
@@ -1430,7 +1432,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                           f"trial={int(self._pedals.recovery_trial[0])} stood={int(self._pedals.stood[0])} "
                           f"resumed={int(self._pedals.resumed[0])}{followup}")
             self._pedals.reset(env_ids)
-        if self.track.level == RaceLevel.LEVEL3 and self.cfg.rewards.c_variant != "base":
+        if self.track.level in MIXED_LEVELS and self.cfg.rewards.c_variant != "base":
             for group, mask in (("", ~self._drill[env_ids]), ("drill_", self._drill[env_ids])):
                 for key, value in variant_metrics(self._hip_metric_sums, env_ids[mask]).items():
                     extras[f"Metrics/{group}{key}"] = value
@@ -1451,7 +1453,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         extras["Episode_Termination/failed"] = self._failed[env_ids].sum()
         extras["Episode_Termination/finished"] = self._finished[env_ids].sum()
         self._failed[env_ids] = False
-        if self.track.level == RaceLevel.LEVEL3:
+        if self.track.level in MIXED_LEVELS:
             self._drill_kind[env_ids[rows]] = kinds
             extras["Metrics/invalid_drill_resets_total"] = self._finish_seconds.new_tensor(self._invalid_reset_count)
             if cfg.c2_stage >= 2:
@@ -1461,13 +1463,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             times = self._finish_seconds[env_ids]
             if self.num_envs == 1 and times.numel() and episode_steps[0] > 1 and not self._drill[0]:
                 self._replay_times.append(times.item())
-                print(f"LEVEL3 trial={len(self._replay_times)} finish_s={times.item():.2f} (0 = DNF)")
+                print(f"{self.track.level} trial={len(self._replay_times)} finish_s={times.item():.2f} (0 = DNF)")
                 if len(self._replay_times) == 20:
                     valid = [t for t in self._replay_times if t > 0]
                     mean = sum(valid) / len(valid) if valid else math.nan
                     best = min(valid, default=math.nan)
                     print(
-                        f"LEVEL3 finished={len(valid)}/20 mean_s={mean:.2f} best_s={best:.2f} "
+                        f"{self.track.level} finished={len(valid)}/20 mean_s={mean:.2f} best_s={best:.2f} "
                         f"under40={sum(t < 40 for t in valid)}/20 under30={sum(t < 30 for t in valid)}/20"
                     )
                     self._replay_times.clear()

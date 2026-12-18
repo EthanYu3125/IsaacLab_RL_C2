@@ -22,6 +22,8 @@ import torch
 from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_apply_inverse, yaw_quat
 
+from Miislab_humanoid_gait_RL.assets.race_track import MIXED_LEVELS
+
 if TYPE_CHECKING:
     from .env import HumanoidGaitRlEnv
 
@@ -445,11 +447,11 @@ def pedal_scores(env, cfg, metrics):
     alternating = opposite.clamp_min(0.0) * ratio.clamp(0.0, 1.0).mean(1)
     data = env._robot.data
     forward = data.root_lin_vel_w.torch[:, 0]
-    if env.track.level.name == "LEVEL3":
+    if env.track.level in MIXED_LEVELS:
         forward = heading_forward(data.root_lin_vel_w.torch, data.heading_w.torch)
     gate = (forward / env.race.speed[0].clamp_min(0.1)).clamp(0.0, 1.0)
     gate = gate * (-data.projected_gravity_b.torch[:, 2]).clamp(0.0, 1.0) * ~env._failed
-    if env.track.level.name == "LEVEL3":
+    if env.track.level in MIXED_LEVELS:
         gate = gate * ~env._fallen
         if cfg.c2_stage:
             gate = gate * state.gait_scale
@@ -483,7 +485,7 @@ def pedal_scores(env, cfg, metrics):
             metrics["pedal_pairs_per_s"] = state.paired.float() / env.step_dt
             metrics["pedal_rate_gap_hz"] = gap * cfg.pedal_hz
             metrics["pedal_switches_per_s"] = state.push_switch.float() / env.step_dt
-    if env.track.level.name == "LEVEL3":
+    if env.track.level in MIXED_LEVELS:
         bonuses["recovery_push"] = state.push_event.float() / env.step_dt
         bonuses["recovery_upright_progress"] = state.up_gain / env.step_dt
         bonuses["recovery_feet_under_base"] = state.foot_gain / env.step_dt
@@ -528,7 +530,7 @@ def pedal_scores(env, cfg, metrics):
         "pedal_motion": motion.mean(1) * gate,
         "pedal_alternate": alternating * gate,
         "pedal_reverse": (-ratio).clamp(0.0, 1.0).mean(1) * (
-            state.gait_scale if env.track.level.name == "LEVEL3" and cfg.c2_stage else ~state.down
+            state.gait_scale if env.track.level in MIXED_LEVELS and cfg.c2_stage else ~state.down
         ),
         "pedal_turn": turn_credit.mean(1) * gate / env.step_dt,
         "pedal_push": state.push * gate,
@@ -605,7 +607,7 @@ def compute_rewards(
 
     # velocity tracking: linear in the gravity-aligned (yaw) frame, yaw rate in world frame
     vel_yaw = quat_apply_inverse(yaw_quat(data.root_quat_w.torch), data.root_lin_vel_w.torch[:, :3])
-    level3 = env.track.level.name == "LEVEL3"
+    level3 = env.track.level in MIXED_LEVELS
     braking = level3 and cfg.c_variant == "cc" and env.race.pillar_bounds is not None
     variant_terms = {}
     target_xy = commands[:, :2]

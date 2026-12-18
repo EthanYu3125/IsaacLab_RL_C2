@@ -1,4 +1,19 @@
-# G1 LEVEL3｜D8、D9、D10 最後三組對照
+# G1 LEVEL4｜回放 stage3.3_huang 的 Level3 場地
+
+在目前的 G1 任務加上 `env.race_level=LEVEL4` 即可切換，省略時 C1 任務仍使用 Level3。以下以 D0 的 `best_agent.pt` 為例，比較其他模型只需更換 `--checkpoint`。
+
+```bash
+uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs 1 --visualizer newton_gl \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.race_level=LEVEL4 env.rewards.c_variant=d0
+```
+
+- 啟動時確認 `[LEVEL4]`、`cruise=1.00 m/s`、`fall_resets=0/1`、`timeout=140.0s`。訓練用 512 個環境時應顯示 `fall_resets=0/512`。以啟動訊息確認實際套用的設定。
+- 場地取自 `stage3.3_huang@9b87cb1`。寬 3.5 m，柱林共 5 排 9 根，柵欄有 0.91 m 高連續碰撞牆。保留來源的地形與摩擦。
+- 沿用本分支 Level3 單向導航、觀測、動作、起身與計時規則。直道巡航指令 1 m/s，柱林降至 0.65 m/s，彎道與偏航保留原減速。速度追蹤獎勵的倍率不會寫入指令。
+- 跌倒後繼續起身。單環境正常起跑，D0 訓練時 384 個正常起跑、128 個起身專練。正常回合限時 140 秒，專練限時 8 秒，數值失穩保護仍有效。回放成績與 Level3 分開統計。
+
+## LEVEL3｜D8、D9、D10 最後三組對照
 
 三案已完成訓練，接下來進行[固定模型回放](#選模與驗收)。先篩選合法完賽率達 70% 的模型，再選成功回合平均時間最短者。以下保留原訓練指令，三案各自從 D0 的 `best_agent.pt`（第 3,600 步）續訓 300 次更新（7,200 步），每 1,200 步存檔。沿用 seed 42、512 個環境、D0 專練分布、1.30 m 實牆、140 秒時限與 1 m/s 巡航提示。詳見[訓練結果](reward-training-log.md#d8-至-d10-訓練結果)和[權重](reward-reference.md)。
 
