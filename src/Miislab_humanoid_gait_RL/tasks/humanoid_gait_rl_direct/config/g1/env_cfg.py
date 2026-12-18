@@ -74,6 +74,7 @@ class HumanoidGaitRlSceneCfg(InteractiveSceneCfg):
     )
     race_track: AssetBaseCfg | None = None
     fence_contact: ContactSensorCfg | None = None
+    pillar_contact: ContactSensorCfg | None = None
     robot: ArticulationCfg = replace(G1_MINIMAL_CFG, prim_path="{ENV_REGEX_NS}/Robot")
     # 17 x 11 = 187 rays cast down from 20 m above the torso.
     # ``global_world_only`` keeps Newton rays from hitting the robot itself; other backends ignore it.
@@ -126,10 +127,10 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
     action_scale = 0.5
 
     race_level: RaceLevel = RaceLevel.LEVEL1
-    track_width = 2.5
+    track_width: float | None = None
     sprint_length = 10.0
     oval_length = 50.0
-    # Zero selects a speed derived from the configured length and time budget.
+    # For Levels 1 and 2, zero selects a speed derived from the length and time budget.
     forward_speed = 0.0
     torso_contact_threshold = 1.0
     rewards: RewardsCfg = RewardsCfg()
@@ -168,3 +169,9 @@ class HumanoidGaitRlEnvCfg(DirectRLEnvCfg):
             filter_shape_prim_expr=["{ENV_REGEX_NS}/RaceTrack/Fence_.*"],
             history_length=self.scene.contact_forces.history_length,
         )
+        if track.level == RaceLevel.LEVEL3:
+            self.scene.pillar_contact = ContactSensorCfg(
+                prim_path="{ENV_REGEX_NS}/Robot/.*",
+                filter_shape_prim_expr=["{ENV_REGEX_NS}/RaceTrack/Pillar_.*"],
+                history_length=self.scene.contact_forces.history_length,
+            )

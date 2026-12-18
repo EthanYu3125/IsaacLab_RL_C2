@@ -6,9 +6,9 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
-import numpy as np
 import torch
 import warp as wp
 
@@ -17,10 +17,11 @@ from isaaclab.utils import index_fill_
 from isaaclab.utils.math import quat_apply
 from isaaclab.utils.warp import convert_to_warp_mesh
 
-from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel, RaceTrack
+from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack, combine_piece_meshes
 
 from .height_scan import compute_track_heights
 from .race import RaceProgress, finish_vertices
+from .race_geometry import Level3Geometry
 from .rewards import compute_rewards, velocity_command_errors
 from .touchdown import AlternatingTouchdowns
 
@@ -61,9 +62,15 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         if self.track.level == RaceLevel.LEVEL1:
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
             self._previous_finish_xy = torch.zeros(self.num_envs, len(self._finish_bodies), 2, device=self.device)
-        colliders = [p.vertices for p in self.track.pieces if p.collision]
-        faces = np.asarray(FACES)[None, :, :] + 8 * np.arange(len(colliders))[:, None, None]
-        self._track_mesh = convert_to_warp_mesh(np.concatenate(colliders), faces.reshape(-1, 3), self.device)
+        elif self.track.level == RaceLevel.LEVEL3:
+            self._level3_geometry = Level3Geometry(self._robot, self.track, self._torso_body_id, self.device)
+            self._failure_steps = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
+            self._failure_limit_steps = math.ceil(1.0 / self.step_dt)
+            self._pillar_contact_active = self._failed.clone()
+            self._new_obstacle_collision = self._failed.clone()
+            self._pillar_torso_sensor_ids, _ = self.scene["pillar_contact"].find_sensors("torso_link")
+        vertices, faces = combine_piece_meshes([p for p in self.track.pieces if p.collision])
+        self._track_mesh = convert_to_warp_mesh(vertices, faces, self.device)
         # joint groups used by the rewards
         self._leg_torque_joint_ids, _ = self._robot.find_joints([".*_hip_.*", ".*_knee_joint", ".*_ankle_.*"])
         self._leg_acc_joint_ids, _ = self._robot.find_joints([".*_hip_.*", ".*_knee_joint"])
@@ -82,10 +89,11 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._torso_joint_ids, _ = self._robot.find_joints(["torso_joint"])
 
         # bodies: contact sensor indices and the matching articulation body indices, feet ordered [left, right]
-        self._feet_sensor_ids, _ = self._contact_sensor.find_sensors(".*_ankle_roll_link")
+        feet = ["left_ankle_roll_link", "right_ankle_roll_link"]
+        self._feet_sensor_ids, _ = self._contact_sensor.find_sensors(feet, preserve_order=True)
         self._torso_sensor_ids, _ = self._contact_sensor.find_sensors("torso_link")
         self._fence_torso_sensor_ids, _ = self.scene["fence_contact"].find_sensors("torso_link")
-        self._feet_body_ids, _ = self._robot.find_bodies(".*_ankle_roll_link")
+        self._feet_body_ids, _ = self._robot.find_bodies(feet, preserve_order=True)
 
         # logging: per-episode sum of each reward term, created the first time a term is seen
         self._episode_sums: dict[str, torch.Tensor] = {}
@@ -172,21 +180,39 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         contact = self._contact_sensor.data
         torso = contact.net_normal_forces_w_history.torch[:, :, self._torso_sensor_ids]
         fence = self.scene["fence_contact"].data.normal_force_matrix_w_history.torch
-        # Remove rail forces before treating torso contact as a fall.
-        torso_fence = fence[:, :, self._fence_torso_sensor_ids].sum(dim=-2)
-        torso_contact = (torso - torso_fence).norm(dim=-1).flatten(1).amax(1) > self.cfg.torso_contact_threshold
+        # Obstacle contact can occur while upright, so subtract its force from the torso signal.
+        torso = torso - fence[:, :, self._fence_torso_sensor_ids].sum(dim=-2)
         fence_contact = fence[:, 0].ne(0).flatten(1).any(1)
+        level = self.track.level
+        level3 = level == RaceLevel.LEVEL3
+        new_fence_contact = fence_contact & ~self._fence_contact_active
+        if level3:
+            pillar = self.scene["pillar_contact"].data.normal_force_matrix_w_history.torch
+            torso = torso - pillar[:, :, self._pillar_torso_sensor_ids].sum(dim=-2)
+            pillar_contact = pillar[:, 0].ne(0).flatten(1).any(1)
+            new_pillar_contact = pillar_contact & ~self._pillar_contact_active
+            self._new_obstacle_collision.copy_(new_fence_contact | new_pillar_contact)
+            self._pillar_contact_active.copy_(pillar_contact)
+            outside, penetrated = self._level3_geometry.check(
+                data.body_pos_w.torch, data.body_quat_w.torch, self._terrain.env_origins
+            )
+        torso_contact = torso.norm(dim=-1).flatten(1).amax(1) > self.cfg.torso_contact_threshold
         tipped_over = data.projected_gravity_b.torch[:, 2] > -0.5
         fallen = torso_contact | tipped_over
-        failure = fallen | fence_contact
-        level = self.track.level
-        reset_on_failure = level in (RaceLevel.LEVEL1, RaceLevel.LEVEL2)
-        fall_penalty = fallen if reset_on_failure else fallen & ~self._failure_active
-        self._failed[:] = fall_penalty | (fence_contact & ~self._fence_contact_active)
+        if level3:
+            fallen |= penetrated
+            invalid_traversal = fallen | outside
+            self._failure_steps.copy_(torch.where(invalid_traversal, self._failure_steps + 1, 0))
+            reset_for_failure = self._failure_steps >= self._failure_limit_steps
+            self._failed.copy_(fallen & ~self._failure_active)
+            failure = invalid_traversal | fence_contact | pillar_contact
+        else:
+            reset_for_failure = fallen
+            self._failed.copy_(fallen | new_fence_contact)
+            failure = fallen | fence_contact
         self._failure_active.copy_(fallen)
         self._fence_contact_active.copy_(fence_contact)
         position = self._position()
-        planar_velocity = data.root_lin_vel_w.torch[:, :2]
         if level == RaceLevel.LEVEL1:
             points = (
                 quat_apply(
@@ -206,14 +232,19 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             ).any(1)
             previous.copy_(points[..., :2])
             self.race.record_sprint_progress(position, failure)
-            forward_speed = planar_velocity[:, 0]
         else:
-            crossed = self.race.update(position, failure)
-            forward_speed = (planar_velocity * self.race.course_tangent).sum(dim=1)
+            crossed = self.race.update(position, failure, terrain_failed=invalid_traversal if level3 else None)
         foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
-        self._touchdowns.update(foot_forces_z, self.episode_length_buf, forward_speed, failure, self.cfg.rewards)
-        self._finished[:] = crossed & ~fallen if reset_on_failure else crossed
-        terminated = (self._finished | fallen) if reset_on_failure else self._finished
+        self._touchdowns.update(
+            foot_forces_z,
+            self.episode_length_buf,
+            data.body_pos_w.torch[:, self._feet_body_ids, :2],
+            failure,
+            self.cfg.rewards,
+            course_tangent=None if level == RaceLevel.LEVEL1 else self.race.course_tangent,
+        )
+        self._finished.copy_(crossed & ~(invalid_traversal if level3 else fallen))
+        terminated = self._finished | reset_for_failure
         truncated = time_out & ~terminated
         outcomes = getattr(self, "_play_outcomes", None)
         if outcomes is not None:
@@ -249,6 +280,10 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._touchdowns.reset(env_ids)
         if self.track.level == RaceLevel.LEVEL1:
             self._previous_finish_xy[env_ids] = 0.0
+        elif self.track.level == RaceLevel.LEVEL3:
+            self._failure_steps[env_ids] = 0
+            self._pillar_contact_active[env_ids] = False
+            self._new_obstacle_collision[env_ids] = False
 
         # logging
         extras = dict()

@@ -5,6 +5,10 @@ import math
 import numpy as np
 import torch
 
+PILLAR_APPROACH_M = 2.0
+LEVEL3_CRUISE_SPEED = 1.0
+PILLAR_SPEED = 0.6
+
 
 class RaceProgress:
     def __init__(self, track, count, device, speed=0.0):
@@ -12,70 +16,106 @@ class RaceProgress:
             raise ValueError("forward_speed must be finite and nonnegative")
         self.track = track
         self.closed = track.level.value != "LEVEL1"
+        self._level3 = track.level.value == "LEVEL3"
         self.center = torch.as_tensor(track.center[:-1].copy(), device=device, dtype=torch.float32)
-        self._xy_sign = None
-        if track.level.value == "LEVEL2":
-            # The oval is symmetric about local x=0. Keep a fixed direction per environment.
-            clockwise = torch.arange(count, device=device) >= (count + 1) // 2
-            self._xy_sign = self.center.new_ones((count, 2))
-            self._xy_sign[clockwise, 0] = -1.0
         self.ds = track.stations[1]
         self.previous = torch.zeros((count, 2), device=device)
         self.gate = torch.zeros(count, device=device, dtype=torch.long)
         self.farthest_progress = self.previous.new_zeros(count)
         self.forward_progress = torch.zeros_like(self.farthest_progress)
+        self.in_pillars = torch.zeros_like(self.gate, dtype=torch.bool)
         gates = np.linspace(0, track.length, max(4, math.ceil(track.length / 2)) + 1)[1:]
         frames = [track.frame(s) for s in gates]
-        self.gates = self.center.new_tensor(np.array([p for p, n in frames]))
-        self.normals = self.center.new_tensor(np.array([n for p, n in frames]))
+        self.gates = self.center.new_tensor(np.array([p for p, _ in frames]))
+        self.normals = self.center.new_tensor(np.array([n for _, n in frames]))
         self.tangents = torch.stack([self.normals[:, 1], -self.normals[:, 0]], dim=-1)
-        if self.closed:
-            gate_numbers = torch.arange(1, len(gates) + 1, device=device)
-            gate_end = gate_numbers * len(self.center) // len(gates)
-            offsets = torch.arange(-math.ceil(4 / self.ds), math.ceil(1 / self.ds) + 1, device=device)
-            # Keep unwrapped indices for distance before the start and across the lap seam.
-            self._nearby_segments = gate_end[:, None] + offsets
-            self._nearby_indices = self._nearby_segments % len(self.center)
-            self._segment_delta = self.center.roll(-1, dims=0) - self.center
-            length = self._segment_delta.norm(dim=1, keepdim=True).clamp_min(1e-8)
-            self._segment_tangent = self._segment_delta / length
-            self._segment_inverse_length = length.squeeze(1).reciprocal()
-            self._on_course = torch.ones(count, device=device, dtype=torch.bool)
-            self.course_tangent = self._segment_tangent[0].expand(count, -1).clone()
-            if self._xy_sign is not None:
-                self.course_tangent *= self._xy_sign
-        _, n = track.frame(0)
-        yaw = math.atan2(-n[0], n[1])
-        spawn_quat = self.center.new_tensor([0, 0, math.sin(yaw / 2), math.cos(yaw / 2)])
-        self.spawn_quat = spawn_quat.expand(count, -1)
-        if self._xy_sign is not None:
-            clockwise_yaw = math.pi - yaw
-            clockwise_quat = self.center.new_tensor([0, 0, math.sin(clockwise_yaw / 2), math.cos(clockwise_yaw / 2)])
-            self.spawn_quat = torch.where(self._xy_sign[:, :1] < 0, clockwise_quat, spawn_quat)
-        # Curvature caps leave margin under the yaw-rate limit. Scale straight speed
-        # until the ideal travel time leaves 10% of the episode for startup.
-        tangent = np.gradient(track.center, axis=0)
+        self.speed = self._speed_profile(speed)
+        _, normal = track.frame(0)
+        yaw = math.atan2(-normal[0], normal[1])
+        if not self.closed:
+            self.spawn_quat = self.center.new_tensor([0, 0, math.sin(yaw / 2), math.cos(yaw / 2)]).expand(count, -1)
+            return
+
+        # The first half (with one extra for odd counts) travels counterclockwise.
+        self._route = (torch.arange(count, device=device) >= (count + 1) // 2).long()
+        self._prepare_routes(gates)
+        clockwise_yaw = yaw + math.pi if self._level3 else math.pi - yaw
+        spawn_yaw = self.center.new_tensor([yaw, clockwise_yaw])[self._route]
+        self.spawn_quat = self.previous.new_zeros((count, 4))
+        self.spawn_quat[:, 2] = (spawn_yaw / 2).sin()
+        self.spawn_quat[:, 3] = (spawn_yaw / 2).cos()
+
+        if self._level3:
+            road_sections = [*track.raised_sections.values(), *track.surface_bends]
+            row_bounds = np.column_stack((track.pillar_starts, track.pillar_starts + track.pillar_depth))
+            bounds = np.vstack([road_sections, track.pillar_bounds, row_bounds])
+            self._ordinary_section_count = len(road_sections)
+            self._terrain_bounds = self.center.new_tensor(np.stack((bounds, track.length - bounds[:, ::-1])))
+            self._pillar_bounds = self._terrain_bounds[:, self._ordinary_section_count]
+            self._previous_station = self.previous.new_full((count,), torch.nan)
+            self._terrain_active = torch.zeros((count, len(bounds)), device=device, dtype=torch.bool)
+            self._terrain_paid = torch.zeros_like(self._terrain_active)
+            self.terrain_passes = torch.zeros_like(self.gate)
+            self.pillar_passed = torch.zeros_like(self.in_pillars)
+            self.pillar_rows_passed = torch.zeros_like(self.gate)
+
+    def _speed_profile(self, speed):
+        if self._level3:
+            low, high = self.track.pillar_bounds
+            stations = self.track.stations[:-1]
+            return self.center.new_tensor(
+                np.where((stations >= low) & (stations < high), PILLAR_SPEED, LEVEL3_CRUISE_SPEED)
+            )
+        # Preserve the LEVEL1 and LEVEL2 pace, independent of their episode timeouts.
+        tangent = np.gradient(self.track.center, axis=0)
         angle = np.unwrap(np.arctan2(tangent[:, 1], tangent[:, 0]))
         cap = 0.88 / np.maximum(np.abs(np.gradient(angle, self.ds))[:-1], 0.001)
-        factor = np.ones_like(cap)
-        if track.level.value == "LEVEL3":
-            factor[(track.stations[:-1] > 0.275 * track.length) & (track.stations[:-1] < 0.32 * track.length)] = 0.65
-        # Preserve the LEVEL1 and LEVEL2 pace when the episode timeout increases.
-        pace_time = {"LEVEL1": 10.0, "LEVEL2": 25.0}.get(track.level.value, track.timeout)
-        travel_budget = 0.9 * pace_time
-        cruise = track.length / travel_budget
+        travel_budget = 0.9 * (25.0 if self.closed else 10.0)
+        cruise = self.track.length / travel_budget
         for _ in range(120):
-            if np.sum(self.ds / np.minimum(cruise * factor, cap)) <= travel_budget:
+            if np.sum(self.ds / np.minimum(cruise, cap)) <= travel_budget:
                 break
             cruise *= 1.04
         if not self.closed:
             cruise *= 1.05
-        profile = np.minimum((speed or cruise) * factor, cap)
-        if track.level.value == "LEVEL2":
+        profile = np.minimum(speed or cruise, cap)
+        if self.closed:
             # The semicircles extend beyond the ends of the two straight sections.
-            on_bend = np.abs(track.center[:-1, 0]) > track.oval_radius
+            on_bend = np.abs(self.track.center[:-1, 0]) > self.track.oval_radius
             profile *= np.where(on_bend, 0.75, 1.25)
-        self.speed = self.center.new_tensor(profile)
+        return self.center.new_tensor(profile)
+
+    def _prepare_routes(self, gates):
+        if self._level3:
+            reverse = (-torch.arange(len(self.center), device=self.center.device)) % len(self.center)
+            clockwise_center = self.center[reverse]
+            frames = [self.track.frame(-s) for s in gates]
+            clockwise_gates = self.center.new_tensor(np.array([p for p, _ in frames]))
+            clockwise_normals = -self.center.new_tensor(np.array([n for _, n in frames]))
+            clockwise_tangents = torch.stack([clockwise_normals[:, 1], -clockwise_normals[:, 0]], dim=-1)
+        else:
+            mirror = self.center.new_tensor([-1.0, 1.0])
+            clockwise_center = self.center * mirror
+            clockwise_gates = self.gates * mirror
+            clockwise_normals = self.normals * mirror
+            clockwise_tangents = self.tangents * mirror
+
+        self._route_centers = torch.stack((self.center, clockwise_center))
+        self._route_gates = torch.stack((self.gates, clockwise_gates))
+        self._route_normals = torch.stack((self.normals, clockwise_normals))
+        self._route_tangents = torch.stack((self.tangents, clockwise_tangents))
+        gate_numbers = torch.arange(1, len(gates) + 1, device=self.center.device)
+        gate_end = gate_numbers * len(self.center) // len(gates)
+        offsets = torch.arange(-math.ceil(4 / self.ds), math.ceil(1 / self.ds) + 1, device=self.center.device)
+        # Keep unwrapped indices before the start and across the lap seam.
+        self._nearby_segments = gate_end[:, None] + offsets
+        self._nearby_indices = self._nearby_segments % len(self.center)
+        self._segment_delta = self._route_centers.roll(-1, dims=1) - self._route_centers
+        length = self._segment_delta.norm(dim=2, keepdim=True).clamp_min(1e-8)
+        self._segment_tangent = self._segment_delta / length
+        self._segment_inverse_length = length.squeeze(2).reciprocal()
+        self._on_course = torch.ones_like(self.gate, dtype=torch.bool)
+        self.course_tangent = self._segment_tangent[self._route, 0]
 
     def reset(self, ids):
         self.previous[ids] = 0
@@ -84,8 +124,15 @@ class RaceProgress:
         self.forward_progress[ids] = 0
         if self.closed:
             self._on_course[ids] = True
-            tangent = self._segment_tangent[0]
-            self.course_tangent[ids] = tangent if self._xy_sign is None else tangent * self._xy_sign[ids]
+            self.course_tangent[ids] = self._segment_tangent[self._route[ids], 0]
+        if self._level3:
+            self.in_pillars[ids] = False
+            self._previous_station[ids] = torch.nan
+            self._terrain_active[ids] = False
+            self._terrain_paid[ids] = False
+            self.terrain_passes[ids] = 0
+            self.pillar_passed[ids] = False
+            self.pillar_rows_passed[ids] = 0
 
     def _record_progress(self, station, eligible):
         station = torch.where(station.isfinite(), station.clamp(0.0, self.track.length), self.farthest_progress)
@@ -101,30 +148,49 @@ class RaceProgress:
         self._record_progress(x, inside & ~failed)
         self.previous.copy_(xy)
 
-    def _record_lap_progress(self, xy, failed):
-        indices = self._nearby_indices[self.gate]
-        offset = xy[:, None, :] - self.center[indices]
+    def _record_terrain_passes(self, station, valid):
+        entry, exit = self._terrain_bounds[self._route].unbind(dim=-1)
+        previous = self._previous_station[:, None]
+        current = station[:, None]
+        valid = valid[:, None]
+        in_section = (current >= entry) & (current < exit)
+        entered = (previous < entry) & in_section
+        exited = (previous < exit) & (current >= exit)
+        passed = valid & exited & self._terrain_active & ~self._terrain_paid
+        self._terrain_paid |= passed
+        self._terrain_active.copy_(valid & in_section & (entered | self._terrain_active) & ~self._terrain_paid)
+        self._previous_station.copy_(station)
+        self.terrain_passes.copy_(passed[:, : self._ordinary_section_count].sum(dim=1))
+        self.pillar_passed.copy_(passed[:, self._ordinary_section_count])
+        self.pillar_rows_passed.copy_(passed[:, self._ordinary_section_count + 1 :].sum(dim=1))
+
+    def _project_position(self, xy, segments):
+        indices = self._route[:, None], segments % len(self.center)
+        offset = xy[:, None, :] - self._route_centers[indices]
         tangent = self._segment_tangent[indices]
         fraction = ((offset * tangent).sum(dim=-1) * self._segment_inverse_length[indices]).clamp(0.0, 1.0)
-        distance_sq = (offset - fraction[..., None] * self._segment_delta[indices]).square().sum(dim=-1)
+        residual = offset - fraction[..., None] * self._segment_delta[indices]
+        distance_sq = residual.square().sum(dim=-1)
         closest = distance_sq.argmin(dim=1, keepdim=True)
-        segment = self._nearby_segments[self.gate].gather(1, closest).squeeze(1)
-        station = (segment + fraction.gather(1, closest).squeeze(1)) * self.ds
-        inside = distance_sq.gather(1, closest).squeeze(1) <= (self.track.width / 2) ** 2
+        selected_tangent = tangent.gather(1, closest[..., None].expand(-1, -1, 2)).squeeze(1)
+        selected_residual = residual.gather(1, closest[..., None].expand(-1, -1, 2)).squeeze(1)
+        station = (segments + fraction).gather(1, closest).squeeze(1) * self.ds
+        return station, selected_tangent, selected_residual, distance_sq.gather(1, closest).squeeze(1)
+
+    def _record_lap_progress(self, xy, failed, terrain_failed):
+        station, tangent, _, distance_sq = self._project_position(xy, self._nearby_segments[self.gate])
+        inside = distance_sq <= (self.track.width / 2) ** 2
         eligible = inside & self._on_course
+        if self._level3:
+            valid = eligible if terrain_failed is None else eligible & ~terrain_failed
+            self._record_terrain_passes(station, valid)
         if failed is not None:
             eligible &= ~failed
         self._record_progress(station, eligible)
         self._on_course.copy_(inside)
-        course_tangent = self._segment_tangent[segment % len(self.center)]
-        if self._xy_sign is not None:
-            course_tangent = course_tangent * self._xy_sign
-        self.course_tangent.copy_(course_tangent)
+        self.course_tangent.copy_(tangent)
 
     def commands(self, xy, yaw):
-        if self._xy_sign is not None:
-            xy = xy * self._xy_sign
-            yaw = torch.where(self._xy_sign[:, 0] < 0, math.pi - yaw, yaw)
         cmd = xy.new_zeros(len(xy), 3)
         if not self.closed:
             x, y = xy.unbind(dim=1)
@@ -132,34 +198,64 @@ class RaceProgress:
             target_yaw = torch.where(x < self.track.length, torch.atan2(-y, target_x - x), 0.0)
             speed = self.speed[0]
         else:
-            # Search only near the next ordered gate to avoid switching to an adjacent lane.
-            candidates = self._nearby_indices[self.gate]
-            i = (self.center[candidates] - xy[:, None, :]).square().sum(-1).argmin(1)
-            nearest = candidates.gather(1, i[:, None]).flatten()
-            delta = self.center[(nearest + round(1.5 / self.ds)) % len(self.center)] - xy
-            target_yaw = torch.atan2(delta[:, 1], delta[:, 0])
-            speed = self.speed[nearest]
+            candidates = self._nearby_segments[self.gate]
+            centers = self._route_centers[self._route[:, None], candidates % len(self.center)]
+            i = (centers - xy[:, None, :]).square().sum(-1).argmin(1)
+            nearest = candidates.gather(1, i[:, None]).squeeze(1)
+            lookahead = (nearest + round(1.5 / self.ds)) % len(self.center)
+            target = self._route_centers[self._route, lookahead]
+            if self._level3:
+                return self._level3_commands(xy, yaw, nearest, target)
+            delta_x, delta_y = (target - xy).unbind(dim=1)
+            target_yaw = torch.atan2(delta_y, delta_x)
+            speed = self.speed[nearest % len(self.center)]
         error = target_yaw - yaw
         error = torch.atan2(error.sin(), error.cos())
         cmd[:, 0] = speed * (error.abs() < 1.0)
-        if self._xy_sign is not None:
-            error = error * self._xy_sign[:, 0]
         cmd[:, 2] = (2 * error).clamp(-1, 1)
         return cmd
 
-    def update(self, xy, failed=None):
-        if self._xy_sign is not None:
-            xy = xy * self._xy_sign
-        point = self.gates[self.gate]
-        tangent = self.tangents[self.gate]
+    def _level3_commands(self, xy, yaw, nearest, target):
+        segments = torch.stack((nearest - 1, nearest), dim=1)
+        station, tangent, residual, _ = self._project_position(xy, segments)
+        station = station.remainder(self.track.length)
+        entry, exit = self._pillar_bounds[self._route].unbind(dim=1)
+        self.in_pillars.copy_((station >= entry) & (station < exit))
+        distance_to_entry = (entry - station).remainder(self.track.length)
+        ramp = (distance_to_entry / PILLAR_APPROACH_M).clamp_max(1.0)
+        speed = PILLAR_SPEED + (LEVEL3_CRUISE_SPEED - PILLAR_SPEED) * ramp
+
+        tangent_x, tangent_y = tangent.unbind(dim=1)
+        dx, dy = residual.unbind(dim=1)
+        lateral_error = tangent_y * dx - tangent_x * dy
+        look_x, look_y = (target - self._route_centers[self._route, nearest % len(self.center)]).unbind(dim=1)
+        target_yaw = torch.atan2(look_y + tangent_x * lateral_error, look_x - tangent_y * lateral_error)
+        error = target_yaw - yaw
+        lateral_projection = tangent_x * yaw.cos() + tangent_y * yaw.sin()
+        cmd = torch.stack(
+            (
+                speed,
+                (0.8 * lateral_error).clamp(-0.4, 0.4) * lateral_projection,
+                (2 * torch.atan2(error.sin(), error.cos())).clamp(-1.0, 1.0),
+            ),
+            dim=1,
+        )
+        cmd[:, 0].masked_fill_(self.in_pillars, PILLAR_SPEED)
+        cmd[:, 1:].masked_fill_(self.in_pillars[:, None], 0.0)
+        return cmd
+
+    def update(self, xy, failed=None, *, terrain_failed=None):
+        gate = self._route, self.gate
+        point = self._route_gates[gate]
+        tangent = self._route_tangents[gate]
         before = ((self.previous - point) * tangent).sum(1)
         after = ((xy - point) * tangent).sum(1)
         alpha = (-before / (after - before).clamp_min(1.0e-8)).clamp(0, 1)
         crossing = self.previous + alpha[:, None] * (xy - self.previous)
-        inside = ((crossing - point) * self.normals[self.gate]).sum(1).abs() <= self.track.width / 2
+        inside = ((crossing - point) * self._route_normals[gate]).sum(1).abs() <= self.track.width / 2
         passed = (before < 0) & (after >= 0) & inside
         done = passed & (self.gate == len(self.gates) - 1)
-        self._record_lap_progress(xy, failed)
+        self._record_lap_progress(xy, failed, terrain_failed)
         self.gate = (self.gate + passed.long()).clamp_max(len(self.gates) - 1)
         self.previous.copy_(xy)
         return done

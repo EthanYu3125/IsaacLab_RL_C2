@@ -14,7 +14,7 @@ from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race impor
 
 @pytest.mark.parametrize(
     ("level", "length", "timeout"),
-    [(RaceLevel.LEVEL1, 12.0, 15), (RaceLevel.LEVEL2, 63.0, 50), (RaceLevel.LEVEL3, 110.655, 40)],
+    [(RaceLevel.LEVEL1, 12.0, 15), (RaceLevel.LEVEL2, 63.0, 50), (RaceLevel.LEVEL3, 110.655, 240)],
 )
 def test_track_geometry_and_speed_budget(level, length, timeout):
     track = RaceTrack(level, sprint_length=12, oval_length=63)
@@ -23,6 +23,8 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
     race = RaceProgress(track, 2, "cpu")
     assert float((race.ds / race.speed).sum()) < timeout
     start_yaw = torch.tensor([0.0, math.pi]) if level == RaceLevel.LEVEL2 else torch.zeros(2)
+    if level == RaceLevel.LEVEL3:
+        start_yaw = 2 * torch.atan2(race.spawn_quat[:, 2], race.spawn_quat[:, 3])
     commands = race.commands(torch.zeros(2, 2), start_yaw)
     assert torch.all(commands[:, 0] > 0) and torch.all(commands[:, 1] == 0)
     if level == RaceLevel.LEVEL1:
@@ -35,11 +37,12 @@ def test_track_geometry_and_speed_budget(level, length, timeout):
         manual = RaceProgress(track, 2, "cpu", speed=0.8)
         torch.testing.assert_close(manual.commands(torch.zeros(2, 2), torch.zeros(2))[:, 0], torch.full((2,), 0.8))
         assert commands[:, 2].abs().sum() == 0
-    else:
+    elif level == RaceLevel.LEVEL2:
         assert race.commands(torch.zeros(2, 2), start_yaw + math.pi)[:, 0].sum() == 0
-        if level == RaceLevel.LEVEL2:
-            default_race = RaceProgress(RaceTrack(level), 1, "cpu")
-            assert default_race.speed[0].item() == pytest.approx(1.25 * 50.0 / (0.9 * 25.0))
+        default_race = RaceProgress(RaceTrack(level), 1, "cpu")
+        assert default_race.speed[0].item() == pytest.approx(1.25 * 50.0 / (0.9 * 25.0))
+    else:
+        torch.testing.assert_close(race.commands(torch.zeros(2, 2), start_yaw + math.pi)[:, 0], torch.ones(2))
 
 
 def test_play_mode_shows_all_environments_and_enables_outcome_report():
@@ -219,11 +222,133 @@ def test_obstacles_and_friction_are_in_collision_asset():
     stage = Usd.Stage.Open(track.usd_path())
     parts = {p.name.split("_")[0] for p in track.pieces if p.collision}
     assert {"Pillar", "Box", "Stair", "Rough", "Wave", "Hill", "Fence"} <= parts
-    assert sum(p.name.startswith("Pillar") for p in track.pieces) == 5
-    for material, friction in (("mud", 0.24), ("road", 1.0)):
+    assert sum(p.name.startswith("Pillar") for p in track.pieces) == 9
+    for material, friction in (("mud", 0.5), ("dirt", 1.5), ("road", 1.0)):
         part = next(p for p in track.pieces if p.material == material and p.collision)
         prim = stage.GetPrimAtPath("/RaceTrack/" + part.name)
         assert prim.HasAPI(UsdPhysics.CollisionAPI)
         assert len(UsdGeom.Mesh(prim).GetPointsAttr().Get()) == 8
         bound, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial("physics")
         assert UsdPhysics.MaterialAPI(bound.GetPrim()).GetDynamicFrictionAttr().Get() == pytest.approx(friction)
+
+
+def test_level3_fixed_width_terrain_and_continuous_fence():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    assert track.width == 3.5
+    points, faces = track.fence_footprint()
+    triangles = points[faces]
+    forward = triangles[:, 1] - triangles[:, 0]
+    lateral = triangles[:, 2] - triangles[:, 0]
+    assert (np.cross(forward, lateral)[:, 2] > 0).all()
+    edges = points.reshape(-1, 2, 3)
+    np.testing.assert_allclose(np.linalg.norm(edges[:, 1] - edges[:, 0], axis=1), 3.7502)
+    # The inner and outer boundary curves never cross themselves or each other.
+    starts = np.concatenate([side[:-1, :2] for side in edges.transpose(1, 0, 2)])
+    ends = np.concatenate([side[1:, :2] for side in edges.transpose(1, 0, 2)])
+
+    def side_of_segment(p):
+        direction = (ends - starts)[:, None, :]
+        offset = p[None, :, :] - starts[:, None, :]
+        return direction[..., 0] * offset[..., 1] - direction[..., 1] * offset[..., 0]
+
+    straddles = side_of_segment(starts) * side_of_segment(ends) < -1e-12
+    assert not (straddles & straddles.T).any()
+
+    np.testing.assert_allclose(np.diff(track.pillar_starts), 1.275)
+    assert track.pillar_bounds[1] <= track.surface_bends[1, 0] - 1.0 + 1e-8
+    assert tuple(map(len, track.pillar_rows)) == (2, 1, 3, 2, 1)
+    pieces = {part.name: part for part in track.pieces}
+    fences = [part for name, part in pieces.items() if name.startswith("Fence_")]
+    assert len(fences) == 2 * (len(track._panel_breaks) - 1)
+    assert all(part.collision and not part.visible and part.vertices[:, 2].max() == 0.91 for part in fences)
+    assert all(
+        not part.collision and part.visible
+        for name, part in pieces.items()
+        if name.startswith(("FencePost_", "FenceRail_"))
+    )
+
+    tops = {
+        name: sorted(
+            {
+                round(float(z), 6)
+                for key, part in pieces.items()
+                if key.startswith(name + "_")
+                for z in part.vertices[:4, 2]
+            }
+        )
+        for name in track.raised_sections
+    }
+    assert tops["Hill"][-1] == pytest.approx(0.342)
+    assert tops["Wave"][-1] == pytest.approx(0.217, abs=1e-3)
+    assert tops["Rough"] == pytest.approx([0.05875, 0.09625, 0.13375, 0.19])
+    assert tops["Stair"] == pytest.approx([0.151375, 0.26275, 0.374125, 0.4855])
+    assert tops["Box"] == pytest.approx([0.065, 0.14, 0.24])
+
+
+def sample_level3_at(race, travel, offset=0.0):
+    track = race.track
+    travel = np.asarray(travel)
+    race.gate[:] = torch.from_numpy(np.floor(travel / track.length * len(race.gates)).astype(np.int64))
+    world_stations = np.where(race._route.numpy() == 0, travel, -travel)
+    frames = [track.frame(station) for station in world_stations]
+    xy = torch.as_tensor(np.stack([point + offset * normal for point, normal in frames]), dtype=torch.float32)
+    yaw = torch.tensor([math.atan2(-normal[0], normal[1]) for _, normal in frames]) + race._route * math.pi
+    return xy, yaw
+
+
+def test_level3_pillar_entry_and_exit_switch_commands_in_both_directions():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 2, "cpu", speed=2.0)
+    entries, exits = race._pillar_bounds.numpy().T
+    for distance, speed, inside in ((2.1, 1.0, False), (1.0, 0.8, False), (-0.1, 0.6, True)):
+        xy, yaw = sample_level3_at(race, entries - distance, offset=0.2)
+        cmd = race.commands(xy, yaw)
+        torch.testing.assert_close(cmd[:, 0], torch.full((2,), speed), atol=1e-3, rtol=0)
+        assert race.in_pillars.tolist() == [inside, inside]
+        if inside:
+            assert not cmd[:, 1:].any()
+        else:
+            assert (cmd[:, 1].abs() > 0.1).all()
+    xy, yaw = sample_level3_at(race, exits + 0.2, offset=0.2)
+    cmd = race.commands(xy, yaw)
+    torch.testing.assert_close(cmd[:, 0], torch.ones(2))
+    assert (cmd[:, 1].abs() > 0.1).all()
+
+
+def test_level3_both_directions_credit_sections_and_complete_exactly_once():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 2, "cpu")
+    finishes = torch.zeros(2, dtype=torch.long)
+    payouts = torch.zeros(3, 2, dtype=torch.long)
+    for station in np.arange(0.0, track.length + 0.15, 0.05):
+        xy = torch.as_tensor(np.stack([track.frame(s)[0] for s in (station, -station)]), dtype=torch.float32)
+        finishes += race.update(xy)
+        payouts += torch.stack((race.terrain_passes, race.pillar_passed, race.pillar_rows_passed))
+    assert finishes.tolist() == [1, 1]
+    assert payouts.tolist() == [[7, 7], [1, 1], [5, 5]]
+    race.reset(torch.tensor([0]))
+    assert not race._terrain_paid[0].any()
+    assert race._terrain_paid[1].all()
+
+
+def test_level3_invalid_or_incomplete_traversal_cannot_earn_section_credit():
+    race = RaceProgress(RaceTrack(RaceLevel.LEVEL3), 1, "cpu")
+    entry, exit = race.track.raised_sections["Hill"]
+    for station, failed, paid in (
+        (entry + 0.2, False, 0),  # Starting inside does not count.
+        (exit + 0.2, False, 0),
+        (entry - 0.2, False, 0),
+        (entry + 0.2, False, 0),
+        ((entry + exit) / 2, True, 0),
+        (exit + 0.2, False, 0),
+        (entry - 0.2, False, 0),
+        (entry + 0.2, False, 0),
+        (exit - 0.2, False, 0),
+        (exit + 0.2, False, 1),
+        (entry - 0.2, False, 0),
+        (entry + 0.2, False, 0),
+        (exit + 0.2, False, 0),
+    ):
+        xy, _ = sample_level3_at(race, [station])
+        race.update(xy, terrain_failed=torch.tensor([failed]))
+        assert race.terrain_passes.item() == paid

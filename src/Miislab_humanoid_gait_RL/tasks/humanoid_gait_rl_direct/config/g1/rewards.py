@@ -36,6 +36,10 @@ class RewardsCfg:
     # ==================== TODO: EDIT BELOW (reward weights and parameters) ====================
     # weights: positive encourages the behavior, negative penalizes it, zero disables the term
     termination = -200.0
+    obstacle_collision = -15.0
+    terrain_pass_bonus = 40.0
+    pillar_pass_bonus = 80.0
+    pillar_row_pass_bonus = 20.0
     track_lin_vel_xy_exp = 5
     track_ang_vel_z_exp = 7.5
     ang_vel_xy_l2 = -0.5
@@ -47,28 +51,27 @@ class RewardsCfg:
     dof_acc_l2 = -1.25e-7
     action_rate_l2 = -0.01
     dof_pos_limits = -1.0
-    joint_deviation_hip = -0.1
-    joint_deviation_arms = -0.1
-    joint_deviation_fingers = -0.05
-    joint_deviation_torso = -0.1
+    joint_deviation_hip = -0.001
+    joint_deviation_arms = -0.001
+    joint_deviation_fingers = -0.0
+    joint_deviation_torso = -0.001
     feet_air_time = 0.25
     feet_slide = -0.1
 
     # Weights for progress per meter, event bonuses, and penalties per second.
     forward_progress = 6
-    finish_bonus = 100.0
+    finish_bonus = 1000.0
     both_feet_airborne = -0.1
     prolonged_double_support = -0.5
     double_support_grace_steps = 10
     standstill = -3.0
-    alternating_touchdown = 0.2
+    alternating_touchdown = 0.8
     swing_foot_forward = 0.1
     stance_foot_backward = 0.05
     swing_foot_forward_relative = 0.05
     swing_foot_speed_cap = 1.0  # m/s projected along the translation command
     relative_foot_speed_cap = 1.0  # m/s along the torso's forward axis
-    touchdown_min_forward_speed = 0.2  # m/s along the course
-    touchdown_min_interval_steps = 15  # Minimum number of policy steps between rewarded landings.
+    forward_progress_max_stride = 0.5  # m, same-foot stride cap for alternating_touchdown
     standstill_speed_threshold = 0.1  # m/s
     sprint_tracking_std_xy = 0.5  # m/s
     sprint_tracking_std_yaw = 0.5  # rad/s
@@ -106,6 +109,11 @@ def compute_rewards(
     lin_delta, yaw_delta = velocity_command_errors(env) if command_errors is None else command_errors
     lin_vel_error = lin_delta.square().sum(dim=1)
     yaw_rate_error = yaw_delta.square()
+    level3 = env.track.level == RaceLevel.LEVEL3
+    if level3:
+        in_pillars = env.race.in_pillars
+        lin_vel_error = torch.where(in_pillars, lin_delta[:, 0].square(), lin_vel_error)
+        yaw_rate_error = yaw_rate_error.masked_fill(in_pillars, 0.0)
     data = env._robot.data
     joint_pos = data.joint_pos.torch
     default_joint_pos = data.default_joint_pos.torch
@@ -168,6 +176,7 @@ def compute_rewards(
     corner_lean = (command_speed * commands[:, 2].abs() / 9.81).atan().clamp_max(cfg.torso_corner_lean_extra_max)
     lateral_excess = (torso_roll.abs() - cfg.torso_lateral_lean_free_angle - corner_lean) / math.radians(10.0)
     tracking_pose = (moving | (commands[:, 2].abs() > 0.1)) & ~env._failure_active
+    tracking_heading = tracking_pose & ~in_pillars if level3 else tracking_pose
 
     # feet: reward single-stance steps
     air_time = contact.current_air_time.torch[:, env._feet_sensor_ids]
@@ -191,7 +200,7 @@ def compute_rewards(
         "ang_vel_xy_l2": ang_vel_xy,
         "flat_orientation_l2": flat_orientation,
         "torso_backward_lean_l2": backward_lean,
-        "torso_heading_error_l2": torch.where(tracking_pose, heading_excess.clamp(0.0, 2.0).square(), 0.0),
+        "torso_heading_error_l2": torch.where(tracking_heading, heading_excess.clamp(0.0, 2.0).square(), 0.0),
         "torso_lateral_lean_l2": torch.where(tracking_pose, lateral_excess.clamp(0.0, 2.0).square(), 0.0),
         **common,
         "joint_deviation_hip": joint_deviation(env._hip_joint_ids),
@@ -201,6 +210,12 @@ def compute_rewards(
         "feet_air_time": feet_air_time,
         "feet_slide": feet_slide,
     }
+    if level3:
+        rewards["track_ang_vel_z_exp"] = rewards["track_ang_vel_z_exp"].masked_fill(in_pillars, 0.0)
+        rewards["obstacle_collision"] = env._new_obstacle_collision.float() / env.step_dt
+        rewards["terrain_pass_bonus"] = env.race.terrain_passes.float() / env.step_dt
+        rewards["pillar_pass_bonus"] = env.race.pillar_passed.float() / env.step_dt
+        rewards["pillar_row_pass_bonus"] = env.race.pillar_rows_passed.float() / env.step_dt
     tracking_error = lin_vel_error / cfg.sprint_tracking_std_xy**2 + yaw_rate_error / cfg.sprint_tracking_std_yaw**2
     match = (-tracking_error).exp().nan_to_num(nan=0.0)
     # Distance and finish are event amounts. Undo the aggregate time-step multiplier.
@@ -211,8 +226,15 @@ def compute_rewards(
     rewards["both_feet_airborne"] = (~support.any(dim=1)).float()
     support_steps = env._touchdowns.double_support_steps
     rewards["prolonged_double_support"] = (support_steps > cfg.double_support_grace_steps).float()
-    rewards["alternating_touchdown"] = env._touchdowns.awarded.float() / env.step_dt
-    planar_speed = torch.linalg.norm(data.root_lin_vel_w.torch[:, :2], dim=1)
+    planar_velocity = data.root_lin_vel_w.torch[:, :2]
+    forward_speed = (
+        planar_velocity[:, 0]
+        if env.track.level == RaceLevel.LEVEL1
+        else (planar_velocity * env.race.course_tangent).sum(dim=1)
+    )
+    stride = env._touchdowns.forward_step_length.clamp_max(cfg.forward_progress_max_stride)
+    rewards["alternating_touchdown"] = stride.masked_fill(~(forward_speed > 0.0), 0.0) / env.step_dt
+    planar_speed = torch.linalg.norm(planar_velocity, dim=1)
     rewards["standstill"] = (moving & (planar_speed < cfg.standstill_speed_threshold)).float()
 
     # Compare the swing foot's motion and the translation command in the same yaw frame.
@@ -221,6 +243,8 @@ def compute_rewards(
     along_command = (feet_vel_yaw * command_direction[:, None]).sum(dim=-1)
     swing_speed = along_command.masked_fill(support, 0.0).amax(dim=1)
     active = moving & ~(env._failure_active | env._fence_contact_active)
+    if level3:
+        active &= ~env._pillar_contact_active
     rewards["swing_foot_forward"] = swing_speed.clamp(0.0, cfg.swing_foot_speed_cap) * active
 
     # Measure each foot against the torso in the horizontal plane during single support.
