@@ -23,7 +23,7 @@ from Miislab_humanoid_gait_RL.assets.race_track import FACES, RaceLevel
 
 from .race import RaceProgress, build_race_track, finish_vertices
 from .rewards import (
-    PRONE_VARIANTS, advance_turn, compute_rewards, heading_forward, level3_drill_mask, level3_fall_masks,
+    FINAL_VARIANTS, PRONE_VARIANTS, advance_turn, compute_rewards, heading_forward, level3_drill_mask, level3_fall_masks,
     level3_reset_mask, startup_failed,
 )
 
@@ -241,6 +241,8 @@ class RecoveryStability:
         after = (finished & fell).sum()
         extras["Metrics/race_episodes"] = finished.new_tensor(len(ids), dtype=torch.float32)
         extras["Metrics/race_finished"] = finished.sum().float()
+        # Match the race denominator even when gait resets are logged in the same batch.
+        extras["Metrics/race_finish_seconds_sum"] = env._finish_seconds[ids][finished].sum()
         extras["Metrics/race_finish_rate"] = finished.float().mean()
         extras["Metrics/race_fell"] = fell.sum().float()
         extras["Metrics/race_finished_after_fall"] = after.float()
@@ -505,11 +507,11 @@ class PedalState:
                 self.heading = RecoveryHeading(env)
             elif cfg.c_variant == "ce":
                 self.step_width = StepWidth(env)
-            elif cfg.c_variant in ("cf", "cg", *PRONE_VARIANTS):
+            elif cfg.c_variant in ("cf", "cg", *PRONE_VARIANTS, *FINAL_VARIANTS):
                 self.cf_age = torch.zeros_like(self.hold)
                 self.cf_active = torch.zeros_like(self.recovering)
                 self.cf_grace_steps = math.ceil(cfg.cf_grace_s / env.step_dt)
-                if cfg.c_variant in ("cg", *PRONE_VARIANTS):
+                if cfg.c_variant != "cf":
                     self.rise_times = RiseTimes(env)
                 if cfg.c_variant in PRONE_VARIANTS:
                     self.settled_pose = torch.zeros(env.num_envs, 4, device=env.device)
@@ -812,6 +814,7 @@ def variant_metrics(sums, ids):
             result["d7_hit_rate"] = (hits[reached] > 0).float().mean()
             result["d7_hits_per_run"] = hits[reached].mean()
     for count, numerators in (
+        ("d10_straight", (("d10_straight_mps", "d10_forward"),)),
         ("d7_zone", (("d7_zone_mps", "d7_forward"),)),
         ("cc_zone", (("cc_zone_mps", "cc_forward"), ("cc_risk_fraction", "cc_risk"))),
         ("cd_lift", (("cd_prepared_rate", "cd_prepared"),)),
@@ -1019,6 +1022,15 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             if cfg.rewards.c_variant == "d7":
                 self._torso_body_ids, _ = self._robot.find_bodies("torso_link")
                 print(f"[D7] pillar target={cfg.rewards.d7_target_mps} m/s hit={cfg.rewards.d7_pillar_hit}")
+            if cfg.rewards.c_variant == "d8":
+                print(f"[D8] clearance={cfg.rewards.d8_clearance_m} m free={cfg.rewards.d8_free_mps} m/s "
+                      f"closing={cfg.rewards.d8_pillar_closing}")
+            if cfg.rewards.c_variant == "d9":
+                print(f"[D9] recovery={cfg.rewards.d9_start_s}..{cfg.rewards.d9_full_s} s "
+                      f"extra={cfg.rewards.d9_long_recovery}/s")
+            if cfg.rewards.c_variant == "d10":
+                print(f"[D10] cruise={cfg.rewards.d10_cruise_mps} m/s clearance={cfg.rewards.d10_clearance_m} m "
+                      f"yaw={cfg.rewards.d10_max_yaw_rate} rad/s")
             if cfg.rewards.c_variant == "cd":
                 print(f"[C.d] pre-lift alignment tolerance={cfg.rewards.cd_tolerance_deg} deg")
             if cfg.rewards.c_variant == "ce":
@@ -1425,7 +1437,7 @@ class HumanoidGaitRlEnv(DirectRLEnv):
                     if self.num_envs == 1:
                         print(f"{group}{key}={float(value):.3f}")
         for name, total in self._hip_metric_sums.items():
-            if name.startswith(("cc_", "cd_", "ce_", "cf_", "d7_")):
+            if name.startswith(("cc_", "cd_", "ce_", "cf_", "d7_", "d10_")):
                 index_fill_(total, env_ids, 0.0)
                 continue
             rate = (total[env_ids] / episode_steps).mean()

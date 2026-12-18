@@ -15,7 +15,8 @@ from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import
 )
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.rewards import (
-    RewardsCfg, compute_rewards, configure_c2, level3_drill_mask, level3_fall_masks, level3_reset_mask, pedal_scores,
+    RewardsCfg, compute_rewards, configure_c2, level3_drill_mask, level3_fall_masks, level3_reset_mask, path_clearance,
+    pedal_scores,
 )
 
 
@@ -404,6 +405,108 @@ def test_d7_excludes_drills_and_recovery_but_counts_impact_on_fall():
     env._pedals = PedalState(env)
     step(env, 0.)
     assert not env._pedals.pillars.zone.any() and not env._pedals.pillars.hit.any()
+
+
+def make_final_variant(name):
+    env = make_c2(0, variant=name)
+    env._drill.zero_()
+    env.race.pillar_bounds = torch.tensor([[[0., -0.16]], [[0.32, 0.16]]])
+    return env
+
+
+def test_final_variants_use_d0_drills_and_isolate_rewards():
+    ids = torch.arange(384, 512)
+    original = make_final_variant("d0").cfg.rewards
+    for name in ("d8", "d9", "d10"):
+        env = make_final_variant(name)
+        cfg = env.cfg.rewards
+        assert cfg.c2_stage == 2 and cfg.c2_balance_first and cfg.level3_speed_cap == 4.5
+        with torch.random.fork_rng(devices=[]):
+            expected = sample_drill_kinds(ids, 512, original)
+        assert torch.equal(sample_drill_kinds(ids, 512, cfg), expected)
+        assert env._pedals.rise_times is not None
+        step(env, 0)
+        scores = compute_rewards(env, cfg, {})
+        assert all(hasattr(cfg, k) for k in scores)
+        assert not any(k.startswith(("cc_", "cf_", "cg_", "d7_")) for k in scores)
+        assert ("d8_pillar_closing" in scores) == (name == "d8")
+        assert ("d9_long_recovery" in scores) == (name == "d9")
+
+
+def test_continuous_pillar_clearance_at_corner_hit_and_stationary():
+    bounds = torch.tensor([[[0., 0.]], [[1., 1.]]])
+    xy = torch.tensor([[-1., 1.], [2., 0.5], [-0.3, -0.4], [0.5, -1.], [0.5, 0.5]])
+    v = torch.tensor([[3., 3.], [-10., 0.], [0., 0.], [0., 1.], [0., 0.]])
+    expected = torch.tensor([math.sqrt(0.5), 0., 0.5, 0.6, 0.])
+    assert torch.allclose(path_clearance(bounds, xy, v, 0.4)[:, 0], expected)
+
+
+def test_d8_only_counts_dangerous_closing_speed():
+    env = make_final_variant("d8")
+    data, cfg = env._robot.data, env.cfg.rewards
+    data.root_pos_w.torch[:, :2] = torch.tensor([[-0.6, 0.], [0.1, 0.3]])
+    data.root_lin_vel_w.torch[:, 0] = 1.5
+    step(env, 0)
+    scores = compute_rewards(env, cfg, {})
+    assert torch.allclose(scores["d8_pillar_closing"] * cfg.d8_pillar_closing, torch.tensor([-3., 0.]))
+    assert torch.allclose(scores["level3_forward_speed"], torch.full((2,), 1.3))
+    data.root_pos_w.torch[:, 0] = -0.2
+    data.root_lin_vel_w.torch[:, 0] = torch.tensor([0.5, -2.0])
+    assert not compute_rewards(env, cfg, {})["d8_pillar_closing"].any()
+    data.root_pos_w.torch[:, 1] = 0.
+    data.root_lin_vel_w.torch[:, 0] = 3.
+    env.race.pillar_bounds = env.race.pillar_bounds.repeat(1, 2, 1)
+    assert (compute_rewards(env, cfg, {})["d8_pillar_closing"] * cfg.d8_pillar_closing).tolist() == [-6.75] * 2
+    env._drill[0] = True
+    env._pedals.gait_scale[1] = 0
+    assert not compute_rewards(env, cfg, {})["d8_pillar_closing"].any()
+
+
+def test_d9_extra_cost_resets_after_each_recovery():
+    env = make_final_variant("d9")
+    state, cfg = env._pedals, env.cfg.rewards
+    env._fallen.fill_(True)
+    env._pelvis_clearance.fill_(0.25)
+    step(env, 0.)
+    for ages, expected in [([250, 375], [0., -1.]), ([500, 700], [-2., -2.])]:
+        state.cf_age[:] = torch.tensor(ages)
+        scores = compute_rewards(env, cfg, {})
+        assert scores["fallen_time"].all()
+        assert (scores["d9_long_recovery"] * cfg.d9_long_recovery).tolist() == expected
+    env._fallen.zero_()
+    env._pelvis_clearance.fill_(0.74)
+    for _ in range(50):
+        step(env, 0.)
+    assert state.stood.all() and not state.cf_age.any()
+    env._fallen.fill_(True)
+    env._pelvis_clearance.fill_(0.25)
+    env._finished[1] = True
+    step(env, 0.)
+    assert state.cf_age.tolist() == [1, 0]
+    assert not compute_rewards(env, cfg, {})["d9_long_recovery"].any()
+
+
+def test_d10_only_raises_clear_cruise_target():
+    env = make_final_variant("d10")
+    data, cfg = env._robot.data, env.cfg.rewards
+    data.root_pos_w.torch[:, 0] = torch.tensor([-3., -2.])
+    data.root_lin_vel_w.torch[:, 0] = 1.45
+    step(env, 0)
+    original = env._commands.clone()
+    metrics = {}
+    scores = compute_rewards(env, cfg, metrics)
+    assert torch.equal(env._commands, original)
+    assert torch.allclose(scores["level3_forward_speed"], torch.tensor([1.45, 1.3]))
+    assert scores["track_lin_vel_xy_exp"][0] == 1 and scores["track_lin_vel_xy_exp"][1] < 1
+    assert variant_metrics(metrics, torch.arange(2))["d10_straight_mps"] == 1.45
+    data.root_pos_w.torch[:, 0] = -4.
+    env._commands[0, 2] = 0.5
+    env._commands[1, 0] = 0.65
+    assert torch.allclose(compute_rewards(env, cfg, {})["level3_forward_speed"], torch.tensor([1.3, 0.]))
+    env._commands.copy_(original)
+    env._pedals.gait_scale[0] = 0.5
+    env._drill[1] = True
+    assert torch.allclose(compute_rewards(env, cfg, {})["level3_forward_speed"], torch.tensor([0.65, 1.3]))
 
 
 def test_cc_braking_only_near_pillars_and_no_command_change():
@@ -918,6 +1021,7 @@ def test_c22_static_stand_refall_and_reset():
 def test_c22_finish_counts_exclude_falls_after_finish():
     env = make_c2(2)
     env._drill.zero_()
+    env._finish_seconds = torch.tensor([0., 94.])
     env.common_step_counter = 7000
     env._finished[1] = True
     env._fallen[:] = True
@@ -926,9 +1030,12 @@ def test_c22_finish_counts_exclude_falls_after_finish():
     extras = {}
     env._pedals.stability.log_race(env, extras, torch.arange(2))
     assert extras["Metrics/race_finish_rate"] == 0.5 and extras["Metrics/race_fell"] == 1
+    assert extras["Metrics/race_finish_seconds_sum"] == 94.
     assert extras["Metrics/race_finish_rate_after_fall"] == 0
     env._finished[0] = True
+    env._finish_seconds[0] = 110.
     env._pedals.stability.log_race(env, extras, torch.arange(2))
+    assert extras["Metrics/race_finish_seconds_sum"] == 204.
     assert extras["Metrics/race_finished_after_fall"] == extras["Metrics/race_finish_rate_after_fall"] == 1
 
 

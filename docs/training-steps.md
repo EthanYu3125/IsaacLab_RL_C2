@@ -1,6 +1,55 @@
-# G1 LEVEL3｜D7 柱林減速與撞柱懲罰
+# G1 LEVEL3｜D8、D9、D10 最後三組對照
 
-## 從 D6 的 agent_2400.pt 續訓
+先篩選合法完賽率達 70% 的固定模型，再選成功回合平均時間最短者。建議依序跑 D9、D8、D10。三案獨立取用 D0 的 `best_agent.pt`（第 3,600 步），各跑 300 次更新（7,200 步），每 1,200 步存檔。沿用 seed 42、512 個環境、D0 專練分布、1.30 m 實牆、140 秒時限與 1 m/s 巡航提示。詳見[八組比較](reward-training-log.md#d0-至-d7-同期間比較)和[權重](reward-reference.md)。
+
+### D8｜降低正面撞柱速度
+
+沿目前速度預測 0.40 秒。只有預測柱距小於 0.40 m 且朝柱速度超過 0.50 m/s 才扣分。觀察撞柱後跌倒及柱林通過率。
+
+```bash
+uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none --max_iterations 300 \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.rewards.c_variant=d8
+```
+
+### D9｜縮短長時間起身
+
+跌倒後的前 5 秒維持原扣分，至第 10 秒逐漸加重。保留地面調姿自由。觀察起身超過 10 秒未完成的回合及再跌倒率。
+
+```bash
+uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none --max_iterations 300 \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.rewards.c_variant=d9
+```
+
+### D10｜空曠直道提速
+
+充分恢復步態、轉向指令小、預測遠離柱子且未降速時，速度追蹤目標由 1.30 提到 1.45 m/s。觀察直道速度和入彎跌倒。
+
+```bash
+uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none --max_iterations 300 \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.rewards.c_variant=d10
+```
+
+## 選模與驗收
+
+1. 確認啟動時顯示對應的 `[D8]`、`[D9]` 或 `[D10]` 以及 `balance_first`。記錄 `git rev-parse HEAD`、指令、種子、起始權重與各輸出目錄。D0 起始檔 SHA-256 為 `451ad0278211b58e34eb46a22f4ca1117c547d6c184b690121db9197dbd687b7`。
+2. 訓練期間以同批 `Metrics/race_finished`、`race_episodes` 及 `race_finish_seconds_sum` 合計計算完賽率與成功均秒。77 回合至少 54 次才達 70%。另看各版 `*_timeout_over_10s`、`*_rise_p95_s`、`recovery_refell_2s` 與失穩重設。這批跨多個策略版本，只供診斷。
+3. 以下指令先測 D0，再只換 `--checkpoint`。對照 D4（`2026-12-18_00-02-19_ppo_torch/checkpoints/best_agent.pt`），三案先測 `best_agent.pt` 和 `agent_2400.pt`，同權重只跑一次。統一用 `d7` 取得柱旁速度、疑似撞柱與起身紀錄。單環境正常起跑，不開專練，所有模型收到相同的速度提示。
+
+```bash
+uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs 1 --visualizer newton_gl \
+  --checkpoint logs/skrl/humanoid_gait_rl_g1/2026-12-17_21-36-03_ppo_torch/checkpoints/best_agent.pt \
+  env.rewards.c_variant=d7
+```
+
+4. 每檔先跑 20 回合，至少 14 次合法完賽才入選。決選另跑 3 批各 20 回合，採相同測試條件，至少 42/60 才達標。用全部成功時間總和除以成功次數，比較達標者，時間相同選完賽率高者。若全部未達標，標明未達標並保留完賽率最高者。不要把初選併入決選。
+5. 保留事件檔及逐回合終端輸出。記下檔名、測試條件、合法完賽秒數、撞柱後跌倒、起身超時、出界、剩餘距離及數值失穩。出界、穿模抄近路、超時、失穩皆列未完賽。若起跑和軌跡完全重複，另外標註，避免把重播次數當成獨立樣本。1.30 m 實牆結果單獨列報，入選模型另在比賽場地驗收。
+
+## D7｜柱林減速與撞柱懲罰（上一輪）
+
+### 從 D6 的 agent_2400.pt 續訓
 
 ```bash
 uv run isaaclab train --rl_library skrl --task Miislab-G1-C1-Direct-v1 --viz none --max_iterations 300 \
@@ -52,9 +101,12 @@ uv run isaaclab play --rl_library skrl --task Miislab-G1-C1-Direct-v1 --num_envs
 | D4 | C.f | 起身時減少倒退 |
 | D5 | C.g | 放寬低姿勢調整 |
 | D6 | C.h | 俯臥、收腿、扭腰起身 |
-| D7 | 本輪 | 近柱減速與小額撞柱懲罰 |
+| D7 | 12/18 02:49 | 近柱減速與小額撞柱懲罰 |
+| D8 | 待訓練 | 預測接近柱體的速度 |
+| D9 | 待訓練 | 縮短長時間起身 |
+| D10 | 待訓練 | 空曠直道提速 |
 
-`env.rewards.c_variant` 支援 `d0` 到 `d7`，舊指令的 `cc` 到 `ch` 仍有效。編號選擇訓練設定，模型路徑由 `--checkpoint` 指定。
+`env.rewards.c_variant` 支援 `d0` 到 `d10`，舊指令的 `cc` 到 `ch` 仍有效。編號選擇訓練設定，模型路徑由 `--checkpoint` 指定。
 
 ## 前輪對照指令
 

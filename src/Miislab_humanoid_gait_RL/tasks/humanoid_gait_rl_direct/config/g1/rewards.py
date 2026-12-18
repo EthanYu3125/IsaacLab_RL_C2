@@ -124,8 +124,20 @@ class RewardsCfg:
 
     # 共用 C.1 的 PPO、速度、觀測與動作。0 保留 C.1，1 練蹲起，2 混入倒地，3 加入推擠。
     c2_stage = 0
-    # d0 至 d7 都用 C.2.2 平衡優先設定。base 保留原有 CLI 設定。
+    # d0 至 d10 都用 C.2.2 平衡優先設定。base 保留原有 CLI 設定。
     c_variant = "base"
+    # 最後三案分別從 D0 best 續訓，不疊加。先比合法完賽率，再比成功回合均秒。
+    pillar_horizon_s = 0.40  # D8、D10 都沿當前速度檢查整段路徑，避免高速時跳過柱體。
+    d8_clearance_m = 0.40  # 預測的最小柱距低於此值才計分。觀察撞柱後跌倒次數。
+    d8_free_mps = 0.50  # 只限制指向柱體的速度，放行切向繞行與慢速靠近。
+    d8_excess_cap_mps = 1.50  # 超額速度封頂，單柱與多柱同樣最多扣 6.75 分／秒。
+    d8_pillar_closing = -3.0  # 超額速度平方乘間距風險，取最高的一根柱子。
+    d9_start_s = 5.0  # 短暫翻身、收腿借力保留 D0 計分。觀察 d9_rise_p95_s。
+    d9_full_s = 10.0  # 單次起身超過 10 秒才扣滿，觀察 d9_timeout_over_10s 和再跌倒率。
+    d9_long_recovery = -2.0  # 每秒額外扣分，疊加 fallen_time 後最多每秒扣 6 分。
+    d10_cruise_mps = 1.45  # 僅調直行追蹤目標與前進給分上限，不改巡航提示及超速門檻。
+    d10_max_yaw_rate = 0.25  # 轉向指令絕對值上限（rad/s）。留意彎前跌倒和完賽時間。
+    d10_clearance_m = 1.50  # 當下及短期預測位置都遠離柱子才提速。
     # D7 從 D6 的 agent_2400.pt 續訓。只調柱旁速度追蹤，不改觀測中的速度提示。
     d7_zone_m = 0.85  # 骨盆至最近柱體外框的水平距離。看 d7_zone_mps 及全程完賽時間。
     d7_target_mps = 0.50  # 柱旁速度追蹤上限，保留更低的彎道或偏航目標。
@@ -284,7 +296,9 @@ def startup_failed(height, up):
     return (height < 0.45) | (up < 0.5)
 
 
-D_VARIANTS = {"d0": "base", "d1": "cc", "d2": "cd", "d3": "ce", "d4": "cf", "d5": "cg", "d6": "ch", "d7": "d7"}
+FINAL_VARIANTS = ("d8", "d9", "d10")
+D_VARIANTS = {"d0": "base", "d1": "cc", "d2": "cd", "d3": "ce", "d4": "cf", "d5": "cg", "d6": "ch",
+              "d7": "d7", **{name: name for name in FINAL_VARIANTS}}
 PRONE_VARIANTS = ("ch", "d7")
 
 
@@ -292,13 +306,23 @@ def configure_c2(cfg):
     """Resolve the selected curriculum after CLI overrides, before world creation."""
     selected = cfg.c_variant.lower()
     if selected not in D_VARIANTS and selected not in D_VARIANTS.values():
-        raise ValueError("Select d0 through d7, base, or a legacy cc through ch variant")
+        raise ValueError("Select d0 through d10, base, or a legacy cc through ch variant")
     cfg.c_variant = D_VARIANTS.get(selected, selected)
     if selected != "base":
         if cfg.c2_stage not in (0, 2):
             raise ValueError("D variants require the C.2.2 baseline without pushes")
         cfg.c2_stage = 2
         cfg.c2_balance_first = True
+    if selected in ("d8", "d10") and not cfg.pillar_horizon_s > 0:
+        raise ValueError("Pillar prediction horizon must be positive")
+    if selected == "d8" and not (cfg.d8_clearance_m > 0 and cfg.d8_free_mps >= 0
+                                 and cfg.d8_excess_cap_mps > 0 and cfg.d8_pillar_closing <= 0):
+        raise ValueError("Invalid D8 closing speed or clearance")
+    if selected == "d9" and not (0 <= cfg.d9_start_s < cfg.d9_full_s and cfg.d9_long_recovery <= 0):
+        raise ValueError("Invalid D9 recovery duration or penalty")
+    if selected == "d10" and not (0 < cfg.d10_cruise_mps <= cfg.level3_speed_cap
+                                  and 0 <= cfg.d10_max_yaw_rate < 1 and cfg.d10_clearance_m > 0):
+        raise ValueError("Invalid D10 cruise speed, turn threshold or clearance")
     if cfg.c_variant == "d7" and not (
         0 < cfg.d7_target_mps <= cfg.level3_speed_cap and cfg.d7_min_force_n > 0 and cfg.d7_release_s > 0
         and 0 < cfg.d7_foot_radius_m < cfg.d7_torso_radius_m < cfg.d7_zone_m and cfg.d7_pillar_hit <= 0
@@ -527,6 +551,42 @@ def pillar_braking(env, cfg, target_xy, cruise):
     return scale, limit, risk.amax(dim=1)
 
 
+def path_clearance(bounds, xy, velocity, horizon):
+    """Minimum 2D distance from a constant-velocity segment to each pillar box."""
+    lower, upper = bounds
+    position, v = xy[:, None, :], velocity[:, None, :]
+    # Time interval spent inside each axis projection. Stationary axes add a
+    # constant distance, so they impose no constraint on the minimizing time.
+    moving = v.abs() > 1e-7
+    divisor = torch.where(moving, v, 1.0)
+    a, b = (lower - position) / divisor, (upper - position) / divisor
+    entry = torch.where(moving, torch.minimum(a, b), 0.0)
+    leave = torch.where(moving, torch.maximum(a, b), horizon)
+    # Overlap means the latest entry is optimal. Otherwise the closest point
+    # lies between the two intervals, at the projection of the intervening corner.
+    start = entry.amax(-1)
+    end = leave.amin(-1)
+    corner_time = torch.where(entry == start[..., None], entry, leave)
+    weights = v.square()
+    projection = (corner_time * weights).sum(-1) / weights.sum(-1).clamp_min(1e-14)
+    t = torch.where(start <= end, start, projection).clamp(0, horizon)
+    closest = position + v * t[..., None]
+    return (closest - closest.clamp(min=lower, max=upper)).norm(dim=-1)
+
+
+def pillar_closing_cost(race, cfg, xy, velocity):
+    """Project speed toward each footprint separately, so a safe pass is free."""
+    lower, upper = race.pillar_bounds
+    position = xy[:, None, :]
+    toward = position.clamp(min=lower, max=upper) - position
+    normal = torch.nn.functional.normalize(toward, dim=-1, eps=1e-6)
+    closing = (velocity[:, None, :] * normal).sum(-1)
+    excess = (closing - cfg.d8_free_mps).clamp(0, cfg.d8_excess_cap_mps)
+    clearance = path_clearance(race.pillar_bounds, xy, velocity, cfg.pillar_horizon_s)
+    risk = (1 - clearance / cfg.d8_clearance_m).clamp(0, 1)
+    return (excess.square() * risk).amax(dim=1)
+
+
 def compute_rewards(
     env: HumanoidGaitRlEnv, cfg: RewardsCfg, metrics: dict[str, torch.Tensor] | None = None
 ) -> dict[str, torch.Tensor]:
@@ -551,6 +611,9 @@ def compute_rewards(
     target_xy = commands[:, :2]
     if level3:
         # Preserve the original short-lookahead slowdown in pillars, bends and sharp turns.
+        xy, velocity_xy = env._position(), data.root_lin_vel_w.torch[:, :2]
+        speed, inside = env.race.lane_speed(xy, velocity_xy)
+        valid = inside & ~env._fallen & ~env._finished
         cruise = env.cfg.forward_speed or env.race.speed[0]
         accelerate = (commands[:, 0] >= cruise - 1e-5) & (commands[:, 0] > 0.1)
         target_xy = target_xy.clone()
@@ -560,6 +623,13 @@ def compute_rewards(
         elif cfg.c_variant == "d7":
             pillars = env._pedals.pillars
             target_xy[:, 0] = torch.where(pillars.zone, target_xy[:, 0].clamp_max(cfg.d7_target_mps), target_xy[:, 0])
+        elif cfg.c_variant == "d10":
+            straight = accelerate & valid & ~env._drill & ~env._failed & (env._pedals.gait_scale >= 1 - 1e-6)
+            straight &= commands[:, 2].abs() <= cfg.d10_max_yaw_rate
+            if env.race.pillar_bounds is not None:
+                clearance = path_clearance(env.race.pillar_bounds, xy, velocity_xy, cfg.pillar_horizon_s)
+                straight &= clearance.amin(1) >= cfg.d10_clearance_m
+            target_xy[:, 0] = torch.where(straight, cfg.d10_cruise_mps, target_xy[:, 0])
     lin_vel_error = torch.sum(torch.square(target_xy - vel_yaw[:, :2]), dim=1)
     yaw_rate_error = torch.square(commands[:, 2] - data.root_ang_vel_w.torch[:, 2])
 
@@ -735,13 +805,22 @@ def compute_rewards(
     level3_forward_speed = torch.zeros_like(lin_vel_error)
     overspeed = torch.zeros_like(lin_vel_error)
     if level3:
-        speed, inside = env.race.lane_speed(env._position(), data.root_lin_vel_w.torch[:, :2])
-        valid = inside & ~env._fallen & ~env._finished
         # Plateau at the tracking target. Faster motion cannot earn more speed credit.
         ceiling = target_xy[:, 0].clamp(0.0, cfg.level3_speed_cap)
         level3_forward_speed = torch.minimum(speed.clamp_min(-1.0), ceiling) * valid * accelerate
         if cfg.c2_stage:
             level3_forward_speed = level3_forward_speed * gait
+        if cfg.c_variant == "d8" and env.race.pillar_bounds is not None:
+            cost = pillar_closing_cost(env.race, cfg, xy, velocity_xy)
+            variant_terms["d8_pillar_closing"] = cost * (valid & ~env._drill & ~env._failed) * gait
+        if cfg.c_variant == "d9":
+            # cf_age restarts at each actual fall and is zero after standing or finishing.
+            elapsed = env._pedals.cf_age * env.step_dt
+            ramp = (elapsed - cfg.d9_start_s) / (cfg.d9_full_s - cfg.d9_start_s)
+            variant_terms["d9_long_recovery"] = ramp.clamp(0, 1)
+        if cfg.c_variant == "d10" and metrics is not None:
+            metrics["d10_straight"] = straight.float()
+            metrics["d10_forward"] = speed.clamp_min(0) * straight
         if cfg.c_variant == "d7":
             variant_terms["d7_pillar_hit"] = pillars.hit.float() / env.step_dt
             if metrics is not None:
