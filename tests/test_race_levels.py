@@ -331,6 +331,81 @@ def test_level3_both_directions_credit_sections_and_complete_exactly_once():
     assert race._terrain_paid[1].all()
 
 
+def test_level3_reward_pace_brakes_for_raised_terrain_without_changing_commands():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 2, "cpu")
+    low, high = track.raised_sections["Stair"]
+    entry = np.array([low, track.length - high])
+    exit = np.array([high, track.length - low])
+    for position, expected, raised in (
+        (entry - 1.0, 1.0, False),
+        (entry - 0.4, 0.825, True),
+        (entry + 0.1, 0.65, True),
+        (exit + 0.5, 0.825, False),
+    ):
+        xy, yaw = sample_level3_at(race, position, offset=0.0)
+        cmd = race.commands(xy, yaw)
+        race.update(xy)
+        torch.testing.assert_close(cmd[:, 0], torch.ones(2))
+        torch.testing.assert_close(race.reward_forward_speed, torch.full((2,), expected), atol=4e-3, rtol=0)
+        assert race.raised_terrain.tolist() == [raised, raised]
+
+
+def test_level3_reward_pace_handles_bends_pillars_and_the_lap_seam():
+    track = RaceTrack(RaceLevel.LEVEL3)
+    race = RaceProgress(track, 2, "cpu")
+    low, high = track.surface_bends[1]
+    entry = np.array([low, track.length - high])
+    xy, yaw = sample_level3_at(race, entry + 4.0, offset=0.0)
+    torch.testing.assert_close(race.commands(xy, yaw)[:, 0], torch.ones(2))
+    race.update(xy)
+    torch.testing.assert_close(race.reward_forward_speed, torch.full((2,), 0.75))
+    race._update_reward_pace(race._pillar_bounds.mean(dim=1))
+    torch.testing.assert_close(race.reward_forward_speed, torch.full((2,), 0.60))
+    race._update_reward_pace(torch.tensor([-0.04, 0.04]))
+    near_start = race.reward_forward_speed.clone()
+    race._update_reward_pace(torch.tensor([track.length - 0.04, track.length + 0.04]))
+    torch.testing.assert_close(race.reward_forward_speed, near_start)
+    race._update_reward_pace(torch.tensor([torch.nan, torch.inf]))
+    assert race.reward_forward_speed.isfinite().all()
+
+
+def test_level3_stall_windows_use_valid_progress_and_reset_independently():
+    race = RaceProgress(RaceTrack(RaceLevel.LEVEL3), 2, "cpu")
+    moving = torch.tensor([True, True])
+    race.course_station.fill_(18.0)
+    race.forward_progress[1] = 0.0021
+    for _ in range(149):
+        assert not race.record_stalls(moving, 0.02).any()
+    assert race.record_stalls(moving, 0.02).tolist() == [True, False]
+    assert not race.record_stalls(moving, 0.02).any()
+    race.reset(torch.tensor([0]))
+    assert race.stall_count.tolist() == [0, 0]
+    assert race._stall_steps[1] > 0
+
+
+def test_level3_valid_distance_excludes_invalid_and_repeated_displacement():
+    race = RaceProgress(RaceTrack(RaceLevel.LEVEL3), 2, "cpu")
+    valid = torch.tensor([True, False])
+    race._record_progress(torch.tensor([1.0, 2.0]), valid)
+    race._record_progress(torch.tensor([0.9, 2.0]), ~valid)
+    race._record_progress(torch.tensor([2.0, 3.0]), torch.ones(2, dtype=torch.bool))
+    torch.testing.assert_close(race.valid_distance, torch.tensor([2.0, 1.0]))
+    race.reset(torch.tensor([1]))
+    torch.testing.assert_close(race.valid_distance, torch.tensor([2.0, 0.0]))
+
+
+def test_level3_terrain_entry_counts_a_fall_at_the_entrance():
+    race = RaceProgress(RaceTrack(RaceLevel.LEVEL3), 2, "cpu")
+    low, high = race.track.raised_sections["Box"]
+    entries = np.array([low, race.track.length - high])
+    for delta, failed in ((-0.10, False), (0.10, True)):
+        xy, _ = sample_level3_at(race, entries + delta, offset=0.0)
+        race.update(xy, terrain_failed=torch.full((2,), failed))
+    assert race.raised_reached[:, -1].all()
+    assert not race.raised_passed.any()
+
+
 def test_level3_invalid_or_incomplete_traversal_cannot_earn_section_credit():
     race = RaceProgress(RaceTrack(RaceLevel.LEVEL3), 1, "cpu")
     entry, exit = race.track.raised_sections["Hill"]

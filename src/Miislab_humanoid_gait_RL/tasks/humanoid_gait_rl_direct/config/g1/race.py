@@ -58,6 +58,67 @@ class RaceProgress:
             self.terrain_passes = torch.zeros_like(self.gate)
             self.pillar_passed = torch.zeros_like(self.in_pillars)
             self.pillar_rows_passed = torch.zeros_like(self.gate)
+            self._bend_reward_speeds = self._level3_bend_speed_profile()
+            self.reward_forward_speed = self.previous.new_full((count,), LEVEL3_CRUISE_SPEED)
+            self.cautious_pace = torch.zeros_like(self.in_pillars)
+            self.raised_terrain = torch.zeros_like(self.in_pillars)
+            self.raised_reached = torch.zeros_like(self._terrain_active[:, : len(track.raised_sections)])
+            self.valid_distance = torch.zeros_like(self.forward_progress)
+            self.stall_count = torch.zeros_like(self.gate)
+            self._stall_steps = torch.zeros_like(self.gate)
+            self._stall_progress = torch.zeros_like(self.forward_progress)
+
+    def _level3_bend_speed_profile(self):
+        """Precompute the curvature-based pace with direction-specific approaches."""
+        centers = self.track.center[:-1]
+        span = max(1, round(1.0 / self.ds))
+        incoming = centers - np.roll(centers, span, axis=0)
+        outgoing = np.roll(centers, -span, axis=0) - centers
+        cross = incoming[:, 0] * outgoing[:, 1] - incoming[:, 1] * outgoing[:, 0]
+        turn = np.abs(np.arctan2(cross, (incoming * outgoing).sum(axis=1))) / (span * self.ds)
+        bend_speed = 1.0 - 0.25 * np.clip((turn - 0.045) / 0.09, 0.0, 1.0)
+        profiles = []
+        for reverse in (False, True):
+            base = bend_speed if not reverse else bend_speed[(-np.arange(len(centers))) % len(centers)]
+            curve_pace = base.copy()
+            for direction, distance in ((-1, 1.5), (1, 1.0)):
+                for step in range(1, math.ceil(distance / self.ds)):
+                    shifted = np.roll(base, direction * step)
+                    curve_pace = np.minimum(curve_pace, shifted + (1.0 - shifted) * step * self.ds / distance)
+            profiles.append(curve_pace)
+        return self.center.new_tensor(np.stack(profiles))
+
+    def _update_reward_pace(self, station):
+        valid = station.isfinite()
+        station = station.masked_fill(~valid, 0.0).remainder(self.track.length)
+        sample = station / self.ds
+        lower = sample.floor()
+        index = lower.long() % len(self.center)
+        speed = torch.lerp(
+            self._bend_reward_speeds[self._route, index],
+            self._bend_reward_speeds[self._route, (index + 1) % len(self.center)],
+            sample - lower,
+        )
+        entry, exit = self._pillar_bounds[self._route].unbind(dim=1)
+        distance = (entry - station).remainder(self.track.length)
+        inside = (station >= entry) & (station < exit)
+        pillar_speed = PILLAR_SPEED + (LEVEL3_CRUISE_SPEED - PILLAR_SPEED) * (distance / PILLAR_APPROACH_M).clamp_max(
+            1.0
+        )
+        speed = torch.minimum(speed, pillar_speed.masked_fill(inside, PILLAR_SPEED))
+        low, high = self._terrain_bounds[self._route, : self._ordinary_section_count].unbind(dim=-1)
+        count_raised = len(self.track.raised_sections)
+        raised = torch.arange(low.shape[1], device=station.device) < count_raised
+        entry_distance = (low - station[:, None]).remainder(self.track.length)
+        exit_distance = (station[:, None] - high).remainder(self.track.length)
+        inside_section = (station[:, None] >= low) & (station[:, None] < high)
+        ramp = torch.minimum(entry_distance / torch.where(raised, 0.8, 1.5), exit_distance).clamp_max(1.0)
+        target = torch.where(raised, 0.65, 0.75)
+        section_speed = target + (1.0 - target) * ramp.masked_fill(inside_section, 0.0)
+        speed = torch.minimum(speed, section_speed.amin(dim=1)).masked_fill(~valid, LEVEL3_CRUISE_SPEED)
+        self.reward_forward_speed.copy_(speed)
+        self.cautious_pace.copy_(speed < LEVEL3_CRUISE_SPEED - 1e-4)
+        self.raised_terrain.copy_(valid & (raised & (inside_section | (entry_distance <= 0.8))).any(dim=1))
 
     def _speed_profile(self, speed):
         if self._level3:
@@ -133,11 +194,42 @@ class RaceProgress:
             self.terrain_passes[ids] = 0
             self.pillar_passed[ids] = False
             self.pillar_rows_passed[ids] = 0
+            self.reward_forward_speed[ids] = LEVEL3_CRUISE_SPEED
+            self.cautious_pace[ids] = False
+            self.raised_terrain[ids] = False
+            self.raised_reached[ids] = False
+            self.valid_distance[ids] = 0.0
+            self.stall_count[ids] = 0
+            self._stall_steps[ids] = 0
+            self._stall_progress[ids] = 0.0
+
+    @property
+    def course_station(self):
+        return self._previous_station
+
+    @property
+    def raised_passed(self):
+        return self._terrain_paid[:, : len(self.track.raised_sections)]
+
+    def record_stalls(self, moving, step_dt):
+        """Count three-second windows without 30 cm of valid forward progress."""
+        active = moving & self._on_course & self.course_station.isfinite()
+        progress = self._stall_progress + self.forward_progress
+        steps = self._stall_steps + 1
+        watching = active & (progress < 0.30 - 1e-6)
+        event = watching & (steps >= math.ceil(3.0 / step_dt - 1e-7))
+        self.stall_count.add_(event)
+        keep = watching & ~event
+        self._stall_steps.copy_(steps.masked_fill(~keep, 0))
+        self._stall_progress.copy_(progress.masked_fill(~keep, 0.0))
+        return event
 
     def _record_progress(self, station, eligible):
         station = torch.where(station.isfinite(), station.clamp(0.0, self.track.length), self.farthest_progress)
         farthest = torch.maximum(self.farthest_progress, station)
         self.forward_progress[:] = torch.where(eligible, farthest - self.farthest_progress, 0.0)
+        if self._level3:
+            self.valid_distance.add_(self.forward_progress)
         # Keep the high-water mark even on invalid steps so re-entry cannot earn that distance again.
         self.farthest_progress.copy_(farthest)
 
@@ -148,13 +240,15 @@ class RaceProgress:
         self._record_progress(x, inside & ~failed)
         self.previous.copy_(xy)
 
-    def _record_terrain_passes(self, station, valid):
+    def _record_terrain_passes(self, station, valid, on_course):
         entry, exit = self._terrain_bounds[self._route].unbind(dim=-1)
         previous = self._previous_station[:, None]
         current = station[:, None]
         valid = valid[:, None]
         in_section = (current >= entry) & (current < exit)
         entered = (previous < entry) & in_section
+        # A fall at the entrance still counts as reaching the section.
+        self.raised_reached |= entered[:, : len(self.track.raised_sections)] & on_course[:, None]
         exited = (previous < exit) & (current >= exit)
         passed = valid & exited & self._terrain_active & ~self._terrain_paid
         self._terrain_paid |= passed
@@ -183,7 +277,8 @@ class RaceProgress:
         eligible = inside & self._on_course
         if self._level3:
             valid = eligible if terrain_failed is None else eligible & ~terrain_failed
-            self._record_terrain_passes(station, valid)
+            self._record_terrain_passes(station, valid, eligible)
+            self._update_reward_pace(station)
         if failed is not None:
             eligible &= ~failed
         self._record_progress(station, eligible)

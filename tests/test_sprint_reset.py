@@ -11,7 +11,10 @@ from Miislab_humanoid_gait_RL.assets.race_track import RaceLevel, RaceTrack
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env import HumanoidGaitRlEnv
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.env_cfg import HumanoidGaitRlEnvCfg
 from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.race import RaceProgress
-from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.touchdown import AlternatingTouchdowns
+from Miislab_humanoid_gait_RL.tasks.humanoid_gait_rl_direct.config.g1.touchdown import (
+    AlternatingTouchdowns,
+    ForwardSteps,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -36,6 +39,10 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     env._failure_steps = torch.full((3,), 40)
     env._pillar_contact_active = torch.ones(3, dtype=torch.bool)
     env._new_obstacle_collision = torch.ones(3, dtype=torch.bool)
+    env._gait_counts = torch.ones(3, 6)
+    env._torso_roll_average = torch.ones(3)
+    env._swing_clearance = torch.zeros(3, 2)
+    env._forward_steps = ForwardSteps(3, "cpu", 0.02)
     env._error_vel_xy_sum = torch.zeros(3)
     env._error_vel_yaw_sum = torch.zeros(3)
     env._actions = torch.zeros(3, 37)
@@ -105,5 +112,8 @@ def test_reset_restores_default_pose_without_sampling_joints(monkeypatch, level)
     assert env._fence_contact_active.tolist() == [False, True, False]
     if level == RaceLevel.LEVEL3:
         assert env._failure_steps.tolist() == [0, 40, 0]
+        assert not env._gait_counts[ids].any()
+        assert env._gait_counts[1].all()
+        torch.testing.assert_close(env._torso_roll_average, torch.tensor([0.0, 1.0, 0.0]))
         assert env._pillar_contact_active.tolist() == [False, True, False]
         assert env._new_obstacle_collision.tolist() == [False, True, False]

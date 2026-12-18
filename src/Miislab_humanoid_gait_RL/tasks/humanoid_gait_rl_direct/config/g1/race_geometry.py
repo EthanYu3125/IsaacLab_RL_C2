@@ -3,6 +3,7 @@
 import torch
 import warp as wp
 
+from isaaclab.utils.math import quat_apply
 from isaaclab.utils.warp import convert_to_warp_mesh
 
 from Miislab_humanoid_gait_RL.assets.race_track import combine_piece_meshes
@@ -47,6 +48,30 @@ def _check_geometry(
                 wp.atomic_max(penetrated, world, 1)
 
 
+@wp.kernel
+def _toe_clearance(
+    toes: wp.array2d(dtype=wp.vec3),
+    tangent: wp.array2d(dtype=wp.float32),
+    swinging: wp.array2d(dtype=wp.bool),
+    road_mesh: wp.uint64,
+    road_ceiling: float,
+    clearance: wp.array2d(dtype=wp.float32),
+):
+    world, foot = wp.tid()
+    if swinging[world, foot]:
+        toe = toes[world, foot]
+        if wp.isfinite(toe[0]) and wp.isfinite(toe[1]) and wp.isfinite(toe[2]):
+            surface = wp.float32(-1.0)
+            for sample in range(2):
+                look = 0.12 * float(sample)
+                start = wp.vec3(toe[0] + look * tangent[world, 0], toe[1] + look * tangent[world, 1], road_ceiling)
+                hit = wp.mesh_query_ray(road_mesh, start, wp.vec3(0.0, 0.0, -1.0), road_ceiling)
+                if hit.result:
+                    surface = wp.max(surface, road_ceiling - hit.t)
+            if surface >= 0.0:
+                clearance[world, foot] = toe[2] - surface
+
+
 class Level3Geometry:
     def __init__(self, robot, track, torso_body_id, device):
         self.links, self.vertices = finish_vertices(robot, device)
@@ -57,6 +82,36 @@ class Level3Geometry:
         vertices, faces = combine_piece_meshes(road)
         self.road_mesh = convert_to_warp_mesh(vertices, faces, device)
         self.road_ceiling = float(vertices[:, 2].max()) + 0.01
+
+    def configure_toes(self, foot_ids):
+        """Use the front edge of the actual sole in the foot link's frame."""
+        toes = []
+        for foot in foot_ids:
+            points = self.vertices[self.links == foot]
+            sole = points[points[:, 2] <= points[:, 2].min() + 0.02]
+            toes.append(sole[sole[:, 0] >= sole[:, 0].max() - 0.01].mean(dim=0))
+        self._toe_points = torch.stack(toes)
+
+    def swing_clearance(self, foot_positions, foot_rotations, origins, tangent, swinging):
+        toes = (
+            foot_positions - origins[:, None] + quat_apply(foot_rotations, self._toe_points.expand_as(foot_positions))
+        )
+        clearance = toes.new_full(toes.shape[:2], torch.inf)
+        wp.launch(
+            _toe_clearance,
+            dim=clearance.shape,
+            inputs=[
+                wp.from_torch(toes.contiguous(), dtype=wp.vec3),
+                wp.from_torch(tangent),
+                wp.from_torch(swinging, dtype=wp.bool),
+                self.road_mesh.id,
+                self.road_ceiling,
+            ],
+            outputs=[wp.from_torch(clearance)],
+            device=self.road_mesh.device,
+            stream=wp.stream_from_torch(torch.cuda.current_stream(toes.device)) if toes.is_cuda else None,
+        )
+        return clearance
 
     def check(self, positions, rotations, origins):
         outside = torch.zeros(len(origins), dtype=torch.int32, device=origins.device)

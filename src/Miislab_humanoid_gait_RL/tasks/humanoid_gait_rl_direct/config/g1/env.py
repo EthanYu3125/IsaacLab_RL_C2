@@ -23,7 +23,7 @@ from .height_scan import compute_track_heights
 from .race import RaceProgress, finish_vertices
 from .race_geometry import Level3Geometry
 from .rewards import compute_rewards, velocity_command_errors
-from .touchdown import AlternatingTouchdowns
+from .touchdown import AlternatingTouchdowns, ForwardSteps
 
 if TYPE_CHECKING:
     from .env_cfg import HumanoidGaitRlEnvCfg
@@ -57,7 +57,9 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._play_outcomes = (
             torch.zeros(3, dtype=torch.int64, device=self.device) if cfg.report_play_outcomes else None
         )
-        self._touchdowns = AlternatingTouchdowns(self.num_envs, self.device)
+        self._touchdowns = AlternatingTouchdowns(
+            self.num_envs, self.device, debounce=self.track.level == RaceLevel.LEVEL3
+        )
         (self._torso_body_id,), _ = self._robot.find_bodies("torso_link")
         if self.track.level == RaceLevel.LEVEL1:
             self._finish_bodies, self._finish_vertices = finish_vertices(self._robot, self.device)
@@ -94,6 +96,13 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         self._torso_sensor_ids, _ = self._contact_sensor.find_sensors("torso_link")
         self._fence_torso_sensor_ids, _ = self.scene["fence_contact"].find_sensors("torso_link")
         self._feet_body_ids, _ = self._robot.find_bodies(feet, preserve_order=True)
+        if self.track.level == RaceLevel.LEVEL3:
+            self._level3_geometry.configure_toes(self._feet_body_ids)
+            self._swing_clearance = self._commands.new_full((self.num_envs, 2), torch.inf)
+            self._forward_steps = ForwardSteps(self.num_envs, self.device, self.step_dt)
+            self._torso_roll_average = self._commands.new_zeros(self.num_envs)
+            self._roll_smoothing = -math.expm1(-self.step_dt / 0.25)
+            self._gait_counts = self._commands.new_zeros((self.num_envs, 6))
 
         # logging: per-episode sum of each reward term, created the first time a term is seen
         self._episode_sums: dict[str, torch.Tensor] = {}
@@ -159,8 +168,32 @@ class HumanoidGaitRlEnv(DirectRLEnv):
     def _get_rewards(self) -> torch.Tensor:
         errors = velocity_command_errors(self)
         reward = torch.zeros(self.num_envs, device=self.device)
-        for name, value in compute_rewards(self, self.cfg.rewards, command_errors=errors).items():
-            weight = getattr(self.cfg.rewards, name, None)
+        terms = compute_rewards(self, self.cfg.rewards, command_errors=errors)
+        if self.track.level == RaceLevel.LEVEL3:
+            cautious = self.race.cautious_pace & ~self._failure_active
+            straight = ~self.race.cautious_pace & ~self._failure_active & (self._commands[:, 0] > 0.1)
+            velocity = self._robot.data.root_lin_vel_w.torch[:, :2]
+            along_speed = (velocity * self.race.course_tangent).sum(dim=1)
+            straight_landing = self._touchdowns.measured_landings & ~self.race.cautious_pace[:, None]
+            short_landing = straight_landing & (self._touchdowns.landing_strides < self.cfg.rewards.straight_stride_min)
+            self._gait_counts += torch.stack(
+                (
+                    short_landing.sum(dim=1),
+                    straight_landing.sum(dim=1),
+                    cautious & (terms["overspeed_l2"] > 0.0),
+                    cautious,
+                    along_speed.masked_fill(~straight, 0.0),
+                    straight,
+                ),
+                dim=1,
+            )
+        for name, value in terms.items():
+            level3_weight = self.track.level == RaceLevel.LEVEL3 and name in (
+                "forward_progress",
+                "alternating_touchdown",
+            )
+            weight_name = "level3_" + name if level3_weight else name
+            weight = getattr(self.cfg.rewards, weight_name, None)
             if weight is None:
                 raise KeyError(f"Reward term '{name}' has no weight: add `{name} = ...` to RewardsCfg in rewards.py")
             value = value * weight * self.step_dt
@@ -235,14 +268,59 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         else:
             crossed = self.race.update(position, failure, terrain_failed=invalid_traversal if level3 else None)
         foot_forces_z = contact.net_normal_forces_w.torch[:, self._feet_sensor_ids, 2]
+        foot_positions = data.body_pos_w.torch[:, self._feet_body_ids]
         self._touchdowns.update(
             foot_forces_z,
             self.episode_length_buf,
-            data.body_pos_w.torch[:, self._feet_body_ids, :2],
+            foot_positions[..., :2],
             failure,
             self.cfg.rewards,
             course_tangent=None if level == RaceLevel.LEVEL1 else self.race.course_tangent,
         )
+        if level3:
+            tangent = self.race.course_tangent
+            feet_vel = data.body_lin_vel_w.torch[:, self._feet_body_ids, :2]
+            advancing = (feet_vel * tangent[:, None]).sum(dim=-1) > 0.05
+            support = self._touchdowns.support
+            air_time = contact.current_air_time.torch[:, self._feet_sensor_ids]
+            checking = self.race.raised_terrain & ~failure & (support.sum(dim=1) == 1)
+            swinging = checking[:, None] & ~support & advancing & (air_time >= 0.06)
+            self._swing_clearance = self._level3_geometry.swing_clearance(
+                foot_positions,
+                data.body_quat_w.torch[:, self._feet_body_ids],
+                self._terrain.env_origins,
+                tangent,
+                swinging,
+            )
+            upright = ~failure & (data.projected_gravity_b.torch[:, 2] <= -math.cos(math.radians(25.0)))
+            x, y, z, w = data.body_quat_w.torch[:, self._torso_body_id].unbind(dim=1)
+            roll = torch.atan2(2.0 * (y * z + x * w), 1.0 - 2.0 * (x.square() + y.square()))
+            track_roll = upright & ~self.race.cautious_pace & (self._commands[:, 0] > 0.1) & roll.isfinite()
+            self._torso_roll_average.lerp_(roll.masked_fill(~track_roll, 0.0), self._roll_smoothing)
+            self._torso_roll_average.masked_fill_(~track_roll, 0.0)
+            self._forward_steps.update(
+                support=support,
+                forces=foot_forces_z,
+                foot_xy=foot_positions[..., :2],
+                foot_vel_xy=feet_vel,
+                tangent=tangent,
+                distance=self.race.forward_progress,
+                clearance=self._swing_clearance,
+                terrain=self.race.raised_terrain,
+                cautious=self.race.cautious_pace,
+                active=upright & (self._commands[:, 0] > 0.1),
+                contact_threshold=self.cfg.rewards.feet_contact_force_threshold,
+                fallen=fallen,
+            )
+            stalled = self.race.record_stalls(
+                (self._commands[:, 0] > 0.1) & ~invalid_traversal & ~crossed, self.step_dt
+            )
+            self.extras["level3_stall"] = {
+                "mask": stalled,
+                "station_m": self.race.course_station.masked_fill(~stalled, torch.nan),
+                "position_xy_m": position.masked_fill(~stalled[:, None], torch.nan),
+                "clockwise": self.race._route.bool(),
+            }
         self._finished.copy_(crossed & ~(invalid_traversal if level3 else fallen))
         terminated = self._finished | reset_for_failure
         truncated = time_out & ~terminated
@@ -275,6 +353,19 @@ class HumanoidGaitRlEnv(DirectRLEnv):
         )
         self._robot.write_root_velocity_to_sim_index(root_velocity=root_vel, env_ids=env_ids)
 
+        extras = {}
+        if self.track.level == RaceLevel.LEVEL3:
+            extras["Metrics/stalls_per_episode"] = self.race.stall_count[env_ids].float().mean()
+            extras["Metrics/valid_distance_m"] = self.race.valid_distance[env_ids].mean()
+            left, right = self._forward_steps.confirmed_steps[env_ids].float().mean(dim=0).unbind()
+            extras["Metrics/confirmed_forward_steps_left"] = left
+            extras["Metrics/confirmed_forward_steps_right"] = right
+            reached = self.race.raised_reached[env_ids].sum(dim=0).unbind()
+            passed = self.race.raised_passed[env_ids].sum(dim=0).unbind()
+            for name, count, success in zip(self.track.raised_sections, reached, passed, strict=True):
+                extras[f"Terrain/{name}_reached"] = count
+                extras[f"Terrain/{name}_passed"] = success
+
         # Reset checkpoint progression only for the worlds that just ended.
         self.race.reset(env_ids)
         self._touchdowns.reset(env_ids)
@@ -284,9 +375,17 @@ class HumanoidGaitRlEnv(DirectRLEnv):
             self._failure_steps[env_ids] = 0
             self._pillar_contact_active[env_ids] = False
             self._new_obstacle_collision[env_ids] = False
+            self._forward_steps.reset(env_ids)
+            self._torso_roll_average[env_ids] = 0.0
 
         # logging
-        extras = dict()
+        if self.track.level == RaceLevel.LEVEL3:
+            short, landings, fast, cautious, straight_speed, straight_steps = self._gait_counts[env_ids].sum(dim=0)
+            extras["Metrics/straight_short_step_fraction"] = short / landings.clamp_min(1)
+            extras["Metrics/cautious_overspeed_fraction"] = fast / cautious.clamp_min(1)
+            extras["Metrics/straight_forward_speed_mps"] = straight_speed / straight_steps.clamp_min(1)
+            self._gait_counts[env_ids] = 0.0
+            self._swing_clearance[env_ids] = torch.inf
         for key in self._episode_sums:
             extras["Episode_Reward/" + key] = torch.mean(self._episode_sums[key][env_ids]) / self.max_episode_length_s
             index_fill_(self._episode_sums[key], env_ids, 0.0)
